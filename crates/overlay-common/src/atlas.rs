@@ -285,8 +285,11 @@ impl Atlas {
     /// 其中一份，而"配件画在最底行假报越界"这种症状在屏上只是缺一块，不会告诉你是哪份错了。
     ///
     /// ⚠️ 前提由 [`petcore::assets::AccessoryManifest::validate_against`] 在装备那一刻保证：**配件 sheet 与
-    /// 本体 sheet 同 `cols/w/h`** ⇒ 同一个 `(row, col)` 在两块缓冲里落在屏幕上同一块矩形，
-    /// 所以这里**不需要任何偏移参数**。偏移恒为 0 是被校验的性质，不是假设。
+    /// 本体 sheet 同 `cols/w/h`，且两侧行表逐位相等** ⇒ 同一个 `(row, col)` 在两块缓冲里落在屏幕上
+    /// 同一块矩形，所以这里**不需要任何偏移参数**。偏移恒为 0 是被校验的性质，不是假设。
+    /// 传入的 `row` 是**逻辑行号**：本体像素分段存放（`sheets`）时 `AtlasSet::blit` 会拿
+    /// [`petcore::assets::Manifest::locate`] 现算段与段内行，而配件契约上永远单张（`ACCESSORY_MAX_FORMAT = 2`）
+    /// ⇒ 逻辑行号在这边就是物理行号，两边指的是同一帧。
     pub fn blit_over(
         &self,
         row: u32,

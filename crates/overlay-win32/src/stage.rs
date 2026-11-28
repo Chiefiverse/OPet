@@ -37,7 +37,9 @@ pub struct Stage {
 ///
 /// ⚠️ 这里的 `atlas` 是**单张** [`Atlas`] 而本体是 [`AtlasSet`]，不是漏改：
 /// `ACCESSORY_MAX_FORMAT = 2`（`petcore::assets::accessory`）⇒ 配件清单不可能带 `sheets`，
-/// 分段只属于本体。等配件真要分段那天，这一格与 `Worn` 的对应物要一起翻。
+/// 分段只属于本体（§6.1.26 ⑰ 解锁批后，**本体分段照样戴单张配件**）。等配件真要分段那天
+/// （触发条件登记在 `petcore::assets::manifest::ACCESSORY_MAX_FORMAT` 旁），这一格与 `Worn`
+/// 的对应物要一起翻。
 pub struct Worn {
     pub manifest: AccessoryManifest,
     pub atlas: Atlas,

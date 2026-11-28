@@ -553,6 +553,28 @@ mod tests {
         );
     }
 
+    /// **分段本体不再拒配件**（2026-11-29 解锁批，DESIGN §6.1.26 ⑰）：拆张只改像素归属、
+    /// 不改逻辑行号（§6.1.27），同一件单张帽子照常进换装页。这条是 petcore 那条删臂在
+    /// **链路这一层**的守卫：哪天"分段 ⇒ 拒装"从别处再长回来，红的是这里。
+    #[test]
+    fn a_split_body_still_lists_the_hat() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let split = BODY_JSON.replace(r#""format":2"#, r#""format":3"#).replace(
+            r#""sheet":"sheet.webp""#,
+            r#""sheets":[{"file":"a.webp","rows":2},{"file":"b.webp","rows":2}]"#,
+        );
+        assert!(split.contains("sheets"), "替换没生效 ⇒ 这条测试什么也没测");
+        let body = Manifest::parse(&split).expect("同一份 4 行拆成两张该合法");
+        hat_in(dir.path(), "cap", HAT_JSON);
+        let found = discover_accessories(dir.path(), &body);
+        let ids: Vec<&str> = found.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["cap"],
+            "分段本体产出了拒绝 ⇒ 帽子被踢出换装页（旧『还没有分段装载』那条臂的形状）"
+        );
+    }
+
     /// 目录名 ≠ 清单 slug 时**两个名字都留着**，而且各归各用。
     ///
     /// `pack.py --accessory` 让两者相等，手工塞进库的未必。库存那本账认目录名（`item_id`），

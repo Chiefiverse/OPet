@@ -6334,6 +6334,23 @@ mod tests {
         assert_eq!(found[0].slug, "cap");
     }
 
+    /// **分段本体照旧放行帽子**（2026-11-29 解锁批，DESIGN §6.1.26 ⑰；Windows 那边
+    /// `dress.rs::a_split_body_still_lists_the_hat` 是同族同文）。旧的"分段 ⇒ 拒装"臂在
+    /// petcore，这一条守的是链路层：`check_accessory` 这一路不许再为 `sheets` 出红 ⇒
+    /// 红若出现，只能来自比对层本身，读得出来。
+    #[test]
+    fn a_split_body_still_wears_the_hat() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        // 清单口径复用巡线测例那台换算口（同一份 4 行拆两张，`format:3` + `sheets`）。
+        let body = split_body_manifest("a.webp", "b.webp", 2);
+        let regions = body_regions(dir.path(), &[]);
+        let polygon = polygon_json(T_CELL, &cells_with(2, HAT_SPANS, &[]));
+        hat_in(dir.path(), HAT_JSON, Some(&polygon), T_ROWS);
+        let cand = check_accessory(&dir.path().join("hat"), &body, &regions)
+            .expect("分段本体不该产出『分段』拒绝 ⇒ 帽子要留在换装页");
+        assert_eq!(cand.slug, "cap");
+    }
+
     /// 配件**声明了但轮廓里没有**的格子 ⇒ 拒绝，而且错误里要带那个坐标。
     /// 少了坐标就变成"启动失败但没人知道差哪格"，那是§9.2 第 17 条那次账的典型形状。
     ///

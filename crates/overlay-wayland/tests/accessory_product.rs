@@ -1,6 +1,6 @@
 //! 对 **`tools/pack.py --accessory` 真产出的那份配件产物**走一遍装备链。
 //!
-//! 这条测试存在的理由不是"再验一次 `AccessoryManifest`"（那个模块里有 24 条单测，全部拿
+//! 这条测试存在的理由不是"再验一次 `AccessoryManifest`"（那个模块里那族单测全部拿
 //! **当场构造的 JSON** 跑），而是补上那 24 条结构上碰不到的一段：**生产者产出的字节**。
 //! "一个开关从来没被非默认值用过就等于它不存在"（AGENTS「--cell 假开关」那条）在这里的同族
 //! 形状是"一份清单从来没有真产物走过，只有手写 fixture 走过"。
@@ -11,6 +11,9 @@
 //! OPET_BODY=assets/pets/tiger/pet.json \
 //!   cargo test -p overlay-wayland --test accessory_product -- --ignored --nocapture
 //! ```
+//! 2026-11-29 解锁批（DESIGN §6.1.26 ⑰）起本体也可以是**分段存放**的：
+//! `OPET_BODY=~/.local/share/opet/scratch/pets/tiger_dance/pet.json`（46 逻辑行 / 两张）
+//! ⇒ ④ 走 `AtlasSet`，那正是这一轮要过的闸。
 //! **缺产物 = 失败，不是 SKIP。** 这条测试带 `#[ignore]` ⇒ `cargo test --workspace` 永远不会跑到
 //! 它，唯一让它执行的途径是有人显式写 `--ignored`。在那个前提下"打印 SKIP 然后返回 `()`"
 //! 产出的是一行 `1 passed`，而**它什么也没验** —— 这正是本项目反复出现的"计数器为 0 不等于
@@ -115,33 +118,33 @@ fn packed_accessory_equips_against_its_body() {
     );
 
     // ④ 两张 sheet 的几何：配件那格的矩形必须与本体那格**逐维相等**（"偏移恒为 0"的像素侧）。
+    //    ⚠️ 本体一律走 `AtlasSet::load`、两边文件名都取自**清单**（裁决 6 在测试层的同族补漏，
+    //    2026-11-29 解锁批）：旧写法把本体当单张 `sheet.webp` 装载，对 46 逻辑行 / 40 物理行的
+    //    分段本体（scratch `tiger_dance`）结构上必炸 ⇒ 夹具断的不是产品，是它自己的读法。
+    //    高度对照改**逻辑口径**（`grid.rows × h`）：分段存放后"本体文件高度"不再是可比量。
     let dir = acc_path.parent().unwrap();
     let body_dir = body_path.parent().unwrap();
     let acc_atlas = Atlas::load(
-        dir.join("sheet.webp").to_str().unwrap(),
+        dir.join(&acc.sheet).to_str().unwrap(),
         acc.grid.cols as u32,
         acc.grid.rows as u32,
         acc.grid.w,
         acc.grid.h,
     )
-    .expect("配件 sheet.webp 解不出");
-    let body_atlas = Atlas::load(
-        body_dir.join("sheet.webp").to_str().unwrap(),
-        body.grid.cols as u32,
-        body.grid.rows as u32,
-        body.grid.w,
-        body.grid.h,
-    )
-    .expect("本体 sheet.webp 解不出");
-    assert_eq!(
-        acc_atlas.width, body_atlas.width,
-        "列宽不一致 ⇒ 同一 col 不是同一 x"
-    );
+    .unwrap_or_else(|e| panic!("配件 {} 解不出: {e}", acc.sheet));
+    let body_set = overlay_common::atlas::AtlasSet::load(body_dir, &body)
+        .unwrap_or_else(|e| panic!("本体图集装不起来（段名来自清单）: {e}"));
+    for (file, seg) in body_set.segments() {
+        assert_eq!(
+            seg.width, acc_atlas.width,
+            "分段本体这一张（{file}）列宽与配件不等 ⇒ 同一 col 不是同一 x"
+        );
+    }
     assert!(
-        acc_atlas.height <= body_atlas.height,
-        "配件图集 {} px 比本体 {} px 还高 ⇒ 声明的行越过了本体自己的表",
+        acc_atlas.height <= body.grid.rows as u32 * body.grid.h,
+        "配件图集 {} px 比本体的逻辑高度（{} 行）还高 ⇒ 声明的行越过了本体的行号空间",
         acc_atlas.height,
-        body_atlas.height
+        body.grid.rows
     );
 
     // ⑤ 轮廓：配件**会被画到的每一格**都得有自己的条目，缺格 = "画得出来而点不到"。
@@ -183,7 +186,7 @@ fn packed_accessory_equips_against_its_body() {
         declared_threshold, SPAN_ALPHA_THRESHOLD,
         "轮廓用阈值 {declared_threshold} 而像素侧按 {SPAN_ALPHA_THRESHOLD} 数 ⇒ 两边不同口径，同空同满这条白跑"
     );
-    let px = decode_rgba(&dir.join("sheet.webp"));
+    let px = decode_rgba(&dir.join(&acc.sheet));
     let (cw, ch) = (acc.grid.w as usize, acc.grid.h as usize);
     // 下面按 `stride` 取格的前提是**每行没有填充**；解码器若做了行对齐，整张表会静默错位，
     // 而"同空同满"会报出一堆看不出根因的红 ⇒ 先把这个前提钉住。

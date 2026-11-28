@@ -5,6 +5,7 @@
 
 用法：
     python3 tools/validate.py --pet cat_shiro
+    python3 tools/validate.py --accessory assets/accessories/xmas_hat   # 配件产物自洽（§6.1.26 ⑰）
 """
 
 import argparse
@@ -66,13 +67,104 @@ def measure_rss_mb(sheet_paths):
     return int(out.stdout.split()[0]) / 1024.0, None
 
 
+def validate_accessory(d):
+    """配件产物的**单文件自洽**检查（2026-11-29 解锁批新增，DESIGN §6.1.26 ⑰）。
+
+    只查这份目录自己：与本体逐项对齐是 `AccessoryManifest::validate_against`（Rust、装备那一刻）
+    的职责，Python 侧不复制第二个裁决器。在册 20 件就是这份模式的回归样本。
+    """
+    acc = load_json(os.path.join(d, "accessory.json"))
+    rep = Report()
+
+    fmt = acc.get("format", 0)
+    rep.add(
+        "format",
+        fmt,
+        "1..=2（配件永远单张）",
+        1 <= fmt <= 2,
+        "3 那档分段只属于本体（manifest.rs 的 ACCESSORY_MAX_FORMAT，B 批触发条件登记在它旁边）",
+    )
+
+    grid = acc.get("grid", {})
+    w, h = grid.get("w", 0), grid.get("h", 0)
+    cols, rows = grid.get("cols", 0), grid.get("rows", 0)
+    rep.add("grid.cols == 8", cols, "必须 8", cols == FACING_COLUMNS, "与本体同一套列约定")
+
+    states = acc.get("states", {})
+    drift = []
+    for name, track in sorted(states.items()):
+        rr = track.get("rows", [])
+        if not rr:
+            drift.append("%s(rows 空)" % name)
+        elif max(rr) >= rows:
+            drift.append("%s(最大行 %d ≥ grid.rows %d)" % (name, max(rr), rows))
+    rep.add(
+        "状态行表不越界自己的 grid.rows",
+        "%d 档 / %d 行" % (len(states), rows),
+        "states 非空且每档行号 < rows",
+        bool(states) and not drift,
+        "; ".join(drift[:3]),
+    )
+
+    fits = acc.get("fits", [])
+    dirty = [f for f in fits if not f or any(ch in f for ch in "/\\: \t")]
+    rep.add(
+        "fits 非空且每项是裸 slug",
+        "/".join(fits) if fits else "(空)",
+        "≥1 项、无路径字符",
+        bool(fits) and not dirty,
+        "空 = 未声明（装载时仍由 validate_against 把关），但**产物**该盖章"
+        + ("；脏项: " + ", ".join(dirty[:2]) if dirty else ""),
+    )
+
+    sheet = acc.get("sheet", "")
+    bare = bool(sheet) and not any(ch in sheet for ch in "/\\:")
+    path = os.path.join(d, sheet)
+    exists = bare and os.path.exists(path)
+    if exists:
+        with Image.open(path) as im:
+            iw, ih = im.size
+        rep.add(
+            "sheet 存在且像素尺寸对得上清单",
+            "%s %dx%d" % (sheet, iw, ih),
+            "== %d×%d=%d, %d×%d=%d" % (cols, w, cols * w, rows, h, rows * h),
+            iw == cols * w and ih == rows * h,
+            "单张产物：清单数与文件必须逐项对得上（分段只属于本体）",
+        )
+    else:
+        rep.add(
+            "sheet 存在且像素尺寸对得上清单",
+            sheet or "(缺 sheet 字段)",
+            "裸文件名且文件在",
+            False,
+            "不是裸文件名" if not bare else "文件不存在",
+        )
+
+    print("## validate-accessory: %s\n" % acc.get("slug", "?"))
+    print("| 项 | 实测 | 门禁 | 判定 | 备注 |")
+    print("|---|---|---|---|---|")
+    for name, measured, gate, mark, note in rep.rows:
+        print("| %s | %s | %s | %s | %s |" % (name, measured, gate, mark, note))
+    print()
+    if rep.failed:
+        print("VALIDATE 配件失败")
+        return 1
+    print("VALIDATE 配件全绿")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description="OPet 资产校验")
     # 默认值必须是**空**：一个非空默认字符串回答不了"这个参数到底给没给"（下面那条盖章对照
     # 就是被 `default="cat_shiro"` 判成"用户点名要 cat_shiro"的）。目录那一档自己补默认。
     ap.add_argument("--pet", default="", help="宠物 slug，决定默认产物目录（不给则 cat_shiro）")
     ap.add_argument("--dir", default="")
+    ap.add_argument("--accessory", default="",
+                    help="配件产物目录（含 accessory.json）；给了它就只跑配件那五档")
     args = ap.parse_args()
+
+    if args.accessory:
+        sys.exit(validate_accessory(args.accessory))
 
     d = args.dir or os.path.join(REPO, "assets", "pets", args.pet or "cat_shiro")
     manifest = load_json(os.path.join(d, "pet.json"))

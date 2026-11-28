@@ -7,6 +7,10 @@
 //! 在屏上表现为配件画在错位处**（不是报错）⇒ 所以 [`AccessoryManifest::validate_against`]
 //! 在"装备"那一刻把两文件逐项对齐，对不上就拒绝装备。
 //!
+//! ⚠️ **本体像素分段存放（`format = 3` + `sheets`）不改变任何逻辑行号**（DESIGN §6.1.27 裁决 1：
+//! "行号全局连续，sheet 只是分段存放"）⇒ 上面那条性质**与本体怎么拆张无关**，配件侧不需要
+//! 自己的分段装载（2026-11-29 解锁批的论证，判据 = §6.1.26 ⑰）。
+//!
 //! 与本体清单的两处刻意不同：
 //! 1. **没有 `anchor` / `facing` / `input_polygon`** —— 定位完全借用本体的 feet 锚点与朝向约定
 //!    （同一个相机 ⇒ 同一个锚点）。加一份自己的锚点就是"两个事实源"，正是 §9.2 第 17 条那次
@@ -67,8 +71,9 @@ impl AccessoryManifest {
         let who = || format!("配件 {}", self.slug);
         let bad = |msg: String| Err(ManifestError::Invalid(format!("{}: {msg}", who())));
 
-        // 配件装载这一侧只有"整张 sheet"一个概念 ⇒ 3 那档（分段存放）不许出现在配件清单里，
-        // 否则老读法会把它当单张装载出错误像素（本体侧的同一条规则见 Manifest::validate）。
+        // `format` 描述的是**这份清单自己的像素怎么放**：配件侧只有"整张 sheet"一个概念 ⇒
+        // 3 那档（分段存放）不许出现在配件清单里，否则老读法会把它当单张装载出错误像素。
+        // 注意这与"本体是否分段"无关（本体分段照样能戴单张配件，见 `validate_against`）。
         if self.format == 0 || self.format > ACCESSORY_MAX_FORMAT {
             return bad(format!(
                 "format {} 超出配件支持范围 1..={ACCESSORY_MAX_FORMAT}（分段存放归本体侧）",
@@ -137,10 +142,12 @@ impl AccessoryManifest {
 
     /// **同寻址校验** = D16 那条路线的地基。装备一件配件前必须过它。
     ///
-    /// 逐项要求：格子尺寸、列数与本体相等；本体必须是**单张存放**（`sheets` 为空）；
+    /// 逐项要求：格子尺寸、列数与本体相等；
     /// 配件声明的每个状态，本体也必须声明，且
     /// `rows`（逐位）、解析后的 `fps`、解析后的循环标志**全部相等**。
     /// 通过后 [`Self::cell`] 对任意 `(状态, 帧, 朝向)` 必然给出与 [`Manifest::cell`] 同一个坐标。
+    /// 本体的 `sheets`（分段存放）**不是比对项**：行号空间与像素存放已解耦（DESIGN §6.1.27），
+    /// 拆张不改变任何逻辑行号 ⇒ "同序号行 = 同一逻辑帧"由上面那几项逐位相等独立保证。
     pub fn validate_against(&self, body: &Manifest) -> Result<&AccessoryManifest, ManifestError> {
         let who = || format!("配件 {}", self.slug);
         let bad = |msg: String| Err(ManifestError::Invalid(format!("{}: {msg}", who())));
@@ -164,15 +171,13 @@ impl AccessoryManifest {
                 self.grid.w, self.grid.h, body.grid.w, body.grid.h
             ));
         }
-        if !body.sheets.is_empty() {
-            // 本体分段存放（format 3 + sheets）时，配件这一侧还没有"按段取格"的概念 ⇒
-            // 同序号行在两边指向不同像素。宁可点名拒绝，不许静默错叠（DESIGN §6.1.27 在册限制）。
-            return bad(format!(
-                "本体清单是分段存放的（{} 张，grid.rows={}）⇒ 配件侧还没有分段装载，同序号行会取到不同像素",
-                body.sheets.len(),
-                body.grid.rows
-            ));
-        }
+        // 这里曾有一条"本体分段存放 ⇒ 整体拒装"的臂（2026-11-29 解锁批删除）。删它的论证：
+        // 本体的 `sheets` 只改**像素归属**，不改行号（DESIGN §6.1.27），而下面那组逐位比对已经把
+        // 行号同一性钉死 ⇒ 那条是 belt-on-buckled（判据 = §6.1.26 ⑰；测例
+        // `wears_on_a_body_whose_pixels_are_split_across_sheets` 反过来钉"分段本体必须放行"）。
+        // 配件自身仍永远单张（`ACCESSORY_MAX_FORMAT = 2`）：它按 `covers` 闸绝不在舞蹈帧作画，
+        // 行域 ≤ 底盘行，而底盘 40 行 × 192 px 离单张顶 8192 px 还有余量（触发条件登记在
+        // `manifest.rs` 那个常量旁）。
         if !self.fits.is_empty() && !self.fits.iter().any(|s| s == &body.slug) {
             return bad(format!(
                 "fits {:?} 不包含本体 {} ⇒ 这件配件不是为这只宠物烘的",
@@ -326,11 +331,12 @@ mod tests {
         assert_eq!(checked_states, 1, "这份夹具只该覆盖 idle 一档");
     }
 
-    /// 在册限制：本体分段存放（format 3 + sheets）时，配件这一侧只会读整张 sheet 的第
-    /// `row` 行 ⇒ 同序号行在两边指向不同像素。放行就是"配件戴在错误的帧上"，
-    /// 所以必须点名拒绝，而不是画错了再让人眼抓（DESIGN §6.1.27）。
+    /// **解锁批（2026-11-29，DESIGN §6.1.26 ⑰）把旧的"分段本体 ⇒ 整体拒装"翻成放行**：拆张只改
+    /// 像素归属、不改逻辑行号（§6.1.27 裁决 1）⇒ 行号同一性由格子/列数/行表逐位相等独立保证。
+    /// 这条先钉"放行"，再逐 `(状态, 帧, 朝向)` 钉"取格与本体逐位相同"；反面对照保留：同一件
+    /// 配件走单张本体也放行 ⇒ 裁决**不读 `sheets` 这一项**（旧臂的红恰恰是读了它）。
     #[test]
-    fn refuses_a_body_whose_pixels_are_split_across_sheets() {
+    fn wears_on_a_body_whose_pixels_are_split_across_sheets() {
         let split_body = r#"{
           "format": 3, "slug": "cat_shiro",
           "grid": { "cols": 8, "rows": 4, "w": 192, "h": 192 },
@@ -338,15 +344,31 @@ mod tests {
           "anchor": {"feet": [96, 188]},
           "sheets": [ {"file": "sheet_a.webp", "rows": 2}, {"file": "sheet_b.webp", "rows": 2} ]
         }"#;
-        let body = Manifest::parse(split_body).expect("这份本体清单自己是合法的");
-        let e = hat()
-            .validate_against(&body)
-            .expect_err("分段本体必须挡住单张配件");
-        let msg = e.to_string();
-        assert!(msg.contains("分段"), "错误要说明是分段存放的问题: {msg}");
-        assert!(msg.contains("cap_blue"), "错误要点名是哪件配件: {msg}");
+        let body = Manifest::parse(split_body).expect("这份分段本体清单自己是合法的");
+        let a = hat();
+        a.validate_against(&body)
+            .expect("分段本体必须放行单张配件（旧拒装臂已删，§6.1.26 ⑰）");
+        let mut checked_states = 0;
+        for key in AssetKey::ALL {
+            if !a.covers(key) {
+                continue;
+            }
+            checked_states += 1;
+            for frame in 0..(body.frame_count(key) + 2) {
+                for f in Facing::ALL {
+                    assert_eq!(
+                        a.cell(key, frame, f),
+                        body.cell(key, frame, f),
+                        "分段本体下 {} 第 {frame} 帧、col {} 取格漂移了",
+                        key.as_str(),
+                        f.index()
+                    );
+                }
+            }
+        }
+        assert_eq!(checked_states, 1, "这份夹具只该覆盖 idle 一档");
 
-        // 正面对照：把 sheets 换回单张，同一件配件必须放行 ⇒ 证明红的是 sheets 这一项
+        // 正面对照：把 sheets 换回单张，同一件配件**同样**放行 ⇒ 证明裁决与存放方式无关。
         let single = split_body
             .replace("\"format\": 3", "\"format\": 2")
             .replace(
@@ -357,6 +379,69 @@ mod tests {
         hat()
             .validate_against(&body)
             .expect("单张本体配单张配件必须照旧放行");
+    }
+
+    /// **「舞蹈帧配件让位」从屏上判词升为 schema 判据**（§6.1.26 ⑰；屏上那格 = 46 行分段本体 +
+    /// 只烘底盘的配件起舞不叠，判据在客户端的 `covers` 闸，两家各有测例）。三层防线逐层点名：
+    /// ① 在册形状的配件根本不声明 dance ⇒ `covers(Dance)` 为假；
+    /// ② 想完整抄本体的 dance 行表 ⇒ 行号顶到 45 ⇒ `grid.rows ≥ 46` ⇒ 被**自己的**单张体积顶
+    /// （46×192=8,832 > `MAX_SHEET_PX` 8,192）拒于 `validate()` —— @192 档 dance 配件烘不出来；
+    /// ③ 只抄 dance 行表的一半（42 行内塞得下）⇒ 逐位相等比对当场拒 ⇒ 不可能"错叠半拍"。
+    #[test]
+    fn a_split_body_accessory_never_draws_dance_rows() {
+        let split_body = r#"{
+          "format": 3, "slug": "cat_shiro",
+          "grid": { "cols": 8, "rows": 46, "w": 192, "h": 192 },
+          "states": {
+            "idle": {"rows": [0, 1, 2, 3], "fps": 8, "loop": true},
+            "dance": {"rows": [40, 41, 42, 43, 44, 45], "fps": 12, "loop": true}
+          },
+          "anchor": {"feet": [96, 188]},
+          "sheets": [ {"file": "sheet_a.webp", "rows": 23}, {"file": "sheet_b.webp", "rows": 23} ]
+        }"#;
+        let body =
+            Manifest::parse(split_body).expect("46 行分段 + dance 叠层该合法（tiger_dance 形状）");
+
+        // ① 正常配件：放行，而 dance 读得出"没烘过"。
+        let a = hat();
+        a.validate_against(&body)
+            .expect("只烘底盘的配件必须戴得上分段本体");
+        assert!(!a.covers(AssetKey::Dance));
+        assert!(
+            a.drawn_cells().iter().all(|(row, _)| *row < 40),
+            "配件 drawn_cells 混进了舞蹈行"
+        );
+
+        // ② 完整抄 dance 行表 ⇒ 连自身合法性都过不了（单张体积顶）。
+        let full_dance = HAT.replace(
+            "\"rows\": 4,",
+            "\"rows\": 46,",
+        ).replace(
+            "\"idle\": {\"rows\": [0, 1, 2, 3], \"fps\": 8, \"loop\": true}",
+            "\"idle\": {\"rows\": [0, 1, 2, 3], \"fps\": 8, \"loop\": true}, \"dance\": {\"rows\": [40, 41, 42, 43, 44, 45], \"fps\": 12, \"loop\": true}",
+        );
+        let err = AccessoryManifest::parse(&full_dance)
+            .expect_err("@192 档 46 行配件必须被自己的体积顶拒");
+        assert!(
+            err.to_string().contains("图集总尺寸过大"),
+            "红必须落在单张体积顶上（B 批的登记触发条件），不是别的枝节: {err}"
+        );
+
+        // ③ 只抄一半 dance 行（42 行内）⇒ 清单自身合法，但逐位相等比对当场拒。
+        let half_dance = HAT.replace(
+            "\"rows\": 4,",
+            "\"rows\": 42,",
+        ).replace(
+            "\"idle\": {\"rows\": [0, 1, 2, 3], \"fps\": 8, \"loop\": true}",
+            "\"idle\": {\"rows\": [0, 1, 2, 3], \"fps\": 8, \"loop\": true}, \"dance\": {\"rows\": [40, 41], \"fps\": 12, \"loop\": true}",
+        );
+        let h =
+            AccessoryManifest::parse(&half_dance).expect("42 行 × 192 塞得进单张顶，自身该合法");
+        let msg = h
+            .validate_against(&body)
+            .expect_err("半张 dance 行表必须被逐位相等拒掉，不许错叠半拍")
+            .to_string();
+        assert!(msg.contains("行表"), "红要落在行表漂移上: {msg}");
     }
 
     #[test]

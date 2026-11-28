@@ -8,7 +8,11 @@ use crate::behavior::AssetKey;
 /// 支持的 manifest 版本上限（D4：Petdex 导入推到 v1.1，v1 只保留 `format` 版本位）。
 /// **3 = 行号全局连续 + 像素分段存放（`sheets`）**，判据见 DESIGN.md §6.1.27。
 pub const SUPPORTED_FORMAT: u32 = 3;
-/// 配件侧还没有分段装载 ⇒ 配件清单只接受到 2（见 [`crate::assets::AccessoryManifest::validate`]）。
+/// 配件清单只接受到 2（见 [`crate::assets::AccessoryManifest::validate`]）——配件按 `covers`
+/// 闸从不在舞蹈帧作画 ⇒ 行域 ≤ 底盘 40 行，单张 8192 px 顶装得下（DESIGN §6.1.26 ⑰）。
+/// ⚠️ **B 批（配件分段装载）的登记触发条件**：第一件**绘制行号超过 `MAX_SHEET_PX / grid.h`**
+/// 的配件（今天 = 42 行 @192；`tools/pack.py` 在写清单前拦）。真出现那天才翻这一档、
+/// `Worn.atlas`/`Equipped.atlas` 与两家取格缝一起换 `AtlasSet`——在此之前不许预支。
 pub(crate) const ACCESSORY_MAX_FORMAT: u32 = 2;
 /// 朝向列数（D1：8 方向序列帧）。
 pub const FACING_COLUMNS: usize = 8;

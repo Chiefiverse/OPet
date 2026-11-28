@@ -418,9 +418,19 @@ def pack_accessory(args):
             % (grid_rows, body["grid"]["rows"])
         )
 
+    # 配件**自身**永远是单张：`ACCESSORY_MAX_FORMAT = 2`（accessory.rs）。⚠️ 这里绝不能抄
+    # `body["format"]` —— 分段本体（format 3）会产出一份自检即被拒的配件清单（产出自杀）。
+    # 单张顶 = MAX_SHEET_PX/grid.h；真撞到那天才开"配件分段装载"批（登记在 manifest.rs 常量旁）。
+    if grid_rows * cell > MAX_SHEET_PX:
+        sys.exit(
+            "配件图集要 %d 行 × %d px = %d > MAX_SHEET_PX %d ⇒ 单张装不下。"
+            "这正是**配件分段装载批（B）的登记触发条件**：先拍板，不要现场放宽。"
+            % (grid_rows, cell, grid_rows * cell, MAX_SHEET_PX)
+        )
+
     # 配件清单**刻意没有** anchor / facing / input_polygon / outfit_anchors 四样：定位与朝向全部
     # 借用本体的（两张图集同一台相机 ⇒ 同一个锚点），自己存一份就是第二个事实源。
-    manifest = {"format": body["format"], "slug": args.accessory}
+    manifest = {"format": 2, "slug": args.accessory}
     if args.display_name:
         manifest["display_name"] = args.display_name
     manifest["slot"] = args.slot
@@ -551,8 +561,8 @@ def main():
         if args.split_rows:
             sys.exit(
                 "--split-rows 只在**本体**那一档有意义：配件侧只认到 format 2（"
-                "`accessory.rs` 的 ACCESSORY_MAX_FORMAT），而它的行号是**抄**本体的整张 sheet 行号。"
-                "拆本体不会拆配件，配件也没那个装载口。"
+                "`accessory.rs` 的 ACCESSORY_MAX_FORMAT），而它的行号是**抄**本体的逻辑行号"
+                "（与本体拆不拆张无关，§6.1.26 ⑰）。拆本体不会拆配件，配件也没那个装载口。"
             )
         pack_accessory(args)
         return
