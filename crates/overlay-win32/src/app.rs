@@ -203,6 +203,7 @@ mod win {
     use std::time::{Duration, Instant};
 
     use petcore::assets::{Manifest, default_manifest};
+    use petcore::behavior::AssetKey;
     use petcore::behavior::config::{Action, BehaviorConfig};
     use petcore::behavior::machine::Command;
     use petcore::geom::Vec2;
@@ -866,6 +867,8 @@ mod win {
                     }
                 }
             };
+            // 死映射启动告警（批2-S2，与 Wayland 同一条 `warn_dead`、逐字同句）。
+            overlay_common::action_map::warn_dead(opts.action_map, manifest);
             let probe = Frame::new(1.0, cell.0, cell.1)?;
             let (pw, ph) = probe.surface_phys();
             let mut client = Client::open((stage.left, stage.top), (pw, ph))?;
@@ -1138,8 +1141,8 @@ mod win {
                     if let Some(ref audio) = self.audio {
                         let cur = intent.sprite.as_ref();
                         audio.play_for_tick(&transitions, cur, self.prev_sprite.as_ref());
+                        overlay_common::audio::note_frame(&mut self.prev_sprite, cur);
                     }
-                    self.prev_sprite = intent.sprite;
                     self.present(client, &intent)?;
                 }
             }
@@ -1718,7 +1721,12 @@ mod win {
         fn panel_rows(&mut self, kind: PanelKind) -> Result<Vec<PanelRow>, String> {
             let lang = self.ui.lang;
             match kind {
-                PanelKind::Settings => Ok(panel::settings_rows(lang, self.ui.motion)),
+                PanelKind::Settings => Ok(panel::settings_rows(
+                    lang,
+                    self.ui.motion,
+                    // 与 Wayland 同口径：没有音频面就不摆静音行（"点了没效果不进面板"）。
+                    self.audio.as_ref().map(|_| self.ui.muted),
+                )),
                 PanelKind::Collection {
                     tab: CollectionTab::Owned,
                     page,
@@ -1938,6 +1946,31 @@ mod win {
             self.persist_ui_key(petstore::config::KEY_MOTION, next.code(), from_cli);
         }
 
+        /// 点「静音/取消静音」行：翻 `Settings.muted`，本进程立刻生效 + 当场写回
+        /// `[audio] muted`（Wayland `toggle_mute` 的同形物；`from_cli` 读音量档）。
+        ///
+        /// **还原源是 `volume_base`，不是 `volume`**：静音时 `volume` 恒 0，从它反推会把
+        /// 文件里的 `volume = "30"` 解成"没声"。
+        fn toggle_mute(&mut self) {
+            let next = !self.ui.muted;
+            let from_cli = self.ui.volume_from == settings::ValueSource::Cli;
+            self.ui.muted = next;
+            self.ui.volume = if next { 0 } else { self.ui.volume_base };
+            if let Some(ref mut a) = self.audio {
+                a.set_volume(self.ui.volume);
+            }
+            self.refresh_panel_rows();
+            eprintln!(
+                "ui: 静音 → {}（转换音与拍点立刻跟着变）",
+                if next { "on" } else { "off" }
+            );
+            self.persist_audio_key(
+                petstore::config::KEY_MUTED,
+                if next { "true" } else { "false" },
+                from_cli,
+            );
+        }
+
         /// 面板被点：命中哪一格、那一格办哪件事（Wayland `on_panel_press` 的本平台版）。
         ///
         /// 分派**只走 [`panel::press`]**（命中 + `actionable` 把关，`Info` 在命中侧就被滤掉），
@@ -1951,7 +1984,7 @@ mod win {
         ///   这一面时唯一的回程）、`More`（翻页；Owned 那一本真的产这一格，见
         ///   [`App::album_screen`]）、`Wear(i)` = [`App::pick_and_wear`]、
         ///   `Body(i)` = [`App::swap_body`]（M7d 的 P5）、`Lang`、`Motion`、
-        ///   `Rates`、`Verify`、`Close`。
+        ///   `Rates`、`Verify`、`Mute`、`Close`。
         ///
         /// ⚠️ 两套下标**刻意不合并**：`Wear` 数 [`App::candidates`]（磁盘配件），`Body` 数
         ///   [`App::bodies`]（本体库）—— 一个数字两个事实源就是
@@ -1960,6 +1993,18 @@ mod win {
         /// ⚠️ 这两臂都**只能在回调里做纯业务**（像素、清单、账）：动窗口要 `&mut Client`，
         ///   而派发发生在 `pump` 内部 ⇒ 面板留在原地、行由 [`App::refresh_panel_rows`] 重算，
         ///   那条函数走的仍是 `show_panel` 的"记旗"那一支。
+        /// 一次性叠层的**唯一新增派发口**（菜单「跳舞」行派发；与 Wayland 同形状同注释）：
+        /// 没烘 ⇒ 不办事（零指纹税），烘了 ⇒ 交 `Command::OneShot`。**不收面**（同 Wayland：
+        /// 面板上办事的行都不收面，收面归 `Close` 一格）。
+        fn send_one_shot(&mut self, key: AssetKey) {
+            if !self.manifest.has(key) {
+                return;
+            }
+            if let Some(sim) = self.sim.as_mut() {
+                sim.send(Command::OneShot(key));
+            }
+        }
+
         fn dispatch_panel(&mut self, item: panel::PanelItem) {
             let Some(kind) = self.panel.as_ref().map(|p| p.kind) else {
                 return;
@@ -1987,6 +2032,7 @@ mod win {
                         g.verify_lines(l, s)
                     });
                 }
+                panel::PanelItem::Mute => self.toggle_mute(),
                 panel::PanelItem::Close => self.close_panel(),
             }
         }
@@ -2033,6 +2079,17 @@ mod win {
             self.ui_error = Some(msg);
         }
 
+        /// `[ui]` 段的写回入口（`cycle_lang` / `cycle_motion` 用）。
+        fn persist_ui_key(&mut self, key: &str, value: &str, from_cli: bool) {
+            self.persist_key(petstore::config::write_ui_key, key, value, from_cli);
+        }
+
+        /// [`Self::persist_ui_key`] 的 `[audio]` 版：屏上「静音/取消静音」行是唯一写者
+        /// （与 Wayland 母本同形；`write_ui_key` 的允许集不认 `muted`，串段是点名拒绝）。
+        fn persist_audio_key(&mut self, key: &str, value: &str, from_cli: bool) {
+            self.persist_key(petstore::config::write_audio_key, key, value, from_cli);
+        }
+
         /// 点设置行 = **当场写回 `config.toml`**（M7e 转真；与 Wayland 母本同一条路）。
         ///
         /// 本平台要额外记住的只有**那一条链**：`write_ui_key` 与 `Config::read()` 共用
@@ -2047,8 +2104,15 @@ mod win {
         ///   那一行此刻写的就是新值；
         /// · **优先关系不因写回而改变**：`--lang`/`--motion` 高于文件（§4.6 那条链），从命令行
         ///   启动的那次要明说"不带参数重启才看得见"，不然用户会以为点了等于没生效。
-        fn persist_ui_key(&mut self, key: &str, value: &str, from_cli: bool) {
-            match petstore::config::write_ui_key(key, value) {
+        /// 写回的唯一落点，`[ui]` 与 `[audio]` 两段共用这一份形状（writer 由各段入口递进来）。
+        fn persist_key(
+            &mut self,
+            write: fn(&str, &str) -> Result<std::path::PathBuf, String>,
+            key: &str,
+            value: &str,
+            from_cli: bool,
+        ) {
+            match write(key, value) {
                 Ok(path) => {
                     self.ui_error = None;
                     eprintln!(
@@ -2537,6 +2601,9 @@ mod win {
             if let Some(sim) = self.sim.as_mut() {
                 sim.swap_manifest(m);
             }
+            // 换本体 = 死映射的第二条路：新包未必烘着 `--action-map` 指的那支动画。
+            // 这不是第二个判据，是同一个判据（`warn_dead`）的第二个时机。
+            overlay_common::action_map::warn_dead(self.opts.action_map, m);
 
             // —— 第 5 步：按**新本体**重跑配件发现 ⇒ `fits` 不含新 `slug` 的那几件当场出局
             // （`AccessoryManifest::validate_against` 比的就是 `body.slug`），出局的每一件走既有的
@@ -2816,7 +2883,8 @@ mod win {
         /// 门禁 `the_card_phase_opens_no_row_to_the_pointer` 是共用的绘制层测的）。
         ///
         /// 哪些行真（M7b 之后**这一面上没有欠的行**，逐臂写明去向）：
-        /// * `Close`/`Page`/`Lang`、动作页四行 + `Pause`（`Command::Go`）、`Quit`、
+        /// * `Close`/`Page`/`Lang`、动作页四行（`Command::Go`）+ `Dance`（`send_one_shot`）、
+        ///   `Quit`、
         ///   `Equip`/`Unequip`/`NextOutfit`（M5e 换装，走 [`App::wear`] 那一族）、
         ///   `Pull1`/`Pull10`（M6 抽卡与结果卡面）；
         /// * `Owned`/`Missing`/`Recent`/`MotionTier`/`Rates`/`Verify` = M7b 面板入口。
@@ -2839,7 +2907,9 @@ mod win {
                 MenuItem::Run => self.send_action(Action::Run),
                 MenuItem::Jump => self.send_action(Action::Jump),
                 MenuItem::Climb => self.send_action(Action::Climb),
-                MenuItem::Pause => self.send_action(Action::Sleep),
+                // 「暂停」位在真机 2026-11-28 判词后换成「跳舞」（与 Wayland 同形，走
+                // `send_one_shot` 唯一判定口）；`Action::Sleep` 仍由内核空闲超时触达。
+                MenuItem::Dance => self.send_one_shot(AssetKey::Dance),
                 MenuItem::Pull1 => self.do_pull(1),
                 MenuItem::Pull10 => self.do_pull(10),
                 MenuItem::Equip => self.equip(),
@@ -2918,9 +2988,10 @@ mod win {
             self.persist_ui_key(petstore::config::KEY_LANG, next.code(), from_cli);
         }
 
-        /// 动作页四行 + 暂停行 ⇒ 一条 `Command::Go`，**不在客户端预判内核会不会响应**
+        /// 动作页四行 ⇒ 一条 `Command::Go`，**不在客户端预判内核会不会响应**
         /// （照 Wayland `send_action`：预过滤要求绘图读内核状态，而那是本项目禁止的假按钮反形；
-        /// 内核本来就把这些全吸收了 —— 下坠丢 `Go`、睡着先 `Wakeup`）。
+        /// 内核本来就把这些全吸收了 —— 下坠丢 `Go`、睡着先 `Wakeup`。
+        /// 「跳舞」行走 `send_one_shot`，不在这条 `Go` 路上）。
         fn send_action(&mut self, action: Action) {
             if let Some(sim) = self.sim.as_mut() {
                 sim.send(Command::Go(action));

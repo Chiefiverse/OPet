@@ -45,6 +45,7 @@ use petcore::gacha::ItemKind;
 use petstore::paths::AssetRoot;
 
 use overlay_common::atlas::Atlas;
+use overlay_common::dress::coverage_report;
 
 use overlay_report::Gacha;
 
@@ -203,41 +204,17 @@ pub fn discover_accessories(root: &Path, body: &Manifest) -> Vec<Candidate> {
                         cand.id, cand.slug, cand.id, cand.slug
                     );
                 }
-                // **覆盖哪些状态**必须打出来，而且缺的时候要把缺的点名。这条行是本轮唯一的
+                // **覆盖哪些底盘状态**必须打出来，而且缺的时候要把缺的点名。这条行是本轮唯一的
                 // "为什么有些动作看不到帽子"的出口：清单只声明 `idle` 是一件**合法**的配件
                 // （`covers()` 为假 ⇒ `blit_over` 按设计不叠），而它上屏后的形状与"叠加坏了"
-                // 一模一样，只有这一行分得开两者。
-                let all = AssetKey::ALL;
-                let have: Vec<&str> = all
-                    .iter()
-                    .filter(|k| cand.manifest.covers(**k))
-                    .map(|k| k.as_str())
-                    .collect();
-                if have.len() == all.len() {
-                    eprintln!(
-                        "accessories:   {} 叠 {:?} 档 · 覆盖 {}/{} 状态 · sheet 未解（穿上才读）",
-                        cand.slug,
-                        cand.manifest.slot,
-                        have.len(),
-                        all.len(),
-                    );
-                } else {
-                    let miss: Vec<&str> = all
-                        .iter()
-                        .filter(|k| !cand.manifest.covers(**k))
-                        .map(|k| k.as_str())
-                        .collect();
-                    eprintln!(
-                        "accessories:   {} 叠 {:?} 档 · 覆盖 {}/{} 状态 ⇒ **只有这 {} 档会看到它**（缺 {}）\
-                         · sheet 未解（穿上才读）",
-                        cand.slug,
-                        cand.manifest.slot,
-                        have.len(),
-                        all.len(),
-                        have.len(),
-                        miss.join(","),
-                    );
-                }
+                // 一模一样，只有这一行分得开两者。措辞出口 = `dress::coverage_report`（三家
+                // 共用一份）；分母 = 底盘九档，dance 是叠层、绝不计入"缺"（S5 修的那句谎）。
+                eprintln!(
+                    "accessories:   {} 叠 {:?} 档 · {} · sheet 未解（穿上才读）",
+                    cand.slug,
+                    cand.manifest.slot,
+                    coverage_report(|k| cand.manifest.covers(k), body.has(AssetKey::Dance)),
+                );
                 found.push(cand);
             }
             Err(err) => eprintln!(
@@ -1044,6 +1021,27 @@ mod tests {
         assert!(
             !code.contains("M7 面板接线"),
             "菜单那六行的占位臂（\"点了只出声\"）不许复活：入口现在真的开面板"
+        );
+    }
+
+    /// **拍点台账（`prev_sprite`）只许由 `note_frame` 写**——与 Wayland `app.rs` 的同名门禁
+    /// 一条断言：裸赋值 `self.prev_sprite = intent.sprite` 在"本 tick 没有新帧"时把台账覆成
+    /// `None`（scheduler 只在帧变化 tick 发 `Some`）⇒ 叠层装上误判冷启，第二次跳舞不响
+    /// （真机 2026-11-28 判词 ③ 的形状；Wine 无声，这一格只有源码读得出）。
+    #[test]
+    fn the_beat_ledger_is_written_only_by_note_frame() {
+        let code = app_code();
+        assert_eq!(
+            code.matches("self.prev_sprite =").count(),
+            0,
+            "拍点台账又出现了 {} 处裸赋值 ⇒ 无新帧的 tick 会把它打回 None，装上那一格误判冷启",
+            code.matches("self.prev_sprite =").count()
+        );
+        assert_eq!(
+            code.matches("note_frame").count(),
+            1,
+            "台账口在 tick 环里恰好一次调用（实际 {} 处）；成 0 = 缝被拆了，成 2 = 有第二条台账",
+            code.matches("note_frame").count()
         );
     }
 

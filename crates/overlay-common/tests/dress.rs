@@ -1,4 +1,4 @@
-//! `overlay_common::dress` 那五条纯判据的读数。
+//! `overlay_common::dress` 那六条纯判据的读数。
 //!
 //! 这一批测试**不是新写的** —— 它们原来住在 `overlay-wayland/src/app.rs` 的 `mod tests` 里
 //! （P2/P3/P5 那几轮一条条长出来的），2026-11-23（M5e，M5 第二批）随判据本身搬到这里。
@@ -6,7 +6,8 @@
 //! 客户端将来跑的是同一个 `plan_restore`，若测试留在 wayland 那一侧，Win32 报的每一句
 //! "这一行是手工塞的"就从来没有被测过。
 //!
-//! ⚠️ 守恒：这九条是**移动**不是新增 ⇒ 全工作区测试总数不变。留在 `app.rs` 的那几条
+//! ⚠️ 守恒：这九条是**移动**不是新增 ⇒ 全工作区测试总数不变（末两条 `coverage_report`
+//! 是 2026-11-27 S5 的新增，不在这条守恒的范围内）。留在 `app.rs` 的那几条
 //! （`demo_mode_writes_nothing_while_a_real_store_keeps_the_row`、`the_ui_writes_the_very_file_
 //! the_next_process_opens`、`unworn_clears_the_row_and_demo_has_nothing_to_clear`、
 //! `the_row_payload_is_the_same_index_the_dress_page_cycles`、
@@ -14,10 +15,12 @@
 //! 那三样 IO 或源级形状，搬过来就要在本 crate 里链 `petstore`（`tests/no_platform_deps.rs`
 //! 不许）⇒ 它们的家仍在客户端那一侧。
 
+use petcore::behavior::AssetKey;
 use petcore::gacha::Owned;
 
 use overlay_common::dress::{
-    DressView, PickWear, dress_exempt_for, plan_pick_wear, plan_restore, split_body_row,
+    DressView, PickWear, coverage_report, dress_exempt_for, plan_pick_wear, plan_restore,
+    split_body_row,
 };
 
 /// P2 的三条读数 = [`DressView::select`] 的三档输入，各打各的。
@@ -320,4 +323,36 @@ fn a_body_row_is_not_an_accessory_note() {
         "只剩本体行却给出了配件说明：{:?}",
         plan.notes
     );
+}
+
+/// 覆盖行的分母 = 九个**底盘**状态（S5 修的那句谎：dance 是叠层，配件清单结构上不可能
+/// 覆盖它 —— 旧口径 `ALL` 让每一行诊断永久点名"缺 dance"，真缺件混进天天出现的谎里）。
+#[test]
+fn an_unbaked_dance_is_not_counted_as_a_missing_chassis_state() {
+    // 真实配件的形状：底盘九档全 cover、dance 一定不 cover（清单里没有这个键位）。
+    let line = coverage_report(|k| k != AssetKey::Dance, true);
+    assert!(line.contains("覆盖 9/9 底盘状态"), "{line}");
+    assert!(!line.contains('缺'), "全齐的九档不许再点名缺件：{line}");
+    assert!(
+        line.ends_with("· 叠层 dance 未烘（舞蹈帧配件让位）"),
+        "本体有 dance 而配件没烘 ⇒ 这一笔必须说清让位语义：{line}"
+    );
+    // 对照格：配件真烘了 dance（今天没有这种产物，接口不许把它读成缺件）⇒ 措辞翻"已烘"。
+    let baked = coverage_report(|_| true, true);
+    assert!(baked.contains("覆盖 9/9 底盘状态"), "{baked}");
+    assert!(baked.ends_with("· 叠层 dance 已烘"), "{baked}");
+}
+
+/// 本体没烘 dance ⇒ 整行**一个字都不提** dance：没有舞蹈帧，就没有"舞蹈帧配件让位"可报告。
+#[test]
+fn a_body_without_dance_says_nothing_about_dance() {
+    let full = coverage_report(|_| true, false);
+    assert!(full.contains("覆盖 9/9 底盘状态"), "{full}");
+    assert!(
+        !full.contains("dance"),
+        "没有舞蹈帧的本体不该谈叠层：{full}"
+    );
+    let partial = coverage_report(|k| matches!(k, AssetKey::Idle | AssetKey::Walk), false);
+    assert!(partial.contains("缺 "), "真缺底盘状态必须点名：{partial}");
+    assert!(!partial.contains("dance"), "{partial}");
 }

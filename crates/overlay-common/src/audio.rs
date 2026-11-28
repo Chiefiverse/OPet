@@ -22,7 +22,8 @@ pub struct SoundMap {
     #[serde(default)]
     pub transitions: HashMap<String, String>,
     /// 键 = `AssetKey::as_str()`（"dance"/"react"…），值 = 按帧号排的拍点列表。
-    /// 叠层动画从 frame N-1 前进到 frame N 时，该帧上所有拍点各触发一次。
+    /// 触发窗口见 [`sounds_for_tick`] 第②段：帧前进落在 `(prev, cur]`、叠层装上与循环回卷
+    /// 落在 `[0, cur]`。
     #[serde(default)]
     pub beats: HashMap<String, Vec<BeatEntry>>,
 }
@@ -105,14 +106,20 @@ pub fn sounds_for_tick<'a>(
         }
     }
 
-    // ② 拍点触发：当前格 frame 递增了，且 key 在 beats 表里
+    // ② 拍点触发。三个窗口，同一把尺（下界 `lower`）：
+    //    - 同键帧前进：`(prev.frame, cur.frame]`（既有口径）；
+    //    - 叠层装上（key 变了）：只查 **cur.key** 的、`frame ≤ cur.frame` 的拍点——正常落在
+    //      frame 0。旧动画的拍点不许跨界（换上新舞不该播旧舞的鼓点）；
+    //    - 循环回卷（同键、帧号倒退，如 idle 4 帧 3→0）：同样 `[0, cur.frame]`——否则
+    //      循环动画的 frame-0 拍点永远是哑的（与"叠层装上"同族的 bug 形状，一并修）。
+    //    `prev_sprite == None`（冷启首帧）⇒ 不播：出生即出声是噪声不是节拍。
     if let (Some(cur), Some(prev)) = (sprite, prev_sprite) {
-        if cur.key == prev.key && cur.frame > prev.frame {
-            let key_name = cur.key.as_str();
-            if let Some(entries) = map.beats.get(key_name) {
+        let retargeted = cur.key != prev.key || cur.frame < prev.frame;
+        let lower = if retargeted { 0 } else { prev.frame + 1 };
+        if cur.frame >= lower {
+            if let Some(entries) = map.beats.get(cur.key.as_str()) {
                 for e in entries {
-                    // frame 从 prev 递增到 cur，落在 (prev.frame, cur.frame] 区间内的拍点都触发
-                    if e.frame > prev.frame && e.frame <= cur.frame {
+                    if e.frame >= lower && e.frame <= cur.frame {
                         out.push(e.sound.as_str());
                     }
                 }
@@ -121,6 +128,19 @@ pub fn sounds_for_tick<'a>(
     }
 
     out
+}
+
+/// 更新「上一格 sprite」台账：**只在新帧来时覆写**。
+///
+/// `scheduler.advance()` 只在帧号变化的 tick 返回 `Some`，中间返回 `None` = "本 tick 没有新帧"，
+/// **不是** "没有帧"。拿 `intent.sprite` 直接赋值会把台账打成 `None` ⇒ 叠层装上那一格被
+/// [`sounds_for_tick`] 误判成冷启首帧（"出生即出声是噪声"那条闸反过来吃掉了真拍点）：60 Hz tick
+/// 对 12 fps 舞行，六个 tick 里五个发 `None`，装上恰好落进哑区的概率是 5/6。
+/// 真机 2026-11-28 第一轮踩实：只有第一次跳舞响，之后都不响。
+pub fn note_frame(ledger: &mut Option<SpriteFrame>, cur: Option<&SpriteFrame>) {
+    if let Some(c) = cur {
+        *ledger = Some(*c);
+    }
 }
 
 /// `State` → `sounds.json` 里 transitions 段的键名。用 Debug 格式的前缀（变体名 = PascalCase），
@@ -236,5 +256,194 @@ mod tests {
         };
         let got = sounds_for_tick(&map, &[], Some(&cur), Some(&prev));
         assert!(got.is_empty(), "Walk 不在 beats 表里，不该出声：{got:?}");
+    }
+
+    /// 本批主修：叠层装上的那一 tick key 变了 ⇒ 旧判据 `cur.key==prev.key && frame 递增`
+    /// 把它整个吃掉，dance 的 frame-0 拍点永远哑。
+    #[test]
+    fn a_frame_zero_beat_fires_when_the_overlay_is_installed() {
+        let mut map = SoundMap::default();
+        map.beats.insert(
+            "dance".into(),
+            vec![
+                BeatEntry {
+                    frame: 0,
+                    sound: "beat1.ogg".into(),
+                },
+                BeatEntry {
+                    frame: 3,
+                    sound: "beat2.ogg".into(),
+                },
+            ],
+        );
+        use petcore::behavior::AssetKey;
+        let prev = SpriteFrame {
+            key: AssetKey::Walk,
+            frame: 2,
+            frame_count: 4,
+            row: 10,
+            col: 0,
+        };
+        let cur = SpriteFrame {
+            key: AssetKey::Dance,
+            frame: 0,
+            frame_count: 6,
+            row: 40,
+            col: 0,
+        };
+        let got = sounds_for_tick(&map, &[], Some(&cur), Some(&prev));
+        assert_eq!(got, vec!["beat1.ogg"]);
+    }
+
+    #[test]
+    fn a_key_change_does_not_play_the_old_animations_beats() {
+        let mut map = SoundMap::default();
+        for key in ["walk", "dance"] {
+            map.beats.insert(
+                key.into(),
+                vec![BeatEntry {
+                    frame: 0,
+                    sound: format!("beat_{key}.ogg"),
+                }],
+            );
+        }
+        use petcore::behavior::AssetKey;
+        let prev = SpriteFrame {
+            key: AssetKey::Walk,
+            frame: 0,
+            frame_count: 4,
+            row: 10,
+            col: 0,
+        };
+        let cur = SpriteFrame {
+            key: AssetKey::Dance,
+            frame: 0,
+            frame_count: 6,
+            row: 40,
+            col: 0,
+        };
+        let got = sounds_for_tick(&map, &[], Some(&cur), Some(&prev));
+        assert_eq!(got, vec!["beat_dance.ogg"], "换上新动画只许播新动画的拍点");
+    }
+
+    #[test]
+    fn a_cold_first_frame_emits_no_beats() {
+        let mut map = SoundMap::default();
+        map.beats.insert(
+            "idle".into(),
+            vec![BeatEntry {
+                frame: 0,
+                sound: "beat.ogg".into(),
+            }],
+        );
+        use petcore::behavior::AssetKey;
+        let cur = SpriteFrame {
+            key: AssetKey::Idle,
+            frame: 0,
+            frame_count: 4,
+            row: 0,
+            col: 0,
+        };
+        let got = sounds_for_tick(&map, &[], Some(&cur), None);
+        assert!(got.is_empty(), "冷启首帧不许出声：{got:?}");
+    }
+
+    /// 同族第二个哑点：循环动画回卷（4 帧 3→0）时旧判据看的是"帧递增"⇒ frame-0 拍点永哑。
+    #[test]
+    fn a_looping_wrap_replays_the_frame_zero_beat() {
+        let mut map = SoundMap::default();
+        map.beats.insert(
+            "walk".into(),
+            vec![
+                BeatEntry {
+                    frame: 0,
+                    sound: "downbeat.ogg".into(),
+                },
+                BeatEntry {
+                    frame: 2,
+                    sound: "off.ogg".into(),
+                },
+            ],
+        );
+        use petcore::behavior::AssetKey;
+        let prev = SpriteFrame {
+            key: AssetKey::Walk,
+            frame: 3,
+            frame_count: 4,
+            row: 10,
+            col: 0,
+        };
+        let cur = SpriteFrame { frame: 0, ..prev };
+        let got = sounds_for_tick(&map, &[], Some(&cur), Some(&prev));
+        assert_eq!(
+            got,
+            vec!["downbeat.ogg"],
+            "回卷只落在 [0, cur]，frame-2 不该补播"
+        );
+    }
+
+    /// 真机 2026-11-28 判词 ③ 红的形状（"之后再点跳舞都不响"）：scheduler 只在帧变化 tick 发
+    /// `Some`，中间连发 `None`。台账若是裸赋值就被打空 ⇒ 装上那一格误判冷启 ⇒ frame-0 拍点哑、
+    /// 叠层内的后续拍点同样哑。`note_frame` 的"只在新帧来时覆写"就是这一族的缝。
+    #[test]
+    fn sparse_ticks_do_not_silence_the_overlay_beats() {
+        let mut map = SoundMap::default();
+        map.beats.insert(
+            "dance".into(),
+            vec![
+                BeatEntry {
+                    frame: 0,
+                    sound: "beat1.ogg".into(),
+                },
+                BeatEntry {
+                    frame: 3,
+                    sound: "beat2.ogg".into(),
+                },
+            ],
+        );
+        use petcore::behavior::AssetKey;
+        let walk2 = SpriteFrame {
+            key: AssetKey::Walk,
+            frame: 2,
+            frame_count: 4,
+            row: 10,
+            col: 0,
+        };
+        let mut ledger = Some(walk2);
+        // 舞装上前连吃 4 个无新帧 tick（60 Hz tick vs 12 fps 舞行的真实形状）
+        for _ in 0..4 {
+            note_frame(&mut ledger, None);
+        }
+        assert_eq!(ledger, Some(walk2), "None tick 不许把台账打空");
+        let dance0 = SpriteFrame {
+            key: AssetKey::Dance,
+            frame: 0,
+            frame_count: 6,
+            row: 40,
+            col: 0,
+        };
+        let got = sounds_for_tick(&map, &[], Some(&dance0), ledger.as_ref());
+        assert_eq!(
+            got,
+            vec!["beat1.ogg"],
+            "稀疏 tick 之后装上的那一格仍须响 frame-0 拍点"
+        );
+        note_frame(&mut ledger, Some(&dance0));
+        for _ in 0..4 {
+            note_frame(&mut ledger, None);
+        }
+        let dance3 = SpriteFrame { frame: 3, ..dance0 };
+        let got = sounds_for_tick(&map, &[], Some(&dance3), ledger.as_ref());
+        assert_eq!(got, vec!["beat2.ogg"], "frame-3 的拍点不被中间的 None 吃掉");
+        // 放完交还基底，第二次装上照响（判词 ③ 的原话形状）
+        let walk3 = SpriteFrame {
+            key: AssetKey::Walk,
+            frame: 3,
+            ..walk2
+        };
+        note_frame(&mut ledger, Some(&walk3));
+        note_frame(&mut ledger, None);
+        let got = sounds_for_tick(&map, &[], Some(&dance0), ledger.as_ref());
+        assert_eq!(got, vec!["beat1.ogg"], "第二次装上同样须响 frame-0 拍点");
     }
 }

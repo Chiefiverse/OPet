@@ -103,6 +103,21 @@ impl AssetKey {
         AssetKey::Dance,
     ];
 
+    /// 底盘九键 = `State::asset_key` 的全部映射目标 = `ALL[..9]`。配件覆盖诊断的分母
+    /// 用它，不用 `ALL` —— `Dance` 是叠加层，配件缺它不是"缺状态"（批2 裁决①：
+    /// 舞蹈帧配件让位是行为，不是缺陷）。
+    pub const CHASSIS: [AssetKey; 9] = [
+        AssetKey::Idle,
+        AssetKey::Walk,
+        AssetKey::Run,
+        AssetKey::Stop,
+        AssetKey::Jump,
+        AssetKey::Climb,
+        AssetKey::Sleep,
+        AssetKey::Turn,
+        AssetKey::React,
+    ];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             AssetKey::Idle => "idle",
@@ -120,6 +135,12 @@ impl AssetKey {
 
     pub fn from_key(s: &str) -> Option<AssetKey> {
         AssetKey::ALL.into_iter().find(|k| k.as_str() == s)
+    }
+
+    /// 一次性（非循环）键的**唯一**解析口：`--action-map` 与 IPC `pet.oneshot` 共用
+    /// 同一把尺（stop/jump/turn/react/dance），不许出现第二套"哪些能一次性叠加"的词汇表。
+    pub fn parse_one_shot(s: &str) -> Option<AssetKey> {
+        Self::from_key(s).filter(|k| !k.loops())
     }
 
     /// 循环动画（走路、奔跑、爬、睡）vs 一次性动画（停、跳、转身、摸头）。
@@ -422,7 +443,7 @@ pub const TRANSITION_TABLE: &[Edge] = &[
         from: EdgeFrom::AnyGrounded,
         to: State::Sleep,
         trigger: Trigger::ManualSleep,
-        guard: "菜单/快捷键暂停",
+        guard: "opet ctl pet.pause 手动暂停（2026-11-28 起菜单该行已换「跳舞」）",
         added_in_impl: true,
     },
     Edge {
@@ -565,6 +586,33 @@ mod tests {
                 "State::{s:?} must not map to Dance (it is one-shot only)"
             );
         }
+    }
+
+    #[test]
+    fn the_chassis_keys_are_the_nine_state_targets() {
+        assert_eq!(AssetKey::CHASSIS, AssetKey::ALL[..9]);
+        assert!(!AssetKey::CHASSIS.contains(&AssetKey::Dance));
+        for s in State::ALL {
+            assert!(
+                AssetKey::CHASSIS.contains(&s.asset_key()),
+                "State::{s:?} 的映射目标 {:#?} 必须属于底盘九键",
+                s.asset_key()
+            );
+        }
+    }
+
+    #[test]
+    fn a_one_shot_key_accepts_only_the_five_oneshot_keys() {
+        for k in AssetKey::ALL {
+            assert_eq!(
+                AssetKey::parse_one_shot(k.as_str()),
+                if k.loops() { None } else { Some(k) },
+                "parse_one_shot 必须与 loops() 逐键一致：{k:?}"
+            );
+        }
+        assert_eq!(AssetKey::parse_one_shot("dance"), Some(AssetKey::Dance));
+        assert_eq!(AssetKey::parse_one_shot("walk"), None);
+        assert_eq!(AssetKey::parse_one_shot("boogie"), None);
     }
 
     #[test]

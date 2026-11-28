@@ -535,7 +535,7 @@ fn sleeping() -> HashSet<EdgeKey> {
     b.run(1);
     b.assert_edge(State::Sleep, State::Idle, Trigger::Wakeup);
 
-    // 菜单暂停（睡眠开关要开着）
+    // 手动暂停（原菜单「暂停」行，2026-11-28 起该行换「跳舞」⇒ 走 opet ctl pet.pause；睡眠开关要开着）
     let mut c = Harness::new(cfg_climbing(30.0, 8.0), 103, stage(1000.0, 600.0));
     c.goto_state(State::Idle, 300);
     c.send(Command::Go(Action::Sleep));

@@ -55,6 +55,14 @@ pub struct Settings {
     pub motion_from: ValueSource,
     pub volume: u8,
     pub volume_from: ValueSource,
+    /// 静音开关**覆盖前**的那个音量数（链条算出 `volume` 的那一步顺手留下）。
+    /// 存在理由 = 屏上「取消静音」要有东西可还原：`volume` 在静音时恒 0，直接从它反推会把
+    /// 文件里的 `volume = "30"` 还原成 0。`muted == false` 时它恒等于 `volume`。
+    pub volume_base: u8,
+    /// `[audio] muted` / `--volume off|0` 的静音布尔。屏上「静音/取消静音」行读的就是它。
+    /// ⚠️ 它是 `volume` 的**上游**而不是并列事实：muted=true 时 `volume` 恒 0，两者不是各说各话
+    /// （"muted=true 等价 volume=0"那条既有判据，见 resolve_volume）。
+    pub muted: bool,
     /// 文件/环境变量里的值认不出来时的说明（**调用方必须打印**；见模块头的两条路）。
     pub notices: Vec<String>,
 }
@@ -115,7 +123,8 @@ impl Settings {
             }
         }
 
-        let (volume, volume_from) = resolve_volume(cli_volume, file_audio, &mut notices)?;
+        let (volume, volume_from, muted, volume_base) =
+            resolve_volume(cli_volume, file_audio, &mut notices)?;
 
         Ok(Self {
             lang,
@@ -124,13 +133,15 @@ impl Settings {
             motion_from,
             volume,
             volume_from,
+            volume_base,
+            muted,
             notices,
         })
     }
 
     /// 一行生效值摘要（启动时打印；验收 §6-4 读的就是这一行）。
     pub fn summary(&self) -> String {
-        format!(
+        let mut line = format!(
             "ui: lang = {}（{}，自名 {}）｜ motion = {}（{}）｜ volume = {}%（{}）",
             self.lang.code(),
             self.lang_from.as_str(),
@@ -139,7 +150,12 @@ impl Settings {
             self.motion_from.as_str(),
             self.volume,
             self.volume_from.as_str(),
-        )
+        );
+        // 静音是音量之上的独立开关，只在开着时点名（默认不吵，同 lang 自名那一档的克制）。
+        if self.muted {
+            line.push_str("｜ 静音 = on");
+        }
+        line
     }
 
     /// 把生效值与所有出声条目打到 stderr。顺序刻意是"**先摘要后抱怨**"：真机排查时第一行
@@ -184,34 +200,44 @@ fn resolve_motion(
 pub const VOLUME_DEFAULT: u8 = 80;
 
 /// `volume` = CLI → 文件 → 默认三档（同 `motion` 无环境变量级）。
-/// 接受 `0..=100` 纯数字或 `off`（= 0）。`muted = "true"` 等价于 volume = 0。
+/// 接受 `0..=100` 纯数字或 `off`（= 0）。
+///
+/// 返回 `(生效 volume, volume 的来源, muted, 覆盖前的音量数)`。**mute 是上游**：`muted = "true"`（文件）或
+/// `--volume off|0`（CLI）都会把 `volume` 归零，于是"muted=true 等价 volume=0"这条既有判据
+/// 天然成立（屏上静音行与出声判定共用这一个出口，不是两处各写各的）。
+/// ⚠️ 文件里同时有 `volume = "30"` 与 `muted = "true"` 时**以静音为准**（volume=0）：
+/// "音量不做，静音做"这一格里，用户能勾的就是那个开关，音量数只是被它覆盖。
+/// 第四项是那个**被覆盖的数**本身——「取消静音」还原它，不还原 `volume`（那时它已是 0）。
 fn resolve_volume(
     cli: Option<&str>,
     file_audio: FileAudio<'_>,
     notices: &mut Vec<String>,
-) -> Result<(u8, ValueSource), String> {
+) -> Result<(u8, ValueSource, bool, u8), String> {
     if let Some(v) = cli {
-        let parsed = parse_volume(v);
-        return match parsed {
-            Some(n) => Ok((n, ValueSource::Cli)),
+        return match parse_volume(v) {
+            Some(n) => Ok((n, ValueSource::Cli, n == 0, n)),
             None => Err(unknown_volume(v)),
         };
     }
-    if let Some(raw) = file_audio.volume {
-        return match parse_volume(raw) {
-            Some(n) => Ok((n, ValueSource::ConfigFile)),
+    // 先算音量数的档位（坏值仍走 notice 那条，与原行为一致），再让 muted 决定生效率。
+    let (base, from) = match file_audio.volume {
+        Some(raw) => match parse_volume(raw) {
+            Some(n) => (n, ValueSource::ConfigFile),
             None => {
                 notices.push(format!(
                     "config.toml 里 [audio] volume = {raw:?} 认不出来（只支持 0–100 或 off）⇒ 用默认 {VOLUME_DEFAULT}"
                 ));
-                Ok((VOLUME_DEFAULT, ValueSource::Default))
+                (VOLUME_DEFAULT, ValueSource::Default)
             }
-        };
+        },
+        None => (VOLUME_DEFAULT, ValueSource::Default),
+    };
+    let muted = file_audio.muted == Some("true");
+    if muted {
+        Ok((0, ValueSource::ConfigFile, true, base))
+    } else {
+        Ok((base, from, false, base))
     }
-    if file_audio.muted == Some("true") {
-        return Ok((0, ValueSource::ConfigFile));
-    }
-    Ok((VOLUME_DEFAULT, ValueSource::Default))
 }
 
 fn parse_volume(raw: &str) -> Option<u8> {
@@ -655,5 +681,79 @@ mod tests {
             "{:?}",
             s.notices
         );
+    }
+
+    /// 屏上「静音/取消静音」行读的是这个 `muted` 布尔，不是"volume 恰好 0"。
+    /// 钉四条：文件 muted 键、CLI off/0、两者皆无 = false、以及"volume 数字 + muted=true 时静音赢"。
+    #[test]
+    fn the_muted_flag_is_its_own_ladder_and_wins_over_the_volume_number() {
+        // 缺省未静音
+        let s = Settings::resolve(None, None, None, file(None, None), no_audio(), None).unwrap();
+        assert!(!s.muted);
+        assert_eq!(s.volume, VOLUME_DEFAULT);
+
+        // 文件 muted = "true" ⇒ 静音，且 volume 归 0
+        let s = Settings::resolve(
+            None,
+            None,
+            None,
+            file(None, None),
+            FileAudio {
+                volume: None,
+                muted: Some("true"),
+            },
+            None,
+        )
+        .unwrap();
+        assert!(
+            s.muted,
+            "muted=true 必须把这个布尔立起来，行标签才读得出\"取消静音\""
+        );
+        assert_eq!(s.volume, 0);
+
+        // ★ 静音赢：文件同时有 volume="30" 与 muted="true" ⇒ 生效是 0（不是 30）
+        let s = Settings::resolve(
+            None,
+            None,
+            None,
+            file(None, None),
+            FileAudio {
+                volume: Some("30"),
+                muted: Some("true"),
+            },
+            None,
+        )
+        .unwrap();
+        assert!(s.muted);
+        assert_eq!(
+            s.volume, 0,
+            "音量数存在时静音开关仍覆盖它 ⇒ 用户勾的就是那个开关"
+        );
+        assert_eq!(
+            s.volume_base, 30,
+            "「取消静音」还原的是被覆盖的那个数，不是已经归零的生效值"
+        );
+
+        // CLI off / 0 ⇒ 静音（命令行档，与文件档同一出口）
+        let s =
+            Settings::resolve(None, None, Some("off"), file(None, None), no_audio(), None).unwrap();
+        assert!(s.muted);
+        assert_eq!((s.volume, s.volume_from), (0, ValueSource::Cli));
+
+        // muted = "false" ⇒ 未静音（显式解静音读回 false，不是"缺省"）
+        let s = Settings::resolve(
+            None,
+            None,
+            None,
+            file(None, None),
+            FileAudio {
+                volume: Some("50"),
+                muted: Some("false"),
+            },
+            None,
+        )
+        .unwrap();
+        assert!(!s.muted);
+        assert_eq!(s.volume, 50);
     }
 }

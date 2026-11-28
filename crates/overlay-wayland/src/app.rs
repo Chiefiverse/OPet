@@ -79,7 +79,8 @@ use overlay_common::accounting::{Counters, Source, Tick, attribute_of, classify_
 // 换装的那几条**纯**判据（M5e 上提，理由与上面那一条一模一样：纯决策在共用层，IO 与像素留在
 // 各家）。这一文件里只留调用点，和 `WornWrite`/`write_equip`/`clear_equip` 那三个落库胶水。
 use overlay_common::dress::{
-    BODY_SLOT, DressView, PickWear, dress_exempt_for, plan_pick_wear, plan_restore, split_body_row,
+    BODY_SLOT, DressView, PickWear, coverage_report, dress_exempt_for, plan_pick_wear,
+    plan_restore, split_body_row,
 };
 
 // 报表与库扫描层（M7-b 前置上提，2026-11-24，理由写在新 crate 的 `lib.rs` 顶上）。
@@ -532,6 +533,8 @@ pub fn run(opts: Options) -> Result<(), String> {
         // `$HOME` 与 `$XDG_DATA_HOME` 都读不到 ⇒ **没有库**，同上：换件表空，不是错误。
         _ => Vec::new(),
     };
+    // 死映射启动告警（批2-S2）：路由指到这个包没烘的动画 = 点了没反应的静默死键 ⇒ 点名。
+    overlay_common::action_map::warn_dead(opts.action_map, manifest);
     let regions = body_regions.clone();
     let logical = (
         manifest.grid.w + (SURFACE_MARGIN as u32) * 2,
@@ -916,43 +919,18 @@ fn discover_accessories(
                         cand.id, cand.slug, cand.id, cand.slug
                     );
                 }
-                // **覆盖哪些状态**必须打出来，而且缺的时候要把缺的点名。这条行是本轮唯一的
+                // **覆盖哪些底盘状态**必须打出来，而且缺的时候要把缺的点名。这条行是本轮唯一的
                 // "为什么有些动作看不到帽子"的出口：清单只声明 `idle` 是一件**合法**的配件
                 // （`covers()` 为假 ⇒ `blit_cell` 按设计不叠），而它上屏后的形状与"叠加坏了"
-                // 一模一样，只有这一行分得开两者。
-                let all = AssetKey::ALL;
-                let have: Vec<&str> = all
-                    .iter()
-                    .filter(|k| cand.manifest.covers(**k))
-                    .map(|k| k.as_str())
-                    .collect();
-                if have.len() == all.len() {
-                    eprintln!(
-                        "accessories:   {} 叠 {:?} 档 · 覆盖 {}/{} 状态 · 轮廓 {} 格 · sheet 未解（穿上才读）",
-                        cand.slug,
-                        cand.manifest.slot,
-                        have.len(),
-                        all.len(),
-                        cand.merged.frame_count()
-                    );
-                } else {
-                    let miss: Vec<&str> = all
-                        .iter()
-                        .filter(|k| !cand.manifest.covers(**k))
-                        .map(|k| k.as_str())
-                        .collect();
-                    eprintln!(
-                        "accessories:   {} 叠 {:?} 档 · 覆盖 {}/{} 状态 ⇒ **只有这 {} 档会看到它**（缺 {}）\
-                         · 轮廓 {} 格 · sheet 未解（穿上才读）",
-                        cand.slug,
-                        cand.manifest.slot,
-                        have.len(),
-                        all.len(),
-                        have.len(),
-                        miss.join(","),
-                        cand.merged.frame_count()
-                    );
-                }
+                // 一模一样，只有这一行分得开两者。措辞出口 = `dress::coverage_report`（三家
+                // 共用一份）；分母 = 底盘九档，dance 是叠层、绝不计入"缺"（S5 修的那句谎）。
+                eprintln!(
+                    "accessories:   {} 叠 {:?} 档 · {} · 轮廓 {} 格 · sheet 未解（穿上才读）",
+                    cand.slug,
+                    cand.manifest.slot,
+                    coverage_report(|k| cand.manifest.covers(k), body.has(AssetKey::Dance)),
+                    cand.merged.frame_count()
+                );
                 found.push(cand);
             }
             Err(err) => eprintln!(
@@ -1031,7 +1009,8 @@ fn decode(cand: &Candidate) -> Result<Equipped, String> {
 ///
 /// 配件那支的 `covers(key)` 那道门是**数据决定的可见性**：一份只声明 `idle` 的配件，在
 /// `walk` 那 4 行就是不叠。这不是 bug 也不是"没画出来"，所以它必须在启动时被读出来 ——
-/// 见 [`discover_accessories`] 那行 `覆盖 N/9 状态`。
+/// 见 [`discover_accessories`] 那行 `覆盖 N/9 底盘状态`（分母 = `AssetKey::CHASSIS`，
+/// 叠层 dance 由句尾单独一笔说明，不混进"缺"）。
 // 参数表 = `Atlas::blit` 的几何六项 + 两个来源 + 一个 `AssetKey`；把它压成结构体只是把
 // lint 的门槛挪个地方，而 `cell` 与 `dst_wh` 同为 `(u32, u32)` 反而多出一个可静默对调的形状。
 #[allow(clippy::too_many_arguments)]
@@ -1874,7 +1853,13 @@ impl App {
     fn panel_rows(&mut self, kind: PanelKind) -> Result<Vec<panel::PanelRow>, String> {
         let lang = self.ui.lang;
         match kind {
-            PanelKind::Settings => Ok(panel::settings_rows(lang, self.ui.motion)),
+            PanelKind::Settings => Ok(panel::settings_rows(
+                lang,
+                self.ui.motion,
+                // 「点了没效果不进面板」同一原则：没有音频面（没带清单/没有 sounds.json/
+                // 系统放音程序缺失）就不摆静音行。
+                self.audio.as_ref().map(|_| self.ui.muted),
+            )),
             PanelKind::Collection {
                 tab: CollectionTab::Owned,
                 page,
@@ -2238,6 +2223,19 @@ impl App {
     /// 而不是各 `match` 分支里"的纪律（门禁 = `an_info_row_is_hit_but_never_activates_...`）。
     /// 面板没有"忙"相位 ⇒ `press` 只滤 `Info`，这里那臂因此**不可达**，写出来是为了以后
     /// 加一种行而忘了决定它点不点得着时，`match` 会红而不是静默默认成"不可点"。
+    /// 一次性叠层的**唯一新增派发口**（菜单「跳舞」行 + IPC `pet.oneshot` 共用）：
+    /// 没烘 ⇒ 不办事（与 dbl/menu 两处的 `manifest.has` 同一把尺，零指纹税），烘了 ⇒
+    /// 交 `Command::OneShot`。**不收面**：面板上办事的行（`Wear`/`Body`）都不收面，
+    /// 收面归 `Close` 一格；宠物在面板背后照常放舞。
+    fn send_one_shot(&mut self, key: AssetKey) {
+        if !self.manifest.has(key) {
+            return;
+        }
+        if let Some(sim) = self.sim.as_mut() {
+            sim.send(Command::OneShot(key));
+        }
+    }
+
     fn on_panel_press(&mut self, at: (f32, f32)) {
         let Some(item) = self.panel.as_ref().and_then(|p| panel::press(&p.items, at)) else {
             return;
@@ -2285,6 +2283,7 @@ impl App {
                     g.verify_lines(l, s)
                 });
             }
+            panel::PanelItem::Mute => self.toggle_mute(),
             panel::PanelItem::Close => self.close_panel(),
         }
     }
@@ -2344,7 +2343,9 @@ impl App {
             menu::MenuItem::Run => self.send_action(Action::Run),
             menu::MenuItem::Jump => self.send_action(Action::Jump),
             menu::MenuItem::Climb => self.send_action(Action::Climb),
-            menu::MenuItem::Pause => self.send_action(Action::Sleep),
+            // 「暂停」位在真机 2026-11-28 判词后换成「跳舞」（走 `send_one_shot` 唯一判定口，
+            // 没烘 dance 的包点了静默不动作）；`Action::Sleep` 仍由内核空闲超时与 §3.12 触达。
+            menu::MenuItem::Dance => self.send_one_shot(AssetKey::Dance),
             menu::MenuItem::Equip => self.equip(),
             menu::MenuItem::Unequip => self.unequip(),
             menu::MenuItem::NextOutfit => self.cycle_accessory(),
@@ -2414,14 +2415,15 @@ impl App {
         eprintln!("ui: 收到退出请求（菜单或控制套接字）⇒ 收尾并打退出摘要");
     }
 
-    /// 动作页四行 + 暂停那一行 ⇒ 一条 `Command::Go`，**不在客户端预判内核会不会响应**。
+    /// 动作页四行 ⇒ 一条 `Command::Go`，**不在客户端预判内核会不会响应**。
+    /// （「跳舞」行不在这条路上：它走 `send_one_shot` 那个"屏上有舞才放"的唯一判定口。）
     ///
     /// 为什么不预过滤（为什么不灰掉"现在点没用"的行）：那要求每次绘制都读 `sim.state`/`world`
     /// ⇒ **内核几何变成绘图的输入** ⇒ "落地了吗？""这动作开着吗？"每个判据都要变成签名的一个
     /// 字段，而"灰掉的行"正是本项目禁止的假按钮形状反过来 —— 画一个客户端读不到的、而且
     /// 在绘制与点击之间内核自己就能改掉的状态。内核本来就把这些全吸收了：下坠中 `Go(Walk)`
     /// 被 `handle_go` 丢掉；睡着时任何别的动作先 `goto(Idle, Wakeup)`（⇒ **"点动作页任意一行
-    /// = 唤醒它"是内核既有语义，不是权宜**）；睡着再点"暂停"无副作用。这和 CLI 的形状一致
+    /// = 唤醒它"是内核既有语义，不是权宜**）。这和 CLI 的形状一致
     /// （CLI 是盲发的），也是 §3.3"指令目标不预剪枝"那条原则换到 UI 面。
     ///
     /// 连带后果，**明写而不是藏起来**：宠物正在下坠时点"走路"就是什么都不发生。真机门禁里
@@ -2814,6 +2816,9 @@ impl App {
         if let Some(sim) = self.sim.as_mut() {
             sim.swap_manifest(m);
         }
+        // 换本体 = 死映射的第二条路：新包未必烘着 `--action-map` 指的那支动画。
+        // 这不是第二个判据，是同一个判据（`warn_dead`）的第二个时机。
+        overlay_common::action_map::warn_dead(self.opts.action_map, m);
 
         // —— 第 6 步：按**新本体**重跑配件发现 ⇒ `fits` 不含新 `slug` 的那几件当场出局
         // （`AccessoryManifest::validate_against` 比的就是 `body.slug`），出局的每一件走既有的
@@ -3256,6 +3261,35 @@ impl App {
         self.persist_ui_key(petstore::config::KEY_MOTION, next.code(), from_cli);
     }
 
+    /// 点「静音/取消静音」行：翻 `Settings.muted`，本进程立刻生效 + 当场写回 `[audio] muted`，
+    /// 与 [`Self::cycle_motion`] 同一条路（`from_cli` 读的是音量档——`--volume` 是这行唯一
+    /// 能在启动时压过文件的参数）。
+    ///
+    /// **还原源是 `volume_base`，不是 `volume`**：静音时 `volume` 恒 0，从它反推会把文件里的
+    /// `volume = "30"` 解成"没声"（settings.rs 那条 ladder 测例钉的就是这个形状）。
+    ///
+    /// ⚠️ 与 motion 行同族：**不给菜单置 `force_draw`**——变的只有面板那一行的字，而字进
+    /// `content_sig` ⇒ [`Self::refresh_panel_rows`] 之后下一 tick 闸门自己放行。
+    fn toggle_mute(&mut self) {
+        let next = !self.ui.muted;
+        let from_cli = self.ui.volume_from == settings::ValueSource::Cli;
+        self.ui.muted = next;
+        self.ui.volume = if next { 0 } else { self.ui.volume_base };
+        if let Some(ref mut a) = self.audio {
+            a.set_volume(self.ui.volume);
+        }
+        self.refresh_panel_rows();
+        eprintln!(
+            "ui: 静音 → {}（转换音与拍点立刻跟着变）",
+            if next { "on" } else { "off" }
+        );
+        self.persist_audio_key(
+            petstore::config::KEY_MUTED,
+            if next { "true" } else { "false" },
+            from_cli,
+        );
+    }
+
     /// 点菜单/面板上那个「概率」格子：见 [`published_rates_lines`]（不碰库、五行整）。
     fn rates_lines(&self) -> Result<Vec<String>, String> {
         published_rates_lines(self.ui.lang)
@@ -3300,7 +3334,20 @@ impl App {
         self.ui_error = Some(msg);
     }
 
-    /// 点设置行 = **当场写回 `config.toml`**（拍板④：「窗口中显示相关的内容，并实现功能」）。
+    /// `[ui]` 段的写回入口（[`Self::cycle_lang`] / [`Self::cycle_motion`] 用）。
+    fn persist_ui_key(&mut self, key: &str, value: &str, from_cli: bool) {
+        self.persist_key(petstore::config::write_ui_key, key, value, from_cli);
+    }
+
+    /// [`Self::persist_ui_key`] 的 `[audio]` 版：屏上「静音/取消静音」行是唯一写者。
+    /// 与 ui 键**不并成同一个函数**——`write_ui_key` 的允许集只认 `lang/motion`，把 `muted`
+    /// 递过去是点名拒绝（`the_audio_writer_only_touches_audio_keys` 钉着）。
+    fn persist_audio_key(&mut self, key: &str, value: &str, from_cli: bool) {
+        self.persist_key(petstore::config::write_audio_key, key, value, from_cli);
+    }
+
+    /// 点设置行 = **当场写回 `config.toml`**（拍板④：「窗口中显示相关的内容，并实现功能」）的
+    /// 唯一落点，`[ui]` 与 `[audio]` 两个段共用这一份形状。
     ///
     /// 写法只有 [`petstore::config::write_ui_key`] 一处（读改写走 `toml_edit` 保 decor，落盘前
     /// 与落盘后各用**我们自己的** reader 判一遍，禁止 writer 拿自己的 parser 验自己 —— 五条规则
@@ -3313,8 +3360,14 @@ impl App {
     ///   那一行此刻写的就是新值；
     /// · **优先关系不因写回而改变**：`--lang`/`--motion` 高于文件（§4.6 那条链），所以从
     ///   命令行启动的那次要明说"不带参数重启才看得见"，不然用户会以为点了等于没生效。
-    fn persist_ui_key(&mut self, key: &str, value: &str, from_cli: bool) {
-        match petstore::config::write_ui_key(key, value) {
+    fn persist_key(
+        &mut self,
+        write: fn(&str, &str) -> Result<std::path::PathBuf, String>,
+        key: &str,
+        value: &str,
+        from_cli: bool,
+    ) {
+        match write(key, value) {
             Ok(path) => {
                 self.ui_error = None;
                 eprintln!(
@@ -3511,6 +3564,13 @@ impl App {
                     format!("不认识的语言码 {want:?}（只认 --help 列的那四码）"),
                 )),
             },
+            // 一次性叠层：**走 S3 那个唯一派发口**，不在这里另写 `sim.send`——
+            // "屏上有舞才放"的判定只有 `send_one_shot` 一处。包没烘 dance ⇒ 静默无动作
+            // （协议层已保证键名在一次性集里，"这一只有没有"是资产事实不是请求错误）。
+            Effect::OneShot(key) => {
+                self.send_one_shot(key);
+                Ok(None)
+            }
             // 协议层拒掉的东西到不了这里（`crate::ipc` 直接发回 `handle` 给的应答），
             // 走到这说明成帧层写错了一臂 —— 那是接线 bug，如实报 internal。
             Effect::Reply(_) => Err((
@@ -3620,8 +3680,8 @@ impl App {
                 if let Some(ref audio) = self.audio {
                     let cur = intent.sprite.as_ref();
                     audio.play_for_tick(&transitions, cur, self.prev_sprite.as_ref());
+                    overlay_common::audio::note_frame(&mut self.prev_sprite, cur);
                 }
-                self.prev_sprite = intent.sprite;
                 self.present(&intent);
             }
         }
@@ -5097,6 +5157,32 @@ mod tests {
         );
     }
 
+    /// **拍点台账（`prev_sprite`）只许由 `note_frame` 写**——真机 2026-11-28 判词 ③ 红的形状：
+    /// 裸赋值 `self.prev_sprite = intent.sprite` 在"本 tick 没有新帧"时把台账覆成 `None`
+    /// （scheduler 只在帧变化 tick 发 `Some`），叠层装上那一格 6 个 tick 里 5 个会误判成冷启
+    /// ⇒ 只有第一次跳舞响，之后再点都不响。这条门禁让"裸赋值"在结构上不可能复发。
+    /// needle 不带左括号 = 批1 源级门禁的同族教训（`include_str!` 把注释也数进去）。
+    #[test]
+    fn the_beat_ledger_is_written_only_by_note_frame() {
+        let src = include_str!("app.rs");
+        let code = src
+            .split("\nmod tests {")
+            .next()
+            .expect("本文件有 `mod tests`，切不出来说明结构变了");
+        assert_eq!(
+            code.matches("self.prev_sprite =").count(),
+            0,
+            "拍点台账又出现了 {} 处裸赋值 ⇒ 无新帧的 tick 会把它打回 None，装上那一格误判冷启",
+            code.matches("self.prev_sprite =").count()
+        );
+        assert_eq!(
+            code.matches("note_frame").count(),
+            1,
+            "台账口在 tick 环里恰好一次调用（实际 {} 处）；成 0 = 缝被拆了，成 2 = 有第二条台账",
+            code.matches("note_frame").count()
+        );
+    }
+
     #[test]
     fn every_locale_pull_line_is_sayable_with_the_bundled_font() {
         // 抽一次真东西，逐 locale 过一遍：这条抓的是"某个 locale 的模板里有一个没进子集的字"
@@ -5150,10 +5236,17 @@ mod tests {
         // 同一个数。把这两层拆开选就等于"用 1× 折出来的行去判 1.5× 的预算"，那是两个口径。
         for scale in [1.0f32, 1.5] {
             for lang in Lang::ALL {
-                let mut sets: Vec<(PanelKind, Vec<panel::PanelRow>)> = vec![(
-                    PanelKind::Settings,
-                    panel::settings_rows(lang, Motion::Full),
-                )];
+                // 静音行两档都量：「取消静音」比「静音」长，最坏情况纪律同 motion 三档那一段。
+                let mut sets: Vec<(PanelKind, Vec<panel::PanelRow>)> = vec![
+                    (
+                        PanelKind::Settings,
+                        panel::settings_rows(lang, Motion::Full, Some(false)),
+                    ),
+                    (
+                        PanelKind::Settings,
+                        panel::settings_rows(lang, Motion::Full, Some(true)),
+                    ),
+                ];
                 for tab in CollectionTab::ALL {
                     let lines = g
                         .tab_lines(tab, lang, scale)
@@ -5275,8 +5368,8 @@ mod tests {
         let combos = 2 * Lang::ALL.len();
         assert_eq!(
             screens,
-            combos * (panel::CollectionTab::ALL.len() + 3) + album_screens,
-            "应当量满 两档缩放 × 四 locale × (收藏册三屏 + 设置默认 + 概率 + 复核) 再叠加逐件册的每一页（每轮 {} 页）",
+            combos * (panel::CollectionTab::ALL.len() + 4) + album_screens,
+            "应当量满 两档缩放 × 四 locale × (收藏册三屏 + 设置静音两档 + 概率 + 复核) 再叠加逐件册的每一页（每轮 {} 页）",
             album_screens / combos
         );
         assert_eq!(
@@ -6643,6 +6736,44 @@ mod tests {
             differ > 0,
             "段序写反而每一格都画得一样 ⇒ 集合根本没按清单分段取像素，上面那条是假绿"
         );
+    }
+
+    /// dance 帧走的是与 idle/run **完全同一条**换算链，且全程没有特判：
+    /// `states.dance.rows` 声明全局行号 ⇒ 内核 `cell()` 原样交行号 ⇒ 像素归属只由
+    /// `locate()` 现算。这是 S7 占位舞包"6 行进第二张"的纯函数预演 —— 链路若在这里就对，
+    /// 真上屏只剩接线；在这里就错，多 sheet 的地基判据（§6.1.27）本身得重新看。
+    #[test]
+    fn a_dance_frame_maps_to_the_row_the_manifest_declares() {
+        let m = Manifest::parse(
+            r#"{"format":3,"slug":"tiny","grid":{"cols":8,"rows":6,"w":16,"h":16},
+               "sheets":[{"file":"sheet.webp","rows":4},{"file":"dance.webp","rows":2}],
+               "states":{"idle":{"rows":[0,1],"fps":8,"loop":true},
+                         "run":{"rows":[2,3],"fps":16,"loop":true},
+                         "dance":{"rows":[4,5],"fps":12,"loop":false}},
+               "anchor":{"feet":[8,15]}}"#,
+        )
+        .expect("idle+run+dance 三段式清单该合法");
+        assert!(m.has(AssetKey::Dance), "has(Dance) 该读到 states.dance");
+        assert_eq!(m.frame_count(AssetKey::Dance), 2, "行数 = 帧数（一帧一行）");
+        // 逐帧：行号 = 清单声明的全局行，列 = 朝向序号（与 present() 读的同一对坐标）。
+        for (frame, want_row) in [(0usize, 4usize), (1, 5)] {
+            let (row, col) = m.cell(AssetKey::Dance, frame, petcore::geom::Facing::East);
+            assert_eq!(
+                row, want_row,
+                "dance 第 {frame} 帧的行号不来自 states.dance.rows"
+            );
+            assert_eq!(
+                col,
+                petcore::geom::Facing::East as usize,
+                "dance 的列不该和别的状态走不同规矩"
+            );
+        }
+        // 像素归属：dance 两行全落段 1（`dance.webp`），段内行号 0/1 —— 换算只许走 locate。
+        assert_eq!(m.locate(4), Some((1, 0)));
+        assert_eq!(m.locate(5), Some((1, 1)));
+        // 反向：底盘那一半仍归段 0，dance 不是"整只都换张"。
+        assert_eq!(m.locate(0), Some((0, 0)));
+        assert_eq!(m.locate(3), Some((0, 3)));
     }
 
     /// 裁决 6 的配件那一半：`decode` 过去拼死 `sheet.webp`，于是清单里那个字段是死的 ——

@@ -26,7 +26,10 @@ pub enum MenuItem {
     Jump,
     // ── 其它页 ──
     Climb,
-    Pause,
+    /// 派发一次性叠层动画（真机 2026-11-28 判词后由「暂停」位替换而来，批2 简单档）：
+    /// 走面板「跳舞」行同一个 `App::send_one_shot` 判定口 ⇒ 没烘 dance 的包点了静默不动作，
+    /// 不产生假状态。以后升级 = 动作组 + 「更多…」子页（用户 2026-11-28 拍板「以后再升级」）。
+    Dance,
     Quit,
     // ── 换装页 ──
     /// 换到配件库里的下一件。**只在内存里挪一个下标**：没穿 ⇒ 什么都不重画；穿着 ⇒ 当场
@@ -88,7 +91,7 @@ impl MenuItem {
             Self::Run => lang.t(Key::Run).to_string(),
             Self::Jump => lang.t(Key::Jump).to_string(),
             Self::Climb => lang.t(Key::Climb).to_string(),
-            Self::Pause => lang.t(Key::Pause).to_string(),
+            Self::Dance => lang.t(Key::Dance).to_string(),
             Self::Quit => lang.t(Key::Quit).to_string(),
             Self::NextOutfit => lang.t(Key::NextOutfit).to_string(),
             Self::Equip => lang.t(Key::Equip).to_string(),
@@ -126,7 +129,7 @@ pub enum MenuPage {
     Gacha,
     /// 动作：走路 / 跑步 / 跳跃。
     Action,
-    /// 其它：爬墙 / 暂停 / 退出。退出不在第一页 ⇒ 误触退出至少要两次点击（翻页 + 点行），
+    /// 其它：爬墙 / 跳舞 / 退出。退出不在第一页 ⇒ 误触退出至少要两次点击（翻页 + 点行），
     /// 而翻页本身点错免费（循环）。
     Misc,
     /// 换装：换一件 / 穿上 / 脱下。三行**都真做事**，而"回到第一页"这件事交给标题条
@@ -181,7 +184,7 @@ impl MenuPage {
         match self {
             Self::Gacha => [MenuItem::Pull1, MenuItem::Pull10, MenuItem::Close],
             Self::Action => [MenuItem::Walk, MenuItem::Run, MenuItem::Jump],
-            Self::Misc => [MenuItem::Climb, MenuItem::Pause, MenuItem::Quit],
+            Self::Misc => [MenuItem::Climb, MenuItem::Dance, MenuItem::Quit],
             Self::Dress => [MenuItem::NextOutfit, MenuItem::Equip, MenuItem::Unequip],
             Self::Collection => [MenuItem::Owned, MenuItem::Missing, MenuItem::Recent],
             Self::Settings => [MenuItem::MotionTier, MenuItem::Rates, MenuItem::Verify],

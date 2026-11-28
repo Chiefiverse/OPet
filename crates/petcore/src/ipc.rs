@@ -15,6 +15,9 @@
 //! **语义**判定（banner 名、语言码、id 在不在候选表里）故意不在这里 —— 那些事实源
 //! 在 petstore/overlay 侧（`petstore::DEFAULT_BANNER`、`l10n::Lang::parse`、
 //! `App::candidates`/`App::bodies`），在这里再抄一张表就是第二个事实源。
+//! 唯一的例外是 `pet.oneshot` 的键域：它不抄表，直接用本 crate 行为层的
+//! `AssetKey::parse_one_shot` —— 与 `--action-map` 同一把尺（"非循环才可一次性"全仓一份），
+//! 而且"这一包有没有烘这个动画"仍然留给应用点，协议层只判键名。
 
 use serde_json::{Value, json};
 
@@ -24,7 +27,7 @@ pub const MAX_LINE_BYTES: usize = 8 * 1024;
 
 /// 方法白名单 v1（§3.12 方法集表）。**这张表是门禁而不是提示**：不在表里的
 /// method 一律 `unknown_method`，将来加方法 = 改这张表 + 改 `handle` + 过真值表。
-pub const METHODS: [&str; 8] = [
+pub const METHODS: [&str; 9] = [
     "pet.status",
     "pet.stop",
     "pet.pause",
@@ -32,6 +35,7 @@ pub const METHODS: [&str; 8] = [
     "pet.pull",
     "pet.swap",
     "pet.equip",
+    "pet.oneshot",
     "lang.set",
 ];
 
@@ -67,9 +71,10 @@ pub enum Effect {
     Status,
     /// 优雅退出 = `--seconds` 到点同一条路径（`signal.stop()` ⇒ `report()` 照跑）。
     Stop,
-    /// 与菜单"暂停"行同语义（`Command::Go(Sleep)` 形状，客户端不预判内核响应）。
+    /// 与原菜单"暂停"行同语义（该行 2026-11-28 起换「跳舞」⇒ 这是这条 `Command::Go(Sleep)`
+    /// 形状的在册入口；客户端不预判内核响应）。
     Pause,
-    /// 与菜单"暂停"行同语义的反向；唤醒仍由内核 `handle_go` 从 Sleep 回 Idle。
+    /// 与 `Pause` 反向；唤醒仍由内核 `handle_go` 从 Sleep 回 Idle。
     Resume,
     /// 与菜单点击抽取同一条同步路径（D14）。`count` 只许 1 或 10（单抽/十连两档，
     /// 与菜单一致 ⇒ 没有"百连"这种新能力）。`banner` 缺省 = 服务端默认池。
@@ -85,6 +90,10 @@ pub enum Effect {
     /// 与菜单语言行同路径（改本进程 + `write_ui_key` 写回）。四码校验在
     /// `l10n::Lang::parse`（服务端），这里只保证"是个非空字符串"。
     SetLang { code: String },
+    /// 派发一次性叠层动画（批2，与面板「跳舞」行走同一个 `App::send_one_shot`）。
+    /// 键集 = [`crate::behavior::AssetKey::parse_one_shot`] 的可用集（stop/jump/turn/react/dance），
+    /// 与 `--action-map` 同一把尺 ⇒ 协议不新增第二套词汇。
+    OneShot(crate::behavior::AssetKey),
     /// 一条不必经过 App 的应答（协议层拒绝，或 Status 的成功数据）。
     Reply(Value),
 }
@@ -161,6 +170,20 @@ pub fn handle(line: &str) -> Effect {
                 code::BAD_PARAMS,
                 "equip.slot 与 equip.id 都必须是非空字符串",
             ),
+        },
+        "pet.oneshot" => match field(params, "key") {
+            // `key` **必填**：本仓不许"缺省即动手"。
+            Field::Absent => reject(code::BAD_PARAMS, "oneshot.key 必填（非循环动画键名）"),
+            Field::Val(raw) => match crate::behavior::AssetKey::parse_one_shot(raw) {
+                Some(key) => Effect::OneShot(key),
+                None => reject(
+                    code::BAD_PARAMS,
+                    format!(
+                        "oneshot.key {raw:?} 不可用（一次性键：stop, jump, turn, react, dance）"
+                    ),
+                ),
+            },
+            Field::Bad => reject(code::BAD_PARAMS, "oneshot.key 必须是非空字符串"),
         },
         "lang.set" => match field(params, "code") {
             Field::Val(c) => Effect::SetLang {
@@ -256,6 +279,7 @@ mod tests {
                 "pet.equip" => {
                     handle(r#"{"method":"pet.equip","params":{"slot":"head","id":"ballcap"}}"#)
                 }
+                "pet.oneshot" => handle(r#"{"method":"pet.oneshot","params":{"key":"dance"}}"#),
                 "lang.set" => handle(r#"{"method":"lang.set","params":{"code":"ja"}}"#),
                 _ => eff,
             };
@@ -269,7 +293,8 @@ mod tests {
     /// 方法集真值表（`plan_pick_wear` / `plan_body_override` 同族形状）。
     #[test]
     fn valid_requests_map_to_exact_effects() {
-        let cases: [(&str, Effect); 10] = [
+        use crate::behavior::AssetKey;
+        let cases: [(&str, Effect); 12] = [
             (r#"{"method":"pet.status"}"#, Effect::Status),
             (r#"{"method":"pet.stop","params":{}}"#, Effect::Stop),
             (r#"{"method":"pet.pause","params":{}}"#, Effect::Pause),
@@ -310,6 +335,14 @@ mod tests {
                 },
             ),
             (
+                r#"{"method":"pet.oneshot","params":{"key":"dance"}}"#,
+                Effect::OneShot(AssetKey::Dance),
+            ),
+            (
+                r#"{"method":"pet.oneshot","params":{"key":"react"}}"#,
+                Effect::OneShot(AssetKey::React),
+            ),
+            (
                 r#"{"method":"lang.set","params":{"code":"ja"}}"#,
                 Effect::SetLang { code: "ja".into() },
             ),
@@ -344,6 +377,16 @@ mod tests {
             ),
             (
                 r#"{"method":"pet.equip","params":{"slot":"tail","id":"x"}}"#,
+                code::BAD_PARAMS,
+            ),
+            // oneshot：缺 key（不许缺省即动手）、循环键、未知键，三条都 bad_params。
+            (r#"{"method":"pet.oneshot"}"#, code::BAD_PARAMS),
+            (
+                r#"{"method":"pet.oneshot","params":{"key":"walk"}}"#,
+                code::BAD_PARAMS,
+            ),
+            (
+                r#"{"method":"pet.oneshot","params":{"key":"boogie"}}"#,
                 code::BAD_PARAMS,
             ),
             (

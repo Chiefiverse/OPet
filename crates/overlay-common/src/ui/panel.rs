@@ -27,11 +27,17 @@ use crate::settings::Motion;
 /// 宽度**刻意等于菜单**：同一道 `MAX_LINE_PX` 排版预算、同一套 `fit` 截断、同一台相机下的
 /// 观感重量都能逐位复用。只有高度变。
 pub const CARD_W: i32 = menu::CARD_W;
-/// 收藏册内容区的上限。**6 = 5 行内容 + 1 行「关闭」**（见 [`collection_rows`]）。
+/// 收藏册内容区的上限。**6 = 4 行档位/读数 + 「静音」一格 + 1 行「关闭」**（见
+/// [`collection_rows`]）。
 ///
 /// 逐件那一本（「已获得」）用的是另一种切法：**4 行内容 + 1 行页码控件 + 1 行「关闭」**
 /// ⇒ 见 [`ALBUM_PAGE_ROWS`]。同一张卡、两套切法，共同点只有"总行数不超过 `MAX_ROWS`"，
 /// 因为 `MAX_ROWS` 唯一真正钉住的是 [`CARD_H`]（= 那块 `wl_region` 与 placement 的证明）。
+///
+/// ⚠️ 2026-11-28 两次改动同日发生并同日回卷：批2-S3 把第六格给了「跳舞」，静音屏上行批
+/// 一度撑到 7（卡片 214→244）；同日用户屏上判词「第六行的跳舞可以去掉」⇒ 面板上的「跳舞」
+/// 行**删除**（菜单「跳舞」行与 `send_one_shot` 派发口保留），卡片回到 **6 行 / 214 px**。
+/// 静音行占回第六格。
 pub const MAX_ROWS: usize = 6;
 /// 逐件收藏册一屏放得下的**条目**行数 = `MAX_ROWS` 减掉「页码控件」与「关闭」那两行。
 ///
@@ -115,6 +121,12 @@ pub enum PanelItem {
     Rates,
     /// 设置第四行 ⇒ 把账本复核结果画进面板（连库才有；读的是链，不写）。
     Verify,
+    /// 设置页第六行「静音 / 取消静音」（2026-11-28 静音屏上行批）⇒ 派发客户端 `App::toggle_mute`
+    /// （翻 `Settings.muted` + 落音 + 写回 `[audio] muted`）。**只有当前有可播的音才产这一行**
+    /// （`settings_rows` 的 `mute: Option<bool>`，`None` = 没有音频面 ⇒ 不进面板 —— "点了没
+    /// 效果不进面板"口径；面板上曾有的「跳舞」行同日由用户判词删除，派发口只剩菜单）。
+    /// 行标签随 `muted` 在 [`Key::Mute`] / [`Key::Unmute`] 间切换。
+    Mute,
     /// 最后一行 ⇒ 收掉面板。**宠物继续跑。**
     Close,
     /// 收藏册「已获得」里**逐件**的一行 ⇒ 点它 = 把这一件直接穿上身（客户端的 `App`
@@ -367,20 +379,25 @@ pub fn album_page(lang: Lang, entries: &[PanelRow], page: usize) -> AlbumPage {
     AlbumPage { rows, page, pages }
 }
 
-/// 设置一屏的五行。**每行的值 = 本进程此刻真的在用的那个值**（`lang` / `motion` 由调用方
-/// 传进来，就是 `App` 里那两个字段），所以这一屏不会读出"屏上写 full 而卡片在按 off 动画"
-/// 那种自相矛盾。
+/// 设置一屏的五行 + 可选第六行「静音」。**每行的值 = 本进程此刻真的在用的那个值**（`lang` /
+/// `motion` 由调用方传进来，就是 `App` 里那两个字段），所以这一屏不会读出"屏上写 full 而
+/// 卡片在按 off 动画"那种自相矛盾。
 ///
 /// 三件事在这一屏上各不相同，别读成同一类：
 /// - **语言 / 动画** = 会改状态并写回 `config.toml`（§9.2 第 19 条那个 writer）；
 /// - **概率 / 复核** = 纯读，点它只换这一屏画什么（概率读编进二进制的 `rates.json`，
 ///   复核读账本链）；
+/// - **静音 / 取消静音**（仅 `mute = Some(_)` 即当前有可播的音时）= 翻 `muted` + 写回 config.toml；
+///   `Some(true)` 显示「取消静音」、`Some(false)` 显示「静音」（2026-11-28 静音屏上行批）；
 /// - **关闭** = 收面。
+///
+/// ⚠️ 面板上曾有第六行「跳舞」（批2-S3），同日用户屏上判词「第六行的跳舞可以去掉」⇒ **删除**：
+/// 派发动画的两条路是菜单「跳舞」行与 `--action-map` 的 dbl 臂，`send_one_shot` 仍是唯一判定口。
 ///
 /// 动画那一档在屏上打的是 `full|reduce|off` 这三个 ASCII 词而不是本地化标签：它们正是
 /// `config.toml` 里 `[ui] motion` 接受的**字面值** ⇒ 用户写完文件回来对得上，而译名对不上。
-pub fn settings_rows(lang: Lang, motion: Motion) -> Vec<PanelRow> {
-    vec![
+pub fn settings_rows(lang: Lang, motion: Motion, mute: Option<bool>) -> Vec<PanelRow> {
+    let mut rows = vec![
         PanelRow {
             item: PanelItem::Lang,
             text: l10n::lang_row(lang),
@@ -397,11 +414,20 @@ pub fn settings_rows(lang: Lang, motion: Motion) -> Vec<PanelRow> {
             item: PanelItem::Verify,
             text: lang.t(Key::Verify).to_string(),
         },
-        PanelRow {
-            item: PanelItem::Close,
-            text: lang.t(Key::Close).to_string(),
-        },
-    ]
+    ];
+    if let Some(muted) = mute {
+        rows.push(PanelRow {
+            item: PanelItem::Mute,
+            text: lang
+                .t(if muted { Key::Unmute } else { Key::Mute })
+                .to_string(),
+        });
+    }
+    rows.push(PanelRow {
+        item: PanelItem::Close,
+        text: lang.t(Key::Close).to_string(),
+    });
+    rows
 }
 
 /// 标题带那一格。它是命中表里**最后一格**（下标 = `rows.len()`），与菜单 `rects()` 把
@@ -512,8 +538,7 @@ pub fn content_sig(kind: PanelKind, lang: Lang, error: &str, rows: &[PanelRow]) 
             PanelItem::Motion => 3,
             PanelItem::Rates => 4,
             PanelItem::Verify => 5,
-            PanelItem::Close => 6,
-            // ⚠️ **只混判别量，绝不混 `Wear` 的那个下标** —— 这不是省字，是一条行为裁定：
+            PanelItem::Close => 6, // ⚠️ **只混判别量，绝不混 `Wear` 的那个下标** —— 这不是省字，是一条行为裁定：
             // 画师读的是 [`PanelItem::actionable`]（可点行有强调条、标签缩进，只读行没有，
             // `card::paint_panel` 那一段），下标在这块面上**没有任何下游读者**。混进去就是
             // `69fd158` 那一族的正脸：签名变而像素不变 ⇒ 停留期每 tick 重投一帧完全相同的
@@ -530,6 +555,9 @@ pub fn content_sig(kind: PanelKind, lang: Lang, error: &str, rows: &[PanelRow]) 
             // 像素不变"的白投帧。以后要让"当前是哪只"上屏，正解是把它放进 `r.text`（文本本来就
             // 进签名，下面那三行），绝不是把它放进这个判别量。
             PanelItem::Body(_) => 9,
+            // 静音行：只混判别量。文本已随 `muted` 在「静音/取消静音」间切换并进签名（下面
+            // 那几行 `r.text`），所以这里不需要额外把布尔混进来 —— 两个态本就是两行不同文本。
+            PanelItem::Mute => 11,
         });
         for b in r.text.as_bytes() {
             mix(*b);
@@ -638,13 +666,57 @@ mod tests {
                 );
                 assert!(!rows.iter().any(|r| r.text.is_empty()), "有空行");
             }
-            let s = settings_rows(lang, Motion::Full);
-            // 设置页是**五行**（语言 / 动画 / 概率 / 复核 / 关闭），而卡片高度按收藏册给满
-            // 那一档的六行定 ⇒ 底下空一条行带是设计使然：卡片尺寸是固定几何（`placement`
-            // 与 `wl_region` 那两套证明都按它写），为"填满"而凑一行就是假按钮的形状。
-            // 写成 `==` 而不是 `<=`：以后谁删掉设置页的一行，这条要红。
-            assert_eq!(s.len(), MAX_ROWS - 1, "设置页应当恰好五行");
+            let s = settings_rows(lang, Motion::Full, None);
+            // 设置页**最小是五行**（语言 / 动画 / 概率 / 复核 / 关闭），卡片高度按"静音行在"
+            // 那一档的六行定 ⇒ 底下空一条行带是设计使然；2026-11-28 起「静音」填第六格。
+            // 写成 `==` 而不是 `<=`：以后谁删掉设置页一行要红。
+            assert_eq!(s.len(), MAX_ROWS - 1, "无声设置页应当恰好五行");
             assert_eq!(s.last().unwrap().item, PanelItem::Close);
+            let d = settings_rows(lang, Motion::Full, Some(false));
+            assert_eq!(d.len(), MAX_ROWS, "有声设置页应当恰好六行 = 卡片容量");
+            assert_eq!(d.last().unwrap().item, PanelItem::Close);
+        }
+    }
+
+    /// 2026-11-28 静音屏上行批：`mute` 是 `Option<bool>` ⇒ `None`（没音频面）不产行、`Some` 产行
+    /// 且标签随布尔在两态间切。位置钉死在复核之后、关闭之前。
+    #[test]
+    fn the_mute_row_only_appears_with_audio_and_toggles_its_label() {
+        for lang in Lang::ALL {
+            // 没有音频面 ⇒ 这一行不出现（"点了没效果 = 假按钮"口径）。
+            let none = settings_rows(lang, Motion::Full, None);
+            assert!(
+                !none.iter().any(|r| r.item == PanelItem::Mute),
+                "没音却出了静音行"
+            );
+            // 有声未静音 ⇒ 「静音」；有声已静音 ⇒ 「取消静音」。
+            let on = settings_rows(lang, Motion::Full, Some(false));
+            let off = settings_rows(lang, Motion::Full, Some(true));
+            let m_on = on.iter().position(|r| r.item == PanelItem::Mute).unwrap();
+            let m_off = off.iter().position(|r| r.item == PanelItem::Mute).unwrap();
+            assert_eq!(on[m_on].text, lang.t(Key::Mute));
+            assert_eq!(off[m_off].text, lang.t(Key::Unmute));
+            // 位置钉死：Verify → Mute → Close，且填满六行。
+            assert_eq!(on.len(), MAX_ROWS);
+            assert_eq!(on[m_on - 1].item, PanelItem::Verify);
+            assert_eq!(on[m_on + 1].item, PanelItem::Close);
+            assert_eq!(off[m_off + 1].item, PanelItem::Close);
+        }
+    }
+
+    #[test]
+    fn the_mute_row_never_outlives_close() {
+        // 独立绊线：未来谁把「静音」挪到 Close 之后，这条要红（与 motion 档无关，全档走一遍）。
+        for motion in [Motion::Full, Motion::Reduce, Motion::Off] {
+            for mute in [None, Some(false), Some(true)] {
+                let rows = settings_rows(Lang::Zh, motion, mute);
+                let last = rows.last().unwrap();
+                assert_eq!(
+                    last.item,
+                    PanelItem::Close,
+                    "motion={motion:?} mute={mute:?} ⇒ 最后一行不是「关闭」"
+                );
+            }
         }
     }
 
@@ -850,7 +922,7 @@ mod tests {
         ] {
             let rows = match kind {
                 PanelKind::Collection { .. } => collection_rows(Lang::Zh, &lines(5)),
-                PanelKind::Settings => settings_rows(Lang::Zh, Motion::Full),
+                PanelKind::Settings => settings_rows(Lang::Zh, Motion::Full, None),
             };
             let rs = rects(kind, &rows);
             let card = RectI::new(0, 0, CARD_W, CARD_H);
@@ -942,7 +1014,7 @@ mod tests {
 
         // 设置页的标题带：`item` 是 `Header` ⇒ `press` 放行，而 `cycle()` 返回自身。
         // 这两条同时成立才是"点它 = 重载默认行"（改成 Info 就退化成上一版的死装饰）。
-        let s_rows = settings_rows(Lang::Zh, Motion::Full);
+        let s_rows = settings_rows(Lang::Zh, Motion::Full, None);
         let s_rs = rects(PanelKind::Settings, &s_rows);
         let sh = header_rect(PanelKind::Settings);
         assert_eq!(sh.item, PanelItem::Header);
@@ -969,7 +1041,7 @@ mod tests {
             &rows,
         );
         let content = rs[0];
-        let close = rs[MAX_ROWS - 1];
+        let close = rs[rows.len() - 1];
         assert_eq!(content.item, PanelItem::Info);
         assert_eq!(close.item, PanelItem::Close);
         assert!(
@@ -1035,7 +1107,7 @@ mod tests {
     /// 设置页五行点下去**各自是各自的那一件**（不是全落到语言、也不是全落空）。
     #[test]
     fn every_settings_row_dispatches_to_its_own_action() {
-        let rows = settings_rows(Lang::Zh, Motion::Reduce);
+        let rows = settings_rows(Lang::Zh, Motion::Reduce, None);
         let rs = rects(PanelKind::Settings, &rows);
         let want = [
             PanelItem::Lang,
@@ -1113,9 +1185,9 @@ mod tests {
             );
         }
         // 语言、动画值、行身份各自都要能撞开签名。
-        let zh = settings_rows(Lang::Zh, Motion::Full);
-        let en = settings_rows(Lang::En, Motion::Full);
-        let off = settings_rows(Lang::Zh, Motion::Off);
+        let zh = settings_rows(Lang::Zh, Motion::Full, None);
+        let en = settings_rows(Lang::En, Motion::Full, None);
+        let off = settings_rows(Lang::Zh, Motion::Off, None);
         let sig = |rows: &[PanelRow], lang: Lang| content_sig(PanelKind::Settings, lang, "", rows);
         assert_ne!(sig(&zh, Lang::Zh), sig(&en, Lang::En), "换语言没换签名");
         assert_ne!(sig(&zh, Lang::Zh), sig(&off, Lang::Zh), "换动画档没换签名");
@@ -1187,7 +1259,7 @@ mod tests {
                 }
             }
             for m in Motion::ALL {
-                for r in settings_rows(lang, m) {
+                for r in settings_rows(lang, m, None) {
                     assert_eq!(
                         crate::text::missing(&r.text),
                         None,
@@ -1246,7 +1318,7 @@ mod tests {
     }
 
     /// 摆放：四档优先级、每档都在可用区内、且**不与宠物相交**（可用区够大的时候）。
-    /// 卡片从 150 高变 214 高 ⇒ 这条是新的几何证明，不能引用菜单那份。
+    /// 卡片从 150 高变 `CARD_H` 高（当前 214）⇒ 这条是新的几何证明，不能引用菜单那份。
     #[test]
     fn placement_prefers_the_right_side_and_never_leaves_the_available_area() {
         let out = RectI::new(0, 0, 1920, 1080);
@@ -1254,8 +1326,9 @@ mod tests {
         let (x, y) = placement(pet, out);
         assert_eq!((x, y), (pet.x + pet.w + 6, pet.y), "右侧够用时没走右侧");
         // 右边放不下 ⇒ 换左；左也放不下 ⇒ 上 ⇒ 下；极端到四面都不行 ⇒ 仍然必须在区内。
-        let narrow = RectI::new(0, 0, 240, 214);
-        let (nx, ny) = placement(RectI::new(0, 0, 240, 214), narrow);
+        // 用 CARD_W/CARD_H 而不是手抄数：卡片撑高时这条窄区场景要跟着走。
+        let narrow = RectI::new(0, 0, CARD_W, CARD_H);
+        let (nx, ny) = placement(RectI::new(0, 0, CARD_W, CARD_H), narrow);
         assert_eq!((nx, ny), (0, 0), "可用区只够一块面时应该贴原点");
         assert!(
             inside(RectI::new(nx, ny, CARD_W, CARD_H), narrow),
@@ -1281,7 +1354,7 @@ mod tests {
     #[test]
     fn card_geometry_is_derived_and_the_width_matches_the_menu() {
         assert_eq!(CARD_W, menu::CARD_W);
-        assert_eq!(CARD_H, 214);
+        assert_eq!(CARD_H, 214, "MAX_ROWS = 6 ⇒ 8+22+5×30+26+8 = 214");
         assert_eq!(ROWS_TOP, menu::PAD + menu::HEAD_H);
         let rows = collection_rows(Lang::Zh, &lines(MAX_ROWS - 1));
         let rs = layout(&rows);

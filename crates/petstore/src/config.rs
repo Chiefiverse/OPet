@@ -319,6 +319,15 @@ fn reads_back(key: &str, ui: &UiKeys) -> Option<String> {
     }
 }
 
+/// [`reads_back`] 的 `[audio]` 对应（2026-11-28 静音屏上行批：writer 从"只写 `[ui]`"扩成
+/// 认段的两个成员，对账缝也必须成对，否则"落盘前判一次"在 audio 侧就是拿 `[ui]` 的尺量）。
+fn reads_back_audio(key: &str, audio: &AudioKeys) -> Option<String> {
+    match key {
+        KEY_VOLUME => audio.volume.clone(),
+        _ => audio.muted.clone(),
+    }
+}
+
 /// 写回 `[ui]` 的一个键，**按当前平台的链**（与 [`Config::read`] 对称：读的是哪个文件，
 /// 写的就是哪个文件 —— 两条链各算各的会写出"设置存到 A、下次从 B 读"那对幽灵）。
 pub fn write_ui_key(key: &str, value: &str) -> Result<PathBuf, String> {
@@ -327,12 +336,12 @@ pub fn write_ui_key(key: &str, value: &str) -> Result<PathBuf, String> {
 
 /// unix 链的写回（`$XDG_CONFIG_HOME` → `$HOME/.config`）。
 pub fn write_ui_key_in(env: &ConfigEnv, key: &str, value: &str) -> Result<PathBuf, String> {
-    write_ui_key_at(config_path(env), key, value)
+    write_key_at(config_path(env), SECTION_UI, key, value)
 }
 
 /// Windows 链的写回（`%LOCALAPPDATA%` → `%APPDATA%` → `%USERPROFILE%`）。
 pub fn write_ui_key_windows_in(env: &ConfigEnv, key: &str, value: &str) -> Result<PathBuf, String> {
-    write_ui_key_at(config_path_windows(env), key, value)
+    write_key_at(config_path_windows(env), SECTION_UI, key, value)
 }
 
 /// 选链 = 参数（同 [`Config::read_on`]）。
@@ -342,11 +351,38 @@ pub fn write_ui_key_on(
     key: &str,
     value: &str,
 ) -> Result<PathBuf, String> {
-    write_ui_key_at(config_path_on(env, on_windows), key, value)
+    write_key_at(config_path_on(env, on_windows), SECTION_UI, key, value)
 }
 
-/// 写回 `[ui] lang` / `[ui] motion`，其余一概不碰（设计书 §9.2 第 19 条）。两条链的**共同**
-/// 写法：`path` 已经由链定好，这里不再算路径。
+/// 写回 `[audio]` 的一个键（2026-11-28 静音屏上行批）。与 [`write_ui_key`] 同一条链、
+/// 同一个 writer 本体（`write_key_at`）⇒ 五条"违反了就等于把用户的文件弄坏"的规则
+/// 天然共享，不另抄一份。
+pub fn write_audio_key(key: &str, value: &str) -> Result<PathBuf, String> {
+    write_key_at(
+        config_path_on(&ConfigEnv::from_process(), cfg!(windows)),
+        SECTION_AUDIO,
+        key,
+        value,
+    )
+}
+
+/// unix 链的 `[audio]` 写回（与 [`write_ui_key_in`] 同链）。
+pub fn write_audio_key_in(env: &ConfigEnv, key: &str, value: &str) -> Result<PathBuf, String> {
+    write_key_at(config_path(env), SECTION_AUDIO, key, value)
+}
+
+/// Windows 链的 `[audio]` 写回（与 [`write_ui_key_windows_in`] 同链）。
+pub fn write_audio_key_windows_in(
+    env: &ConfigEnv,
+    key: &str,
+    value: &str,
+) -> Result<PathBuf, String> {
+    write_key_at(config_path_windows(env), SECTION_AUDIO, key, value)
+}
+
+/// 写回 `[ui]` / `[audio]` 里被认下的一个键，其余一概不碰（设计书 §9.2 第 19 条；
+/// `[audio]` 一支 = 2026-11-28 静音屏上行批，段与键名都参数化，五条规则逐字共享）。
+/// 两条链的**共同**写法：`path` 已经由链定好，这里不再算路径。
 ///
 /// 五条规则，每一条都是"违反了就等于把用户的文件弄坏"：
 /// · **只改那一个键**：注释、空行、`[render]` 那些本轮不生效的段必须逐行活着 ⇒ 所以读改写
@@ -363,10 +399,19 @@ pub fn write_ui_key_on(
 ///   所以它的报错只能说"已写出而读不回"，不能说"原样"。
 ///   ⚠️ M7e 起这里读的是**传进来的那个 `path`**，不是"再按环境算一次路径"：链有了两条，
 ///   重算一次就可能读到另一条链的文件，那句"从磁盘读回来"于是变成假话。
-fn write_ui_key_at(path: PathBuf, key: &str, value: &str) -> Result<PathBuf, String> {
-    if !UI_KEYS.contains(&key) {
+fn write_key_at(path: PathBuf, section: &str, key: &str, value: &str) -> Result<PathBuf, String> {
+    let allowed: &[&str] = match section {
+        SECTION_UI => &UI_KEYS,
+        SECTION_AUDIO => &AUDIO_KEYS,
+        other => {
+            return Err(format!(
+                "[{other}] 段没有可写回的键（只认 [{SECTION_UI}] 的 {UI_KEYS:?} 与 [{SECTION_AUDIO}] 的 {AUDIO_KEYS:?}）⇒ 没有写任何东西"
+            ));
+        }
+    };
+    if !allowed.contains(&key) {
         return Err(format!(
-            "`{key}` 不是 [{SECTION_UI}] 的键（本轮只认 {UI_KEYS:?}）⇒ 没有写任何东西"
+            "`{key}` 不是 [{section}] 的键（本轮只认 {allowed:?}）⇒ 没有写任何东西"
         ));
     }
     if value.trim().is_empty() {
@@ -375,6 +420,7 @@ fn write_ui_key_at(path: PathBuf, key: &str, value: &str) -> Result<PathBuf, Str
         ));
     }
     let at = path.display().to_string();
+    let is_ui = section == SECTION_UI;
 
     // 已存在的文件读不出来 = 拒绝，不是"当没有文件重写一份"。
     let text = match std::fs::read_to_string(&path) {
@@ -389,13 +435,13 @@ fn write_ui_key_at(path: PathBuf, key: &str, value: &str) -> Result<PathBuf, Str
             format!("{at}: 现有内容不是合法 TOML（{e}）⇒ 拒绝改写（改写会把注释与其余行刷平）")
         })?
     };
-    if doc.get(SECTION_UI).is_none() {
-        doc[SECTION_UI] = toml_edit::Item::Table(toml_edit::Table::new());
+    if doc.get(section).is_none() {
+        doc[section] = toml_edit::Item::Table(toml_edit::Table::new());
     }
     // 把原值的 decor（前导空白 + 行尾注释）摘下来贴回新值 ⇒ `lang = "zh"   # 界面语言`
     // 改完只剩注释换不掉，那正是"只改一个键"的含义。
     let decor = doc
-        .get(SECTION_UI)
+        .get(section)
         .and_then(|ui| ui.get(key))
         .and_then(|it| it.as_value())
         .map(|v| v.decor().clone());
@@ -405,17 +451,22 @@ fn write_ui_key_at(path: PathBuf, key: &str, value: &str) -> Result<PathBuf, Str
             *v.decor_mut() = d;
         }
     }
-    doc[SECTION_UI][key] = item;
+    doc[section][key] = item;
     let bytes = doc.to_string();
 
     // **落盘之前**先用我们自己的 reader 判一次（`parse` = reader 的纯函数部分）。放这一步的理由：
     // 一旦 rename 过去再发现读不回来，用户的文件已经被改坏了，那句报错救不回来。
     // 抓的是 `ui = { lang = "zh" }` 这种 **TOML 合法而我们的 reader 不认**的形状。
-    let (preset, _, _) = parse(&bytes, &path);
-    if reads_back(key, &preset).as_deref() != Some(value) {
+    let (preset_ui, preset_audio, _) = parse(&bytes, &path);
+    let preset_got = if is_ui {
+        reads_back(key, &preset_ui)
+    } else {
+        reads_back_audio(key, &preset_audio)
+    };
+    if preset_got.as_deref() != Some(value) {
         return Err(format!(
-            "{at}: 将要写出的字节里 `{key}` 读不回 {value:?}（我们的 reader 只认 [{SECTION_UI}] 段下\
-             `key = \"值\"` 那一行）⇒ **文件未改动**，请手工检查这份配置（例如内联表 `ui = {{ {key} = \"…\" }}` 这种写法）"
+            "{at}: 将要写出的字节里 `{key}` 读不回 {value:?}（我们的 reader 只认 [{section}] 段下\
+             `key = \"值\"` 那一行）⇒ **文件未改动**，请手工检查这份配置（例如内联表 `{section} = {{ {key} = \"…\" }}` 这种写法）"
         ));
     }
 
@@ -441,7 +492,11 @@ fn write_ui_key_at(path: PathBuf, key: &str, value: &str) -> Result<PathBuf, Str
     // ⚠️ 读的是 `path` 而**不是**"再按环境算一次"：链有了两条之后，重算可能落到另一个文件，
     // 那一句"从磁盘读回来"就变成假话（M7e 加 Windows 链时改的就是这一格）。
     let back = Config::read_at(path.clone());
-    let got = reads_back(key, &back.ui);
+    let got = if is_ui {
+        reads_back(key, &back.ui)
+    } else {
+        reads_back_audio(key, &back.audio)
+    };
     if got.as_deref() != Some(value) {
         return Err(format!(
             "{at}: 写进去 {value:?} 而从磁盘读回来 {got:?} ⇒ writer 与 reader 不是同一套语法，\
@@ -1335,5 +1390,64 @@ motion = "full"	# 动画强度（这一行故意用 tab 分隔注释）
             cfg.notices
         );
         assert!(sb.leftovers().is_empty());
+    }
+
+    /// 静音屏上行（2026-11-28）走的是同一个 writer 本体 ⇒ 这条钉"写 `[audio]` 造出那一段、
+    /// 而 `[ui]` 与注释一字节不动，且我们的 reader 读得回来"。判据仍是 reader 不是 `toml_edit`。
+    #[test]
+    fn writing_muted_creates_the_audio_section_and_the_reader_sees_it() {
+        let sb = Sandbox::with_text(Some(COMMENTED));
+        let before = sb.raw();
+        assert!(!before.contains("[audio]"), "前提：种子里没有 [audio]");
+
+        let written = write_audio_key_in(&sb.env, KEY_MUTED, "true").expect("写 muted 应当成功");
+        assert_eq!(written, sb.path(), "返回路径要就是 reader 读的那个");
+
+        let after = sb.raw();
+        assert!(after.contains("[audio]"), "要自带段头：{after:?}");
+        assert!(after.contains("muted = \"true\""), "{after:?}");
+        // [ui] 那一行与 [render] 段一字节不动 ⇒ writer 没把别的段刷平。
+        for line in before.lines() {
+            if line.contains("lang") || line.contains("motion") || line.contains("fps_active") {
+                assert!(
+                    after.contains(line),
+                    "原有行被动了：{line:?} 不在 {after:?}"
+                );
+            }
+        }
+
+        let cfg = Config::read_in(&sb.env);
+        assert_eq!(cfg.audio.muted.as_deref(), Some("true"));
+        assert_eq!(cfg.ui.lang.as_deref(), Some("zh"), "[ui] 照旧读得到");
+
+        // 再翻回 false：同一个键二次写，只换那一行。
+        write_audio_key_in(&sb.env, KEY_MUTED, "false").expect("翻 false 应当成功");
+        assert_eq!(
+            Config::read_in(&sb.env).audio.muted.as_deref(),
+            Some("false")
+        );
+        assert!(sb.leftovers().is_empty());
+    }
+
+    /// `[audio]` 段的闸：`volume` 认，`lang` 不认 ⇒ 拒绝且不碰文件（防"把 ui 键写进 audio 段"）。
+    #[test]
+    fn the_audio_writer_only_touches_audio_keys() {
+        let sb = Sandbox::with_text(Some(COMMENTED));
+        let before = sb.raw();
+
+        let e = write_audio_key_in(&sb.env, KEY_LANG, "en").expect_err("ui 键不许写进 audio 段");
+        assert!(
+            e.contains("不是 [audio] 的键") && e.contains("没有写任何东西"),
+            "{e}"
+        );
+
+        // 反过来：[ui] 侧也拒 volume（两段的键名互不串门）。
+        let e = write_ui_key_in(&sb.env, KEY_VOLUME, "80").expect_err("audio 键不许写进 ui 段");
+        assert!(
+            e.contains("不是 [ui] 的键") && e.contains("没有写任何东西"),
+            "{e}"
+        );
+
+        assert_eq!(sb.raw(), before, "两种拒绝都没碰文件");
     }
 }

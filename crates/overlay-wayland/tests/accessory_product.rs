@@ -25,7 +25,6 @@ use image_webp::WebPDecoder;
 use overlay_wayland::atlas::Atlas;
 use overlay_wayland::region::Regions;
 use petcore::assets::{AccessoryManifest, Manifest};
-use petcore::behavior::AssetKey;
 use petcore::intent::SURFACE_MARGIN;
 
 /// 出处在 `overlay_common::atlas::ALPHA_HIT_THRESHOLD`（M5 第一批起，那句"三处必须一起改"
@@ -253,27 +252,17 @@ fn packed_accessory_equips_against_its_body() {
         );
     }
 
-    // ⑥ 覆盖几档状态 ⇒ **只打印不判红**。一份只烘 `idle` 的配件是**合法**产物（`covers()` 为假
+    // ⑥ 覆盖几档**底盘**状态 ⇒ **只打印不判红**。一份只烘 `idle` 的配件是**合法**产物（`covers()` 为假
     //    ⇒ `blit_cell` 按设计不叠，见 `accessory.rs` 模块头第 2 条），所以这里不能拒绝它；但
     //    用户 2026-11-02 那句"只有idle的时候能显示帽子，其他动作都没有帽子"正是这个形状 ⇒
     //    这个数必须出现在人能读到的地方，否则"少烘了状态"与"叠加坏了"在故障面上完全一样。
-    let miss: Vec<&str> = AssetKey::ALL
-        .iter()
-        .filter(|k| !acc.covers(**k))
-        .map(|k| k.as_str())
-        .collect();
+    //    分母 = CHASSIS（S5：dance 是叠层，配件结构上不可能烘它，算进分母 = 每行永久喊"缺 dance"）。
     eprintln!(
-        "OK 配件 {}（slot={:?} fits={:?}）覆盖 {}/{} 状态{}，声明 {} 格，sheet {}x{}",
+        "OK 配件 {}（slot={:?} fits={:?}）{}，声明 {} 格，sheet {}x{}",
         acc.slug,
         acc.slot,
         acc.fits,
-        AssetKey::ALL.len() - miss.len(),
-        AssetKey::ALL.len(),
-        if miss.is_empty() {
-            String::new()
-        } else {
-            format!("（缺 {}）", miss.join(","))
-        },
+        overlay_common::dress::coverage_report(|k| acc.covers(k), false),
         cells.len(),
         acc_atlas.width,
         acc_atlas.height,

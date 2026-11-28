@@ -138,9 +138,6 @@ pub enum Key {
     Run,
     Jump,
     Climb,
-    /// "暂停"那一行 ⇒ 内核 `Action::Sleep`。叫暂停不叫睡觉是有意的：这一行对用户是
-    /// "让它安静一会儿"，而唤醒它 = 点动作页任意一行（内核 `handle_go` 的既有语义）。
-    Pause,
     /// 退出宠物进程（`exit = true` ⇒ 走正常收尾，退出摘要照打）。
     Quit,
     /// 换装页第一行 ⇒ 把候选表移到配件库里的下一件。**只在内存里挪一个下标**，所以这一行
@@ -174,6 +171,17 @@ pub enum Key {
     /// 设置第三行 ⇒ 跑一遍审计链复核并把结论两行送上面板。**只读**（`verify` 不写回），
     /// 所以它是"设置页第三行"而不是"某个要确认的操作"。
     Verify,
+    /// 两处出口：设置面板第六行（仅当前包烘了叠层动画时出现）+ 其它页菜单行
+    /// （2026-11-28 替换原「暂停」位）⇒ 都派发 `Command::OneShot(Dance)`，
+    /// 没烘 dance 的包点了静默不动作（判定只在 `App::send_one_shot` 一处）。
+    /// ⚠️ 「舞」U+821E 与「댄」U+B304 是新字形 ⇒ 本键落地即触发字体账（批2-S3）。
+    Dance,
+    /// 设置页「静音」行标签（当前**有声**时显示，点击 = 静音）。与 [`Key::Unmute`] 是同一行的
+    /// 两个态（2026-11-28 静音屏上行批；用户令「音量不做，静音/取消静音做」）。派发只在
+    /// 各家 `App::toggle_mute` 一处 ⇒ 改 `[audio] muted` + 写回 config.toml + 现场落音。
+    Mute,
+    /// 设置页静音行的**另一态**（当前已静音时显示，点击 = 取消静音）。
+    Unmute,
     /// 新获得标
     New,
     /// 重复获得标
@@ -189,7 +197,7 @@ pub enum Key {
 }
 
 impl Key {
-    pub const ALL: [Self; 32] = [
+    pub const ALL: [Self; 34] = [
         Self::PageGacha,
         Self::PageAction,
         Self::PageMisc,
@@ -203,7 +211,6 @@ impl Key {
         Self::Run,
         Self::Jump,
         Self::Climb,
-        Self::Pause,
         Self::Quit,
         Self::NextOutfit,
         Self::Equip,
@@ -215,6 +222,9 @@ impl Key {
         Self::MotionTier,
         Self::Rates,
         Self::Verify,
+        Self::Dance,
+        Self::Mute,
+        Self::Unmute,
         Self::New,
         Self::Dup,
         Self::Shards,
@@ -306,11 +316,6 @@ fn translations(k: Key, l: Lang) -> &'static str {
         (Key::Climb, Lang::Ja) => "壁登り",
         (Key::Climb, Lang::Ko) => "등반",
 
-        (Key::Pause, Lang::Zh) => "暂停",
-        (Key::Pause, Lang::En) => "Pause",
-        (Key::Pause, Lang::Ja) => "一時停止",
-        (Key::Pause, Lang::Ko) => "일시 정지",
-
         (Key::Quit, Lang::Zh) => "退出",
         (Key::Quit, Lang::En) => "Quit",
         (Key::Quit, Lang::Ja) => "終了",
@@ -381,6 +386,20 @@ fn translations(k: Key, l: Lang) -> &'static str {
         (Key::Verify, Lang::En) => "Verify",
         (Key::Verify, Lang::Ja) => "検証",
         (Key::Verify, Lang::Ko) => "검증",
+        (Key::Dance, Lang::Zh) => "跳舞",
+        (Key::Dance, Lang::En) => "Dance",
+        (Key::Dance, Lang::Ja) => "ダンス",
+        (Key::Dance, Lang::Ko) => "댄스",
+        // 静音行的两个态（2026-11-28 静音屏上行批）⇒ 每 locale 都是"无声动作 / 恢复动作"
+        // 一对，互不重字（`no_two_menu_names_are_the_same_word_in_any_locale` 覆盖设置页行）。
+        (Key::Mute, Lang::Zh) => "静音",
+        (Key::Mute, Lang::En) => "Mute",
+        (Key::Mute, Lang::Ja) => "静音",
+        (Key::Mute, Lang::Ko) => "음소거",
+        (Key::Unmute, Lang::Zh) => "取消静音",
+        (Key::Unmute, Lang::En) => "Unmute",
+        (Key::Unmute, Lang::Ja) => "静音解除",
+        (Key::Unmute, Lang::Ko) => "음소거 해제",
 
         (Key::New, Lang::Zh) => "新",
         (Key::New, Lang::En) => "NEW",

@@ -69,7 +69,7 @@ P1 可用（内容包，完整参数：`opet pack --usage`）：
 §3.12 控制套接字（完整参数：`opet ctl --usage`）：
   opet ctl [--socket PATH] [--timeout MS] <method> [json-params]
       给**在跑的**宠物（overlay 带 `--ipc` 起的那只）发一条 NDJSON 控制请求，一行一答，
-      应答原文进 stdout。方法白名单八条（pet.status/stop/pause/resume/pull/swap/equip、
+      应答原文进 stdout。方法白名单九条（pet.status/stop/pause/resume/pull/swap/equip/oneshot、
       lang.set），每一条都汇入既有点位的同一条路径 ⇒ ctl 能做的不超出鼠标能做的。
       退出码 0/1/2/3 = 应答 ok / 宠物答了而拒绝 / 用法错（没上 socket）/ 连不上在跑的实例
       —— 3 那一档就是设计书 §10.2 给插件 widget 读的「没在跑」信号，200 ms 超时。

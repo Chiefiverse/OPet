@@ -35,7 +35,7 @@ const NOTICE: &str = include_str!("../assets/fonts/NOTICE-ui-font.txt");
 
 /// `--verify` 三次连续重建逐字节一致后钉下来的摘要。改任何文案 → 重跑 `--emit-codes` +
 /// `--build` + `--verify` → **这里的常数必须一起改**（它就是"资产与清单漂移"的证据）。
-const FONT_SHA256: &str = "9705a5ecf5b691c9076d48eda9ca48a0e39342626179c68028f6ca049a21d631";
+const FONT_SHA256: &str = "2bdff54ea5ed78c218f4004443338e0c628648ffa2467e68494687b171ed8c21";
 /// 源 .ttc 的摘要，与 `tools/subset_font.py` 的 `SOURCE_SHA256` 同一个数。
 const SOURCE_SHA256: &str = "b76b0433203017ca80401b2ee0dd69350349871c4b19d504c34dbdd80541690a";
 /// §4.2 的体积门禁（i18n 把子集从"只中文"涨到四 locale 并集后重算的档）。实测 54,516 B

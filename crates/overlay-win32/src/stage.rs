@@ -1057,4 +1057,137 @@ mod tests {
             "段序写反而每一格都画得一样 ⇒ 集合根本没按清单分段取像素，上面那条是假绿"
         );
     }
+
+    /// **带 dance 叠层的分段本体清单**（S6/S7 占位舞包的微缩形）：idle 声明段 1 的行、
+    /// dance 声明段 2 的**全局行号**。`split_manifest` 只有 idle 一档，撑不起"舞蹈帧落在
+    /// 第二张"这条判据。
+    fn dance_split_manifest(top: &str, bot: &str, each: usize) -> Manifest {
+        let idle_list = (0..each)
+            .map(|r| r.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let dance_list = (each..each * 2)
+            .map(|r| r.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        Manifest::parse(&format!(
+            r#"{{"format":3,"slug":"probe","sheet":"","grid":{{"cols":{SHEET_COLS},"rows":{},"w":{},"h":{}}},"sheets":[{{"file":"{top}","rows":{each}}},{{"file":"{bot}","rows":{each}}}],"states":{{"idle":{{"rows":[{idle_list}],"fps":8,"loop":true}},"dance":{{"rows":[{dance_list}],"fps":12,"loop":false}}}},"anchor":{{"feet":[2,3]}}}}"#,
+            each * 2,
+            fixture::CELL,
+            fixture::CELL,
+        ))
+        .expect("idle+dance 两段清单该合法")
+    }
+
+    /// **舞蹈帧取的是第二张 sheet**：idle 在 top（蓝系）、dance 在 bot（橙系），逐格点名
+    /// 两个颜色族 ⇒ "客户端把 dance 的全局行号读回第一段"这种漂法当场红。
+    /// 这也是 §6.1.27 那条"拆分只是存储"在**新状态**上的读数：段的归属只由清单说。
+    #[test]
+    fn a_dance_row_paints_from_the_second_sheet() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        const EACH: usize = 2;
+        let write = |name: &str, base: u32| {
+            let (rgba, _, _) = cell_rgba(
+                |r, c| {
+                    [
+                        (base + c * 10) as u8,
+                        (80 + r * 30) as u8,
+                        (250 - c) as u8,
+                        255,
+                    ]
+                },
+                EACH as u32,
+            );
+            std::fs::write(
+                dir.path().join(name),
+                overlay_common::atlas::encode_lossless_rgba(
+                    &rgba,
+                    SHEET_COLS * fixture::CELL,
+                    EACH as u32 * fixture::CELL,
+                )
+                .expect("encode"),
+            )
+            .expect("write");
+        };
+        write("top.webp", 10); // idle 段：R 通道 10+ ⇒ 蓝系
+        write("bot.webp", 200); // dance 段：R 通道 200+ ⇒ 暖系
+        let m = dance_split_manifest("top.webp", "bot.webp", EACH);
+        let set = AtlasSet::load(dir.path(), &m).expect("两段该装得起来");
+
+        let f = probe_frame();
+        let mut s = Stage::new(f);
+        // 不透明 ⇒ 预乘不动通道，BGRA 直读：top(0,0) = RGBA[10,80,250]，bot(0,0) = RGBA[200,80,250]。
+        let blue = [250, 80, 10, 255];
+        let warm = [250, 80, 200, 255];
+        for (row, want) in [(0u32, blue), (EACH as u32, warm)] {
+            s.paint((&set, &m), row, 0).expect("paint");
+            assert_eq!(
+                px_at(&f, s.bytes(), 0, 0),
+                want,
+                "格 ({row},0) 取的像素不来自清单声明的那一张"
+            );
+        }
+    }
+
+    /// **裁决①的语义钉死**：配件清单结构上没有 dance ⇒ 舞蹈帧它整件让位，输出与没穿
+    /// 配件**逐字节**相同。这不是"配件丢了"的 bug 而是设计行为，所以这条测例存在的意义
+    /// 就是防止哪天有人"顺手"让配件在 dance 帧上也叠（那会画出结构上没人烘过的叠加）。
+    /// 带牙对照：同一件配件在 idle 帧必须真叠上（红盖蓝），否则上面那句是废话。
+    #[test]
+    fn an_accessory_without_the_dance_row_steps_out() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        const EACH: usize = 2;
+        let write = |name: &str, base: u32| {
+            let (rgba, _, _) = cell_rgba(
+                |r, c| {
+                    [
+                        (base + c * 10) as u8,
+                        (80 + r * 30) as u8,
+                        (250 - c) as u8,
+                        255,
+                    ]
+                },
+                EACH as u32,
+            );
+            std::fs::write(
+                dir.path().join(name),
+                overlay_common::atlas::encode_lossless_rgba(
+                    &rgba,
+                    SHEET_COLS * fixture::CELL,
+                    EACH as u32 * fixture::CELL,
+                )
+                .expect("encode"),
+            )
+            .expect("write");
+        };
+        write("top.webp", 10);
+        write("bot.webp", 200);
+        let m = dance_split_manifest("top.webp", "bot.webp", EACH);
+        let set = AtlasSet::load(dir.path(), &m).expect("两段该装得起来");
+        // 配件仍是单张（ACCESSORY_MAX_FORMAT = 2），只声明 idle —— 在册 20 件全是这个形状。
+        let hat = sheet_atlas(dir.path(), "hat", |_, _| [255, 0, 0, 255], EACH as u32);
+        let acc = worn_with(hat, &["idle"]);
+
+        let f = probe_frame();
+        let mut s = Stage::new(f);
+        let mut bare = Stage::new(f);
+        let dance_row = EACH as u32;
+        s.paint_composited((&set, &m), Some(&acc), (dance_row, 0), AssetKey::Dance)
+            .expect("舞蹈帧该照常出图（只是不叠）");
+        bare.paint((&set, &m), dance_row, 0).expect("裸 paint");
+        assert_eq!(
+            s.bytes(),
+            bare.bytes(),
+            "dance 帧的输出与没穿配件不同 ⇒ 让位闸门（covers）没接上"
+        );
+
+        // 牙：同一件、同一张 stage，idle 帧必须叠（不透明红帽子盖住蓝本体）。
+        s.paint_composited((&set, &m), Some(&acc), (0, 0), AssetKey::Idle)
+            .expect("idle 该叠上");
+        assert_eq!(
+            px_at(&f, s.bytes(), 0, 0),
+            [0, 0, 255, 255],
+            "idle 帧帽子没盖住本体 ⇒ covers 判据整个没生效，上面那条 dance 是假绿"
+        );
+    }
 }

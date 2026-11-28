@@ -125,8 +125,8 @@ U+30AF # catalog-name
 U+30B5 # catalog-name
 U+30B7 # catalog-name
 U+30B8 # l10n
-U+30B9 # catalog-name
-U+30C0 # catalog-name
+U+30B9 # l10n+catalog-name
+U+30C0 # l10n+catalog-name
 U+30C1 # l10n
 U+30C3 # catalog-name
 U+30C7 # l10n
@@ -156,7 +156,6 @@ U+4EE3 # catalog-name
 U+4EF6 # l10n
 U+4F59 # l10n
 U+4F5C # l10n
-U+505C # l10n
 U+5154 # catalog-name
 U+5165 # l10n
 U+5173 # l10n
@@ -203,8 +202,6 @@ U+6587 # l10n
 U+65B0 # l10n
 U+65D7 # catalog-name
 U+65E5 # l10n+catalog-name
-U+6642 # l10n
-U+6682 # l10n
 U+66F4 # l10n
 U+66FF # l10n
 U+6700 # l10n
@@ -220,11 +217,11 @@ U+68D2 # catalog-name
 U+691C # l10n
 U+6982 # l10n
 U+6B21 # l10n
-U+6B62 # l10n
 U+6B65 # l10n+catalog-name
 U+6B69 # l10n
 U+6B8B # l10n
 U+6BDB # catalog-name
+U+6D88 # l10n
 U+6ED1 # catalog-name
 U+6F14 # l10n
 U+706B # catalog-name
@@ -265,6 +262,7 @@ U+7FC5 # catalog-name
 U+8001 # catalog-name
 U+8131 # l10n
 U+8180 # catalog-name
+U+821E # l10n
 U+82B1 # catalog-name
 U+83B7 # l10n
 U+85CF # l10n
@@ -274,6 +272,7 @@ U+873B # catalog-name
 U+88C5 # l10n
 U+8907 # l10n
 U+898F # l10n
+U+89E3 # l10n
 U+8A00 # l10n
 U+8A2D # l10n
 U+8A3C # l10n
@@ -303,8 +302,11 @@ U+9589 # l10n
 U+958B # l10n
 U+95ED # l10n
 U+9633 # catalog-name
+U+9664 # l10n
 U+96EA # catalog-name
+U+9759 # l10n
 U+97AD # catalog-name
+U+97F3 # l10n
 U+989D # l10n
 U+9999 # catalog-name
 U+9A6C # catalog-name
@@ -314,6 +316,7 @@ U+AC00 # l10n
 U+AC01 # l10n
 U+AC10 # l10n
 U+AC1C # l10n+catalog-name
+U+AC70 # l10n
 U+AC77 # l10n
 U+AC80 # l10n
 U+ACBD # catalog-name
@@ -337,6 +340,7 @@ U+B2E4 # catalog-name
 U+B2EB # l10n
 U+B2EC # l10n
 U+B300 # catalog-name
+U+B304 # l10n
 U+B370 # l10n
 U+B3C4 # l10n
 U+B3D9 # l10n
@@ -366,12 +370,11 @@ U+C0B0 # catalog-name
 U+C0C1 # l10n
 U+C120 # catalog-name
 U+C124 # l10n
-U+C18C # catalog-name
+U+C18C # l10n+catalog-name
 U+C18D # l10n
 U+C218 # l10n
 U+C22D # catalog-name
-U+C2A4 # catalog-name
-U+C2DC # l10n
+U+C2A4 # l10n+catalog-name
 U+C2E0 # l10n
 U+C2E4 # l10n+catalog-name
 U+C561 # l10n
@@ -387,10 +390,10 @@ U+C6A9 # l10n+catalog-name
 U+C6B0 # catalog-name
 U+C6C0 # l10n
 U+C6D0 # catalog-name
+U+C74C # l10n
 U+C758 # l10n
 U+C774 # catalog-name
 U+C778 # catalog-name
-U+C77C # l10n
 U+C784 # l10n
 U+C790 # catalog-name
 U+C791 # l10n
@@ -403,7 +406,7 @@ U+C885 # l10n
 U+C8FC # catalog-name
 U+C911 # l10n
 U+C99D # l10n
-U+C9C0 # l10n+catalog-name
+U+C9C0 # catalog-name
 U+C9C1 # l10n
 U+C9D1 # l10n
 U+CC0D # catalog-name

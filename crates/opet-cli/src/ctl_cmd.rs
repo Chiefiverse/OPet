@@ -203,7 +203,7 @@ opet ctl [--socket PATH] [--timeout MS] <method> [json-params]
 
   给在跑的宠物（overlay 带 --ipc 起的那个）发一条控制请求；一行一答。
   method 白名单：pet.status / pet.stop / pet.pause / pet.resume /
-                pet.pull / pet.swap / pet.equip / lang.set
+                pet.pull / pet.swap / pet.equip / pet.oneshot / lang.set
   params 是一个 JSON 对象字符串，可缺省：'{\"count\":10}'、'{\"id\":\"tiger\"}' …
 
   --socket PATH    套接字路径（默认 $XDG_RUNTIME_DIR/opet.sock；缺该变量时必须显式给）
@@ -217,6 +217,7 @@ opet ctl [--socket PATH] [--timeout MS] <method> [json-params]
   opet ctl pet.status
   opet ctl pet.pull '{\"count\": 10}'
   opet ctl --timeout 3000 pet.equip '{\"slot\": \"head\", \"id\": \"cowboy_hat\"}'
+  opet ctl pet.oneshot '{\"key\": \"dance\"}'
   opet ctl --socket /tmp/dev.sock lang.set '{\"code\": \"ja\"}'
 
 超时怎么给：
@@ -258,6 +259,42 @@ mod tests {
         // 值得看到整张表，而不是一个 unknown_method）
         let e = build_request("Pet.Status", None).unwrap_err();
         assert!(e.contains("pet.status") && e.contains("白名单"), "{e}");
+    }
+
+    /// USAGE 里那张方法表 ⇄ `petcore::ipc::METHODS` **双向**对表：加方法忘改帮助、
+    /// 或删方法帮助里留着旧名，都红在这里，而不是红在抄帮助的人手上。
+    /// 反向只认"前缀左邻是边界 + 前缀后跟字母"的名字；`opet.sock` 与行文里的裸 "pet."
+    /// 结构上都不会被误认成方法。
+    #[test]
+    fn the_usage_names_every_advertised_method() {
+        // 正向：每个 METHODS 名都必须原样出现在 USAGE 里。
+        for m in petcore::ipc::METHODS {
+            assert!(USAGE.contains(m), "USAGE 没点名方法 {m:?}");
+        }
+        // 反向：帮助里不许留着"方法形状"的孤儿名（{前缀}.{字母名}）。两个条件把它
+        // 和点号路径分开：前缀左邻不许是字母数字（`opet.sock` 里的 "pet." 被这一条挡掉），
+        // 前缀后面必须真跟了字母（行文里光秃秃的 "pet." 一词被这一条挡掉）。
+        let bytes = USAGE.as_bytes();
+        for pre in ["pet.", "lang."] {
+            let mut at = 0;
+            while let Some(i) = USAGE[at..].find(pre) {
+                let start = at + i;
+                let mut end = start + pre.len();
+                while end < bytes.len() && bytes[end].is_ascii_alphabetic() {
+                    end += 1;
+                }
+                let is_name = end > start + pre.len()
+                    && (start == 0 || !bytes[start - 1].is_ascii_alphanumeric());
+                if is_name {
+                    let name = &USAGE[start..end];
+                    assert!(
+                        petcore::ipc::METHODS.contains(&name),
+                        "USAGE 里有 METHODS 之外的方法名 {name:?}"
+                    );
+                }
+                at = end;
+            }
+        }
     }
 
     /// 退出码的三档在**应答文本**上的真值表。stdout 永远打原文，这里只数判定面。

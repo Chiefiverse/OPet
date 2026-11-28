@@ -25,6 +25,9 @@
 //! - [`plan_pick_wear`] —— 只有 Wayland 用（收藏册点名那一件）。Win32 第二批没有收藏册，
 //!   留着它不是为了看起来对称，和 [`crate::region`] 只被一家用是同一条理由。
 //! - [`split_body_row`] / [`plan_restore`] —— 两家客户端的启动恢复（"上次穿的那顶还在不在"）。
+//! - [`coverage_report`] —— 两家 `discover_accessories` 的覆盖行 + `accessory_product` 第⑥步。
+//!   分母是 `AssetKey::CHASSIS`（九个底盘状态）而不是 `ALL` —— dance 是**叠层**，配件清单
+//!   的 `states` 结构上不可能"缺"它，拿 10 当分母就是让每一行诊断永久喊一句谎。
 //! - [`BODY_SLOT`] —— 写侧只有 Wayland（P5 换本体），读侧两家都走 [`split_body_row`]。
 //!
 //! ## 这一层刻意**没有**的东西
@@ -38,6 +41,7 @@
 //! / `unworn_clears_the_row_and_demo_has_nothing_to_clear`），Win32 侧那份必须自己带上同一条
 //! 断言，不许只抄结论不抄测试。
 
+use petcore::behavior::AssetKey;
 use petcore::gacha::Owned;
 
 /// `equipped.slot` 里代表**本体**那一行的取值。
@@ -230,4 +234,47 @@ pub fn plan_restore(
         wear = Some(i);
     }
     RestorePlan { wear, notes }
+}
+
+/// 配件覆盖诊断那一行的**唯一措辞出口**（`覆盖 N/9 底盘状态…`那一段）。
+///
+/// 为什么这句必须有且只有一份：这条行是"为什么有些动作看不到帽子"的唯一出口，而它天生
+/// 与"叠加坏了"同形 —— 只有这行字分得开两者。两家 + 产物测试共三个打印点，各抄一句
+/// 迟早分叉出一个说谎的版本。
+///
+/// 分母 = [`AssetKey::CHASSIS`]（2026-11-27 批2-S5 从 `ALL` 翻过来）：dance 是**一次性叠层**，
+/// 不在配件清单能声明的状态集里 —— 拿 10 当分母等于每行诊断永久点名"缺 dance"，
+/// 把真缺件混进一句天天出现的谎里。`cover` 就是清单的 `covers`（谁覆盖什么是资产事实，
+/// 判定不抄第二遍）；`body_has_dance` 只决定**要不要提**叠层那一笔，提的时候说清是哪一边：
+/// 本体没烘 dance ⇒ 这句话压根不该出现（没有舞蹈帧，就没有"舞蹈帧配件让位"可报告）。
+pub fn coverage_report(cover: impl Fn(AssetKey) -> bool, body_has_dance: bool) -> String {
+    let total = AssetKey::CHASSIS.len();
+    let hit: Vec<&str> = AssetKey::CHASSIS
+        .iter()
+        .filter(|k| cover(**k))
+        .map(|k| k.as_str())
+        .collect();
+    let miss: Vec<&str> = AssetKey::CHASSIS
+        .iter()
+        .filter(|k| !cover(**k))
+        .map(|k| k.as_str())
+        .collect();
+    let mut line = if miss.is_empty() {
+        format!("覆盖 {}/{total} 底盘状态", hit.len())
+    } else {
+        format!(
+            "覆盖 {}/{total} 底盘状态 ⇒ **只有这 {} 档会看到它**（缺 {}）",
+            hit.len(),
+            hit.len(),
+            miss.join(","),
+        )
+    };
+    if body_has_dance {
+        line.push_str(if cover(AssetKey::Dance) {
+            " · 叠层 dance 已烘"
+        } else {
+            " · 叠层 dance 未烘（舞蹈帧配件让位）"
+        });
+    }
+    line
 }
