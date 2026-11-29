@@ -45,8 +45,8 @@ pub mod rates;
 
 pub use album::{AlbumEntry, AlbumTarget, album_rows};
 pub use bodies::{
-    BodyCandidate, BodyChoice, SwapBody, check_body, db_body_row, discover_pets, pet_root,
-    plan_body_override, plan_swap_body,
+    BodyCandidate, BodyChoice, SwapBody, check_body, db_body_row, discover_pets, grids_swappable,
+    pet_root, plan_body_override, plan_swap_body,
 };
 pub use gacha::Gacha;
 pub use rates::published_rates_lines;

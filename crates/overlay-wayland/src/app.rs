@@ -91,8 +91,8 @@ use overlay_common::dress::{
 // M7-d（2026-11-25）又添一批：`db_body_row`/`BodyChoice`/`plan_body_override`（起点本体那一行
 // 的读数与判定）—— Windows 那侧要读同一行、判同一件事 ⇒ 判据不许有第二个实现。
 use overlay_report::{
-    BodyCandidate, BodyChoice, Gacha, SwapBody, album_rows, db_body_row, discover_pets, pet_root,
-    plan_body_override, plan_swap_body, published_rates_lines,
+    BodyCandidate, BodyChoice, Gacha, SwapBody, album_rows, db_body_row, discover_pets,
+    grids_swappable, pet_root, plan_body_override, plan_swap_body, published_rates_lines,
 };
 
 use crate::atlas::{Atlas, AtlasSet};
@@ -2695,7 +2695,7 @@ impl App {
         let same_grid = self
             .bodies
             .get(i)
-            .is_some_and(|b| b.grid == self.manifest.grid);
+            .is_some_and(|b| grids_swappable(&self.manifest.grid, &b.grid));
         let same_id = self.bodies.get(i).is_some_and(|b| b.id == self.body_id);
         // 名字取在判定之前，只为让拒绝那一行点得出名（用户内容 ⇒ 只进 stderr，不上屏）。
         let name = self
@@ -2887,7 +2887,8 @@ impl App {
         // 而它**不进 `content_sig`**（下标故意不在签名里）⇒ 光靠签名自己认不出来。
         self.refresh_panel_rows();
 
-        // —— 第 8 步：**本轮最承重的一行**。四份 @192 产物的行表逐字节相同 ⇒ 内核下一次给出的
+        // —— 第 8 步：**本轮最承重的一行**。九状态的行表在所有本体里逐字节相同（dance 行只活在
+        // 合并档，而 `AssetKey::Dance` 永不是状态映射目标）⇒ 内核换完清单后下一次给出的
         // `{key,row,col}` 与换之前**完全相同**，而 [`Self::present`] 那道门（`cell != drawn_cell
         // || force_draw`）永远不开 ⇒ 删掉这两行的后果是一次**屏上静默不变**的换本体：像素与清单
         // 都真的换了，而屏幕继续投旧格子（变异 M3 的实测形状 = 545 条全绿而 J1 真机失败，只有
@@ -5125,14 +5126,15 @@ mod tests {
             "`plan_restore` 直接吃了整表 ⇒ 同上一条，只是这次是文本形状变了而次序还在"
         );
 
-        // ⑨ **两道格子档门禁都必须是整块 `Grid` 比较**（变异 M5 的两次读数）。
+        // ⑨ **两道格子档门禁必须共用同一把尺 `grids_swappable`**（2026-11-29 翻 M7-d 拍板②
+        // 之后的形状；变异 M5 的老读数由此转世：当年红的是"放松成只比 w/h ⇒ 像素错位"，
+        // 批1 把 rows 变成逻辑行数之后，整块比较反倒把 124 行舞包与 40 行在册本体隔成两个
+        // 互不可换的队列——真机读数 live_2026-11-29_merge_bear.txt）。
         //
-        // `plan_swap_body_partitions_the_four_outcomes` 那张真值表**挡不住这一刀**：`same_grid`
-        // 在那里是一个传进来的 `bool`，把生产它的那一句放松成只比 `w/h`，真值表照旧全绿。
-        // ⇒ 这一族的读数只有两处文本：扫盘那一道（`check_body`）与运行时第二道保险
-        // （`swap_body` 里算 `same_grid` 那一句）。放松任何一处的后果都不是"报错"而是
-        // **换上一只像素错位的新本体**（`rows` 决定解码缓冲长度，`cols` 决定寻址），
-        // 而那在屏上是一只能看的宠物 —— 只有这两条 + `atlas.reload` 的长度自检能红。
+        // 这一族现在判的是"**不许有第二把尺**"：扫盘那道（`check_body`）与运行时第二道保险
+        // （`swap_body` 里算 `same_grid` 那一句）都必须调用同一个函数。谁把比较内联回去——
+        // 无论整块 `Grid !=` 还是手搓 `w/h`——屏上症状都还是"能看的宠物"或"点了没反应"，
+        // 只有这两条计数能红。
         //
         // ⚠️ **M7-b0 起那两处文本不在同一个文件里了**：`check_body` 随报表层上提
         // `overlay-report`（两家客户端共用同一条扫盘），所以第一条读的是**那边**的源码文本。
@@ -5140,20 +5142,29 @@ mod tests {
         // 而运行时读文件失败会让这条门禁静默变成"只查剩下那一条"—— 那正是本项目对假绿
         // 的处置口径（要另开一条更严的，不是放宽）。两条仍然必须在**同一处**并排，
         // 分开放就等于把"两道"这条判据交给记忆。
+        // needle 带满括号实参 = 批1 教训（`include_str!` 把注释也数进去，而两处文档都提
+        // `grids_swappable` 这个名字，只数名字必然虚高）。
         let scan = include_str!("../../overlay-report/src/bodies.rs");
         assert_eq!(
-            scan.matches("manifest.grid != *cur").count(),
+            scan.matches("if !grids_swappable(cur, &manifest.grid)")
+                .count(),
             1,
-            "扫盘那道档门禁不是整块 `Grid` 比较了（实际 {} 处）⇒ 判据放松成 `w/h` 的那一天，\
-             行表不同的本体会被放进来",
+            "扫盘那道档门禁不走唯一尺了（实际 {} 处）⇒ 有人把比较内联回去，两把尺会长出来",
+            scan.matches("if !grids_swappable(cur, &manifest.grid)")
+                .count()
+        );
+        assert_eq!(
+            scan.matches("manifest.grid != *cur").count(),
+            0,
+            "整块 `Grid` 比较复活了（实际 {} 处）⇒ 124 行与 40 行本体又会被隔成互不可换的两个队列",
             scan.matches("manifest.grid != *cur").count()
         );
         assert_eq!(
-            code.matches("b.grid == self.manifest.grid").count(),
+            code.matches("grids_swappable(&self.manifest.grid,").count(),
             1,
-            "运行时第二道保险必须是整块比较；放松成 `w/h` 只比尺寸不比行数/列数 ⇒\
-             一只 8 行的本体被换进 4 行的缓冲（实际 {} 处）",
-            code.matches("b.grid == self.manifest.grid").count()
+            "运行时第二道保险没走唯一尺（实际 {} 处）⇒ 扫盘放行、点击被内联的旧尺挡死，\
+             收藏册会出现\"画了强调条却点不动\"的可点行",
+            code.matches("grids_swappable(&self.manifest.grid,").count()
         );
     }
 
@@ -5568,9 +5579,10 @@ mod tests {
     /// ① **任何一道没过都不许给 `Same`**：那句"身上已经是这只"听起来像成功，把它排在门禁之前
     ///    就是把"我为什么点不动它"回答成一个不需要回答的问题（配件那侧的 `AlreadyWorn` 同一条
     ///    理由、同一次实现选择，见 [`plan_pick_wear`] ④ 那一格）。
-    /// ② `same_grid = false` 那一族**先于**库存那道被点名 ⇒ 拒绝说的是档、不是库存，因为
-    ///    [`crate::atlas::Atlas::reload`] 自检读回的三个数仍是**旧**本体的（完整理由写在
-    ///    [`plan_swap_body`] 那条注释上；扫盘那一步才是拍板② 的屏上形状，这里只是第二道保险）。
+    /// ② `same_grid = false` 那一族**先于**库存那道被点名 ⇒ 拒绝说的是档（w×h/列数，唯一尺
+    ///    [`overlay_report::grids_swappable`]）、不是库存 —— 档是**结构性**换不了（窗口/surface
+    ///    几何），库存只是一次资格核验（完整理由写在 [`plan_swap_body`] 那条注释上；扫盘那一步
+    ///    才是这道档的屏上形状，这里只是第二道保险）。
     /// ③ 三道拒绝的文案**两两不同**（14 格只该有三句不同的话）⇒ "没反应"这一格屏上长得一样，
     ///    只有 stderr 那一句分得开三种原因，这是"失败关闭必须点名"那条纪律的最低读数。
     #[test]
@@ -6418,23 +6430,29 @@ mod tests {
         pet_in(dir, "wide", &wide, None, 0);
         // ④ 同档而缺 polygon/sheet ⇒ 第 ③ 道那句
         pet_in(dir, "bare", BODY_JSON, None, 0);
-        // ⑤ **只有行数不同**（`w/h` 与 `cols` 全同）：这一只守的是那条门禁"逐字段"的那一半 ——
-        // `rows` 决定解码缓冲长度与 polygon 面，把它当成"档"只比 `w/h` 的写法会放它进来，
-        // 而放进来之后 `Atlas::reload` 的长度自检才炸 ⇒ 屏上是**一只像素错位的新本体**。
+        // ⑤ **只有行数不同**（`w/h` 与 `cols` 全同）：2026-11-29 翻 M7-d 拍板② 之后，这一只
+        // 是**放行的正面证人**——`rows` 自批1 起是逻辑行数，不决定 surface 也不决定缓冲
+        // （像素按新清单整只重解），挡它的老理由（`Atlas::reload` 长度自检）已随单张时代作废。
+        // 哪天整块比较内联回来（⑨ 的负 needle 也钉着），这一只立刻出局 ⇒ 这条测先红。
         let tall = BODY_JSON.replace(r#""rows":4"#, r#""rows":8"#);
         assert_ne!(tall, BODY_JSON, "替换没生效 ⇒ 这条测试什么也没测");
         let tall_poly = polygon_json(T_CELL, &cells_with(8, BODY_SPANS, &[]));
         pet_in(dir, "tall", &tall, Some(&tall_poly), 8);
-        (cur, vec!["tiny".into(), "tiny_second".into()])
+        (
+            cur,
+            vec!["tall".into(), "tiny".into(), "tiny_second".into()],
+        )
     }
 
-    /// **格子档不同 ⇒ 在扫盘那一步就出局**（拍板②），而且另一只同档的照常活着（一坏不害众）。
+    /// **格子档（w×h/列数）不同 ⇒ 在扫盘那一步就出局**（2026-11-29 翻向后的口径），
+    /// 而**只有行数不同**的那只照常活着（舞包合并档可换）；同档的另两只一只都不能少。
     ///
-    /// 三条读数缺一不可：① 跨档那只在 `discover_pets` 的结果里**根本不存在**（⇒ 收藏册那一行
+    /// 四条读数缺一不可：① 跨档那只在 `discover_pets` 的结果里**根本不存在**（⇒ 收藏册那一行
     /// 是只读、没有强调条，而不是"点了没反应"）；② `check_body` 单独问时错误里必须带
     /// "格子档不同"这五个字和两边的**四个数**（`cols/rows/w/h`），否则真机上只能靠猜是哪一档；
     /// ③ 那份资产**没有** `sheet.webp` ⇒ 报出的错不可能来自解码（`Atlas::load` 一旦被人挪进
-    /// 发现这一步，这条立刻红）。
+    /// 发现这一步，这条立刻红）；⑤ 行数不同 ⇒ **必须放行**（挡回来的那天 = 两个队列又分裂，
+    /// 真机读数 live_2026-11-29_merge_bear.txt 复发）。
     ///
     /// ⚠️ 这里断的是 `check_body`，不是 `plan_swap_body` 的 `same_grid` 那臂 —— 后者是**第二道
     /// 保险**，其唯一合法走到它的调用者是"有人绕过发现直接往 `bodies` 里塞"，所以它的读数在
@@ -6448,7 +6466,7 @@ mod tests {
         let ids: Vec<String> = found.iter().map(|b| b.id.clone()).collect();
         assert_eq!(
             ids, want_ids,
-            "跨档与缺产物的两只必须出局，而活着的两只一只都不能少"
+            "跨 w/h 与缺产物的两只必须出局，而活着的三只（含行数不同的舞包档）一只都不能少"
         );
         assert!(
             !ids.iter().any(|id| id == "wide"),
@@ -6484,20 +6502,15 @@ mod tests {
             "同档的错不该报成跨档（那样第二道保险就没法区分了）: {err}"
         );
 
-        // ⑤ **只有行数不同** ⇒ 同一条门禁必须同样挡得住：判据是整块 `Grid` 比较，不是 `w/h`。
-        // 放松成只比 `w/h`（变异 M5）在这一只上立刻放行，而它带的是 8 行的 sheet 与 polygon ⇒
-        // 屏上会是一只像素错位的新本体，而 `Atlas::reload` 那道长度自检才是唯一还亮着的灯。
+        // ⑤ **只有行数不同** ⇒ 必须**放行**（2026-11-29 翻向的正面对照）：它带 8 行的 sheet 与
+        // polygon，`w/h/cols` 与身上这一只全同 ⇒ 换上去走 `fits` 为假的整只重解支路，
+        // surface / 缓冲 / 寻址没有任何一处读旧档的 rows。内联回整块比较的那天，这里先红。
         assert!(
-            !ids.iter().any(|id| id == "tall"),
-            "只有行数不同的本体进了表 ⇒ 格子档门禁退化成尺寸门禁（变异 M5）: {ids:?}"
+            ids.iter().any(|id| id == "tall"),
+            "只有行数不同的本体被出局 ⇒ 档位又分裂成互不可换的两个队列（旧拍板② 复发）: {ids:?}"
         );
-        let Err(err) = check_body(&tmp.path().join("tall"), &cur) else {
-            panic!("只有 `rows` 不同（4 对 8）的本体该被同一条门禁拒绝");
-        };
-        assert!(
-            err.contains("格子档不同") && err.contains("4 行") && err.contains("8 行"),
-            "错误要说出**行数**是哪一个数不同: {err}"
-        );
+        check_body(&tmp.path().join("tall"), &cur)
+            .expect("只有 `rows` 不同（4 对 8）的本体该被放行（grids_swappable 不比行数）");
     }
 
     /// 扫本体库**一像素不解**（把配件侧那条 `discovery_never_touches_the_sheet…` 扩到宠物）。

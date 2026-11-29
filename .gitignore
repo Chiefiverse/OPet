@@ -17,6 +17,11 @@
 /assets/pets/*/sheet.webp
 /assets/pets/*/pet.json
 /assets/pets/*/polygon.json
+# format-3 分段本体的产物名（⑲ C 合并批起，assets/pets/{bear,horse} 实测漏网）：
+# 与 sheet.webp 同理，烘焙+打包可完整重现 ⇒ 不入库
+/assets/pets/*/sheet_*.webp
+/assets/pets/*/sounds.json
+/assets/pets/*/*.ogg
 
 # 配件（D16 路线 B）烘焙产物：与本体那一族同理，可由 tools/bake.py --outfit-only +
 # tools/pack.py --accessory 完整重现，且走的是同一条专有 EULA 分发渠道（D8/D9）。

@@ -237,7 +237,7 @@ mod win {
     use crate::window::{Client, DpiPath, Events, SurfaceKind, TimerPath, Wake, set_dpi_awareness};
     use overlay_report::{
         BodyCandidate, BodyChoice, Gacha, SwapBody, album_rows, db_body_row, discover_pets,
-        pet_root, plan_body_override, plan_swap_body, published_rates_lines,
+        grids_swappable, pet_root, plan_body_override, plan_swap_body, published_rates_lines,
     };
 
     use super::Options;
@@ -2487,7 +2487,7 @@ mod win {
             let same_grid = self
                 .bodies
                 .get(i)
-                .is_some_and(|b| b.grid == self.manifest.grid);
+                .is_some_and(|b| grids_swappable(&self.manifest.grid, &b.grid));
             let same_id = self.bodies.get(i).is_some_and(|b| b.id == self.body_id);
             // 名字取在判定之前，只为让拒绝那一行点得出名（用户内容 ⇒ 只进 stderr，不上屏）。
             let name = self
@@ -2594,8 +2594,9 @@ mod win {
             // `&'static` 在第 3 步就取好了（`leaked` 只泄元数据），像素先落、清单后落 ⇒ 中间任何
             // 失败分支上"本体没换"那句话都是真的。
             //
-            // `cell` **不动**：第 1 步的 `same_grid` 已经保证新清单的格子档与身上这一只逐字节相同
-            // （不同档在 `plan_swap_body` 就被拒了），所以 `Frame` / 窗口 / buffer 一个都不必重建。
+            // `cell` **不动**：第 1 步的 `same_grid`（唯一尺 `grids_swappable`，只比 w/h 与列数，
+            // 2026-11-29 翻向）已经保证新清单的**窗口几何**与身上这一只逐字节相同，所以
+            // `Frame` / 窗口 / buffer 一个都不必重建；行数不同的档由第 3 步的整只重解支路接住。
             self.manifest = m;
             self.body_id = name.clone();
             if let Some(sim) = self.sim.as_mut() {
@@ -2672,7 +2673,8 @@ mod win {
             // 而它**不进 `content_sig`**（下标故意不在签名里）⇒ 光靠签名自己认不出来。
             self.refresh_panel_rows();
 
-            // —— 第 7 步：**本轮最承重的一行**。四份 @192 产物的行表逐字节相同 ⇒ 内核下一次给出的
+            // —— 第 7 步：**本轮最承重的一行**。九状态的行表在所有本体里逐字节相同（dance 行只活在
+            // 合并档，而 `AssetKey::Dance` 永不是状态映射目标）⇒ 内核换完清单后下一次给出的
             // `{key,row,col}` 与换之前**完全相同**，而 [`Self::round`] 里 `cell != drawn_cell
             // || force_draw` 那道门永远不开 ⇒ 删掉这两行的后果是一次**屏上静默不变**的换本体：像素与
             // 清单都真的换了，而屏幕继续投旧格子（那边变异测试的实测形状 = 五百多条全绿而真机失败，

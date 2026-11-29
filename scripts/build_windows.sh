@@ -149,9 +149,12 @@ if ! rustup target list --installed 2>/dev/null | grep -qx "$TARGET"; then
     rustup target add "$TARGET" || fail "rustup target add $TARGET 失败"
 fi
 
-for f in pet.json sheet.webp polygon.json; do
+for f in pet.json polygon.json; do
   [ -f "assets/pets/$PET/$f" ] || fail "assets/pets/$PET/$f 不存在 ⇒ 用 PET=<id> 换一份本体"
 done
+# 开机本体的像素档：单张 sheet.webp 或分段 sheet_N.webp 任一即算齐（format-3 起两类并存）。
+ls assets/pets/$PET/sheet*.webp >/dev/null 2>&1 ||
+  fail "assets/pets/$PET 没有任何 sheet*.webp ⇒ 用 PET=<id> 换一份本体"
 
 # 门禁日志一律留在这里（不在 /tmp、不删）：报出来的总数必须能被二次核对，见下面那一行注释。
 LOG_DIR="$HOME/.local/share/opet/scratch"
@@ -265,10 +268,18 @@ cp "$EXE" "$OUT/$BIN.exe" || fail "拷 exe 失败"
 # 所以整库入库：十只本体 + 全部在册配件，run.bat 再用环境变量把库根指到包内。
 for d in assets/pets/*/; do
   id="$(basename "$d")"
-  [ -f "$d/pet.json" ] && [ -f "$d/sheet.webp" ] || continue
+  [ -f "$d/pet.json" ] && [ -f "$d/polygon.json" ] || continue
+  # 两类都算数：format-2 单张（sheet.webp）与 format-3 分段（sheet_N.webp，2026-11-29 起
+  # bear/horse 合并舞包 = 三张 + sounds.json + ogg）。判据用"有没有任何 sheet*.webp"，
+  # 不许退回只认 sheet.webp —— 那会把分段本体**静默丢出库**（M8 反馈 1/2 同族的形状）。
+  sh=( "$d"/sheet*.webp )
+  [ -e "${sh[0]}" ] || continue
   mkdir -p "$OUT/assets/pets/$id" || fail "建不出 $OUT"
-  cp "$d"/{pet.json,sheet.webp,polygon.json} "$OUT/assets/pets/$id/" ||
+  cp "$d"/pet.json "$d"/polygon.json "${sh[@]}" "$OUT/assets/pets/$id/" ||
     fail "拷本体 $id 失败"
+  # 声音面（⑤ 音频基建 + ⑱ 拍点）：清单若带 sounds.json，它和它点名的 ogg 必须同目录，
+  # 少一个 = 真机上"点了没声"而 zip 自检看不见，所以在这里一次拷齐。
+  [ -f "$d/sounds.json" ] && cp "$d"/sounds.json "$d"/*.ogg "$OUT/assets/pets/$id/" 2>/dev/null
 done
 for d in assets/accessories/*/; do
   id="$(basename "$d")"
@@ -342,7 +353,9 @@ OPet for Windows —— M5/M6/M7 测试包（宠物 + 菜单 + 换装 + 抽卡�
 
 这个目录里
   opet-overlay-win32.exe   交叉编译出的 64 位程序。不装、不要管理员权限
-  assets/pets/             **整册本体库**（每只一个目录：pet.json + sheet.webp + polygon.json）
+  assets/pets/             **整册本体库**（每只一个目录：pet.json + sheet*.webp + polygon.json；
+                           bear/horse 是 format-3 分段档 = 三张 sheet_N + sounds.json + ogg，
+                           它们是 zip 面上唯一的"多 sheet 真机装载"判卷样本）
   assets/accessories/      **整册配件库**（每件一个目录：accessory.json + sheet.webp + polygon.json）
   run.bat                  双击 = 四段：矩形档 20s → 本体演示态 300s → 带 --db 与豁免旗 300s → 语言/动效 60s，
                            各自到点自己退。开头两行 set 把 OPET_PETS / OPET_ACCESSORIES
@@ -465,8 +478,20 @@ sed -i "s|__PET__|$PET|g" "$README" "$OUT/run.bat"
 
 # ── 自检：目录里该有的都有，且 git 不认识这里 ────────────────────────
 step "产物目录自检"
-for f in "$BIN.exe" "run.bat" "help.bat" "README-win32-test.txt" "assets/pets/$PET/pet.json" "assets/pets/$PET/sheet.webp" "assets/pets/$PET/polygon.json"; do
+for f in "$BIN.exe" "run.bat" "help.bat" "README-win32-test.txt" "assets/pets/$PET/pet.json" "assets/pets/$PET/polygon.json"; do
   [ -f "$OUT/$f" ] || fail "产物目录缺 $f"
+done
+# 开机本体的像素在产物目录里必须真的带着（单张或分段都算，见上面预检的同一条判据）。
+ls "$OUT"/assets/pets/$PET/sheet*.webp >/dev/null 2>&1 ||
+  fail "产物目录里 $PET 没有任何 sheet*.webp ⇒ run.bat 开机必读虚空"
+# 合并舞包的两只是**分段档判卷样本**（format-3 三张 + 声音件），丢了它们 zip 面就退回只测单张。
+for b in bear horse; do
+  for s in sheet_0 sheet_1 sheet_2; do
+    [ -f "$OUT/assets/pets/$b/$s.webp" ] ||
+      fail "产物目录里 $b 缺 $s.webp ⇒ format-3 分段装载在真机上没有测试面"
+  done
+  [ -f "$OUT/assets/pets/$b/sounds.json" ] ||
+    fail "产物目录里 $b 缺 sounds.json ⇒ 拍点/声音面在真机上没有测试面"
 done
 # 库不空是本轮反馈 1/2 的**打包面判据**：zip 里只有一只 tiger 时，换装与换本体在真机上
 # 根本没有测试面（`打不开` 那两行日志就是证据），所以这里断言的是"库存在且非空"。
@@ -500,7 +525,7 @@ EXE_IN_ZIP=$(unzip -Z1 "$ZIP" 2>/dev/null | grep -c "$BIN.exe$")
 # 计数从"目录里真有几个文件"来，不再写死 7（写死的那版随整库入库必然红，而它红的
 # 是"计划变了"不是"包坏了"—— 提前换成动态，判据留给"zip 与目录不一致"这件事本身）。
 DIR_FILES=$(find "$OUT" -type f | wc -l)
-printf '   zip 内文件数 = %s（目录实测 %s：exe + 本体 %s 只×3 + 配件 %s 件×3 + 两 .bat + README）\n' \
+printf '   zip 内文件数 = %s（目录实测 %s：exe + 本体 %s 只（单张三件 / 分段五件起）+ 配件 %s 件×3 + 两 .bat + README）\n' \
   "$ZIP_ENTRIES" "$DIR_FILES" "$N_PETS" "$N_ACCS"
 [ "$ZIP_ENTRIES" = "$DIR_FILES" ] || fail "zip 内容物数量与产物目录不一致，别拷这份"
 

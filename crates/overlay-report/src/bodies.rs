@@ -43,15 +43,31 @@ pub enum SwapBody {
     Refused(&'static str),
 }
 
+/// 运行时换本体的**唯一档位尺**：比格的 `w/h` 与 `cols`，**不比 `rows`**。
+///
+/// ⚠️ 这一道在 2026-11-29（C 合并批）之前是 `Grid` 整块比较（M7-d 拍板②），当时的立论是
+/// "`rows` 决定解码缓冲大小与 polygon 面"。那是**单张时代**的事实：`rows × cell_h` 就是
+/// sheet 的像素高度，而 `Atlas::reload` 读回的三个数仍属于旧本体。批1（§6.1.27）把
+/// `grid.rows` 重定义为**逻辑总行数**之后，这条链整个变了：行 → 像素由每份清单自己的
+/// `locate(row)` 现算，解码缓冲按新清单经 `AtlasSet::load` 重新分配，surface 尺寸只由
+/// `grid.w/h` 决定，段形差异由换本体那两臂（`fits` ⇒ 原地 / 整只替换）结构性接住。
+/// ⇒ 还拿 `rows` 挡档会把 124 行的舞包本体与 40 行的在册本体隔成两个互不可换的队列
+/// （真机读数 = live_2026-11-29_merge_bear.txt：bull 被"格子档不同"出局）⇒ 用户拍板翻向。
+///
+/// `cols` 留下来是因为它决定寻址（今天 `Manifest::validate` 已钉死 `cols == 8`，这道比较
+/// 事实上恒真；但它是"哪天列数放宽"那天唯一还挡得住错寻址的地方，不撤）。
+pub fn grids_swappable(cur: &Grid, other: &Grid) -> bool {
+    cur.w == other.w && cur.h == other.h && cur.cols == other.cols
+}
+
 /// [`SwapBody`] 的判定本体，四道的**顺序 = 便宜的、以及"错了会更贵"的在前**。
 ///
-/// ⚠️ `same_grid` 排在库存那道**之前**，理由不是"更便宜"而是"更贵的那个错"：`atlas.reload`
-/// 自检的是"新 sheet 的像素尺寸 == `cols×cell_w, rows×cell_h`"，而那三个数仍是**旧**本体的
-/// （`App::atlas` 只在构造时由清单算出，`reload` 不动它们）。所以在档不同的时候，失败关闭
-/// 的形状是"白付一次读盘 + 一次解码尝试 + 一句几何错误"，而**赌赢**（两份 WebP 尺寸恰好相同）
-/// 的形状是"新像素配旧行表 ⇒ 屏上是一堆没人能解释的格子"。后者正是本项目反复要杀的静默。
+/// ⚠️ `same_grid` 排在库存那道**之前**（2026-11-29 起的形状）：这一道现在只挡
+/// surface 尺寸/寻址这一族**结构性**不可换（`w/h/cols`，见 [`grids_swappable`]），
+/// 它红了连"该不该查库存"都还没问到；而库存那道拒绝的是一只**存在且换得上**的本体。
+/// 把贵的（像素、账）排在便宜的之后这条纪律不变，变的只是这一道的内容本身。
 ///
-/// 这一道的现实读数在扫盘那一步（[`check_body`] 第 ② 道 ⇒ 跨档的那只压根进不了
+/// 这一道的现实读数在扫盘那一步（[`check_body`] 第 ② 道 ⇒ 真跨档的那只压根进不了
 /// `App::bodies`，收藏册里是只读行、点不到）。留在这里是**第二道保险**：唯一合法走到它的
 /// 调用者是"以后有人绕过发现直接往 `bodies` 里塞一只"，而那件事的读数只能来自单测。
 ///
@@ -69,7 +85,7 @@ pub fn plan_swap_body(
     }
     if !same_grid {
         return SwapBody::Refused(
-            "格子档与当前本体不同 ⇒ 运行时不动 surface 尺寸 / 目标尺寸 / shm 池，跨档只能重启",
+            "格子档（w×h 与列数）与当前本体不同 ⇒ 运行时不动 surface 尺寸 / 目标尺寸 / shm 池，跨档只能重启",
         );
     }
     if !gate_passes {
@@ -149,12 +165,13 @@ impl BodyCandidate {
 /// 门禁按**便宜**排序（清单 → 档 → 存在性 → 轮廓），一像素都不解。与 `check_accessory`
 /// 同族，**两处故意不同**：
 ///
-/// ② **格子档整块比较**（`Grid: PartialEq` 逐字段含 `cols/rows/w/h`），判据不是只比 `w/h`：
-///    `rows` 决定解码缓冲大小与 polygon 面，`cols` 决定寻址。跨档在**扫盘这一步**出局 ⇒
-///    收藏册那一行是只读、没有强调条（= P4 立好的形状，不是新发明）。为什么不在点击时报错：
+/// ② **格子档比 `w/h` + `cols`，不比 `rows`**（唯一尺 = [`grids_swappable`]；2026-11-29
+///    翻 M7-d 拍板②，理由写在那条函数自己的注释上——批1 之后 `rows` 是逻辑行数，不再决定
+///    任何像素事实）。真跨档在**扫盘这一步**出局 ⇒ 收藏册那一行是只读、没有强调条
+///    （= P4 立好的形状，不是新发明）。为什么不在点击时报错：
 ///    `layer.set_size` / `viewport.set_destination` / `SlotPool` 那三处只在 `run()` 里发生一次，
-///    运行时换档要走一遍 configure 往返；**启动允许跨档（surface 还没建），运行时不允许** ——
-///    这条不对称是协议限制不是数据模型限制。
+///    运行时改 `w/h` 要走一遍 configure 往返；**启动允许跨档（surface 还没建），
+///    `w/h` 运行时不允许** —— 这条不对称是协议限制不是数据模型限制，且自本批起只关于 `w/h`。
 ///
 /// ④ **没有**配件侧那道 `first_missing` 逐格轮廓覆盖检查。本体的 `region_rects` 有设计好的
 ///    "整格兜底"，缺一格只是"点击面积稍大"；配件缺格是"帽子画在 region 外"。在这里照抄过来
@@ -166,12 +183,12 @@ pub fn check_body(dir: &std::path::Path, cur: &Grid) -> Result<BodyCandidate, St
     //    `idle` 必在 / 状态名 / rows 越界 / fps / `anchor.feet` 在框内 / `outfit_anchors` /
     //    `input_polygon` / facing ⇒ 这里不重复任何一道。
     let manifest = Manifest::load(name).map_err(|e| format!("清单 {name} 加载失败: {e}"))?;
-    // ② 格子档（拍板② 的落点）。
-    if manifest.grid != *cur {
+    // ② 格子档（2026-11-29 翻向后的落点：只挡 w/h/cols，行数不参与，见 [`grids_swappable`]）。
+    if !grids_swappable(cur, &manifest.grid) {
         let (a, b) = (cur, &manifest.grid);
         return Err(format!(
             "拒绝本体 {}：格子档不同（当前 {}×{}、{} 列 × {} 行；这一份 {}×{}、{} 列 × {} 行）\
-             ⇒ 运行时换本体不动 surface 尺寸，跨档只能重启",
+             ⇒ 运行时换本体不动 surface 尺寸，跨档只能重启（挡的是 w×h 与列数；行数自批1 起不参与）",
             manifest.slug, a.w, a.h, a.cols, a.rows, b.w, b.h, b.cols, b.rows
         ));
     }
@@ -324,10 +341,11 @@ pub fn db_body_row(db: Option<&str>) -> Option<String> {
 pub enum BodyChoice {
     /// 覆盖成立 = 起点本体换成**启动扫盘交出来的表**里那一格（调用方拿它去 `bodies[i]`）。
     ///
-    /// ⚠️ 判据来自发现表 ⇒ **覆盖天然同档**（[`check_body`] 第 ② 道已经按 `--manifest` 的
-    /// `Grid` 过滤过）。所以"启动允许跨档"这一句今天是**协议层面的陈述**（surface/窗口尚未建，
-    /// 改尺寸合法），不是这条路径的读数：跨档的那一只在这里落到 `Keep(理由)` 而屏上从来
-    /// 不需要改尺寸。真要支持跨档，改的是发现那道过滤（把它做成启动/运行时两套），不是这里。
+    /// ⚠️ 判据来自发现表 ⇒ **覆盖天然同 surface 档**（[`check_body`] 第 ② 道已经按
+    /// [`grids_swappable`] = `w/h/cols` 过滤过，行数不参与，2026-11-29 翻向）。所以"启动允许
+    /// 跨档"这一句今天是**协议层面的陈述**（surface/窗口尚未建，改尺寸合法），不是这条路径
+    /// 的读数：真跨 `w/h` 的那一只在这里落到 `Keep(理由)` 而屏上从来不需要改尺寸。行数档
+    /// 自本批起**本来就换得动**（发现表不再挡它），这一臂不需要为它改任何东西。
     Override(usize),
     /// 不覆盖。`Keep(None)` = 库里压根没有那一行（老库、以及一切没换过本体的库）⇒ **一个字
     /// 都不打**，因为那是常态而启动噪音要留给"出事了"。`Keep(Some(理由))` 必须点名。
