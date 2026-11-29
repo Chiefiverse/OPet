@@ -936,7 +936,7 @@ mod tests {
         // ⚠️ **计数口径自多 sheet 起换了 = 是新缝进来了，不是放宽**（与 Wayland 那条同一处改动、
         // 同一句理由）。单张时代那"唯一一处" `atlas.reload(&` 现在是两臂（`set.reload_segments(`
         // 原地 + `AtlasSet::load(` 整只），而它们仍是**同一条缝**：像素落进内存的位置在 `AtlasSet`
-        // 里只有一处。原来那句杀的是"load-then-swap ⇒ 峰值两只本体而 ≤200 MiB 门禁抓不到"；今天
+        // 里只有一处。原来那句杀的是"load-then-swap ⇒ 峰值两只本体而 ≤280 MiB 门禁抓不到"；今天
         // 照旧杀它，只多认一条**合法**例外（段形不同接不住），代价 = 那一臂必须自己打一行读数。
         assert_eq!(
             code.matches(".reload(").count(),
@@ -957,7 +957,7 @@ mod tests {
              （峰值两只本体，必须自带那行日志）。多出来的第三处 = 有人又在别处装像素（实际 {} 处）",
             code.matches("AtlasSet::load(").count()
         );
-        // 那一臂的**唯一**读数就是这行日志（≤200 MiB 门禁抓不到 147 MB，没有任何测例会为它红）
+        // 那一臂的**唯一**读数就是这行日志（≤280 MiB 门禁抓不到 147 MB，没有任何测例会为它红）
         // ⇒ 计数对而句子被删 = 屏幕后面偷偷多了一只本体，而盘上看不出来。
         let swap_arm = fn_body(code, "swap_body");
         assert!(

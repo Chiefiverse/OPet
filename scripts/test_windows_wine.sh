@@ -13,7 +13,7 @@
 # ⚠️ 三条边界（每条都对应回报表里"要真机"的那几格）：
 #   * **Wine 读数不是 Win11 判据**（D5）。本脚本判得动的只有：类型与逻辑在真 Win32 API
 #     上自洽（轮 3）、启动链与摘要 token 齐（轮 6/7）、拒绝路径给理由（轮 2/8/9）。
-#     PrivateWorkingSet 恒 0 ⇒ ≤200 MiB 那条在这里**无量**；PER_MONITOR_AWARE_V2 标签
+#     PrivateWorkingSet 恒 0 ⇒ ≤280 MiB 那条在这里**无量**；PER_MONITOR_AWARE_V2 标签
 #     判的是 SetProcessDpiAwarenessContext 的返回值，Wine 的 TRUE ≠ Win11 的 TRUE。
 #   * **交互四件（菜单/换装/抽卡/面板）不在此脚本内** —— HTTRANSPARENT 窗外不投递事件，
 #     合成点击进不了分层窗口那条命中链，那四件是"要用户本人点"的目视格（真机或桌面 Wine）。

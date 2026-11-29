@@ -4,6 +4,10 @@
     blender -b --factory-startup --python tools/bake.py -- --state idle
     blender -b --factory-startup --python tools/bake.py -- --model /path/cat.glb \
         --face-rot-z 90 --state idle --action-map idle=HumanDrunkIdle
+    blender -b --factory-startup --python tools/bake.py -- --model /path/beardance.glb \
+        --action-map dance=Armature --state dance --dance-frames 84 --clip-preview
+    # dance = 剪辑追加轨（不进 fixture）：--dance-frames 给帧数、--clip-preview 出挑段缩略、
+    # --clip-range dance=s0:s1 定段。三闸的形状与判据 = DESIGN §6.1.26 ⑱。
 
 不给 --model 时烘的是本脚本用图元搭出来的程序化占位小白（姿态由 apply_pose 参数化）。
 给了 --model 就装载外部资产：脚底归零、xy 居中、按 --face-rot-z 把脸转到 +X。姿态来源二选一，
@@ -138,6 +142,37 @@ def parse_args():
         "--action-map",
         default="",
         help="状态→剪辑名，逗号分隔，如 idle=HumanDrunkIdle,walk=HumanWalking",
+    )
+    p.add_argument(
+        "--dance-frames",
+        type=int,
+        default=0,
+        help="dance 是 fixture 之外唯一的状态（剪辑追加轨）：每朝向帧数。fixture 装不下它 —— "
+        "(40+N)×192 超内置清单的单张像素顶，加档会把 DEFAULT_MANIFEST_JSON 直接 panic。"
+        "loop 硬编码 False（parse_one_shot 结构上拒循环舞，给开关 = 造一条能烘出非法形状的路）",
+    )
+    p.add_argument(
+        "--clip-range",
+        default="",
+        help="state=s0:s1（源帧号闭区间，逗号分隔）：长剪辑只采这一段。"
+        "落段后根位在 s0 **重锚一次** —— 不重锚 --lock-root-motion 会把中段舞步拉回剪辑开头",
+    )
+    p.add_argument(
+        "--clip-preview",
+        type=int,
+        nargs="?",
+        const=48,
+        default=0,
+        help="挑段仪器：只渲首列，每 STEP 个源帧一张缩略（缺省 48 = 2s@24fps），"
+        "落 <out>/preview/ 后退出 —— 产物给眼睛挑段，不是交付像素（不跑自检、不要朝向判词）",
+    )
+    p.add_argument(
+        "--align-feet-px",
+        default="",
+        help='"x,y"（cell 像素、三位小数）：把模型根在世界 xy 平移，直到脚锚投影逐位等于给定值。'
+        "舞包叠层用它对齐**在册底盘的相机证据**（目标值 = assets/pets/<body>/frames/meta.json 的 "
+        "feet_px）：归一化量的是导入时刻的评估姿态，舞蹈起手的贴地环与底盘 idle 起手不同 ⇒ 不配准就是"
+        "横向 ~4px 的起舞跳位（feet_px 逐位相等那条门禁由构造满足）",
     )
     p.add_argument(
         "--face-rot-z",
@@ -2596,6 +2631,63 @@ def parse_map(text, what):
     return out
 
 
+def parse_range_map(text, what):
+    """把 "state=s0:s1,…" 解析成 {state: (s0, s1)} —— 源帧号闭区间（与 act.frame_range 同口径）。
+    与 parse_map 同族同风格，但值是一对整数；s1<s0 当场点名，不静默倒放。"""
+    out = {}
+    for item in text.split(","):
+        if not item.strip():
+            continue
+        if "=" not in item:
+            sys.exit("%s 要写成 状态=起:止（逗号分隔）：%s" % (what, item))
+        key, rng = item.split("=", 1)
+        parts = rng.split(":")
+        if len(parts) != 2:
+            sys.exit("%s 的区间要写成 起:止 两个整数：%s" % (what, item))
+        try:
+            s0, s1 = int(parts[0]), int(parts[1])
+        except ValueError:
+            sys.exit("%s 的区间端点必须是整数源帧号：%s" % (what, item))
+        if s1 < s0:
+            sys.exit("%s 的区间倒置（止 < 起）：%s" % (what, item))
+        out[key.strip()] = (s0, s1)
+    return out
+
+
+def bake_clip_preview(scene, cam, args, clips, columns, armature, bone, home_z, meshes):
+    """挑段条带：每支剪辑只渲首列，每 STEP 个源帧一张 50% 缩略。
+    锁根走 apply_clip 同款增量修正 ⇒ 缩略上能直接看出「这是不是走位舞」（挑段要判的事本身）。
+    不是产物：不写 meta、不跑自检，摊图后用 --clip-range 回给正式轮。"""
+    step = max(args.clip_preview, 1)
+    scene.render.resolution_percentage = 50
+    # 采样落在 setup_render 同一条缝上（scene.eevee，不是 scene.render —— 5.2 的
+    # RenderSettings 没有 taa_render_samples，写错就是 AttributeError 被 run() 翻成退 1）
+    eevee = getattr(scene, "eevee", None)
+    if eevee is not None and hasattr(eevee, "taa_render_samples"):
+        eevee.taa_render_samples = 4
+    out_dir = os.path.join(args.out, "preview")
+    os.makedirs(out_dir, exist_ok=True)
+    place_camera(cam, columns[0])
+    count = 0
+    for state, (act, start, length, base) in clips.items():
+        armature.animation_data.action = act
+        for src in range(start, start + length, step):
+            scene.frame_set(src)
+            bpy.context.view_layer.update()
+            if args.lock_root_motion and bone:
+                head = armature.matrix_world @ armature.pose.bones[bone].head
+                armature.location.x += base.x - head.x
+                armature.location.y += base.y - head.y
+            if args.plant_feet:
+                plant_feet(armature, meshes, home_z)
+            bpy.context.view_layer.update()
+            path = os.path.join(out_dir, "%s_f%04d.png" % (state, src))
+            scene.render.filepath = path
+            bpy.ops.render.render(write_still=True)
+            count += 1
+    return count
+
+
 # 语义角色 → 候选骨名（大小写不敏感）。对不上的角色会打印出来，不静默跳过。
 BONE_ROLES = {
     "chest": ("Spine2", "Chest", "Spine1", "Spine"),
@@ -3545,6 +3637,45 @@ def feet_anchor_px(cam, cell):
     return round(nx * cell, 3), round((1.0 - ny) * cell, 3)
 
 
+def parse_vec2(text):
+    parts = [t.strip() for t in text.split(",")]
+    if len(parts) != 2:
+        sys.exit("--align-feet-px 要写成 x,y：%s" % text)
+    try:
+        return float(parts[0]), float(parts[1])
+    except ValueError:
+        sys.exit("--align-feet-px 不是两个数: %s" % text)
+
+
+def align_feet(cam, cell, target):
+    """世界 xy 平移根，直到 feet_anchor_px 逐位等于 target（round 3 ⇒ 残差 < 5e-4）。
+
+    FEET 是归一化那一刻定下的静态世界点：`_move_roots` 搬走网格与骨架之后，它必须加同一个
+    delta —— 否则投影的是一根留在原地的图钉，实测永远不动（第一次跑就是这么红的）。
+    正交投影下屏幕像素 ↔ 世界是常数尺度（ORTHO_SCALE/cell）加相机基向量旋转，一步就解；
+    留四次循环只是把"相机基与直觉反号"那种错变成收敛读数，不是迭代逼近的玄学。
+    """
+    global FEET
+    right = cam.matrix_world.to_3x3().col[0]
+    up = cam.matrix_world.to_3x3().col[1]
+    wpp = ORTHO_SCALE / cell
+    total = Vector((0.0, 0.0, 0.0))
+    ax, ay = feet_anchor_px(cam, cell)
+    for _ in range(4):
+        ex, ey = target[0] - ax, target[1] - ay
+        if abs(ex) < 5e-4 and abs(ey) < 5e-4:
+            return total, (ax, ay)
+        d = right * (ex * wpp) + up * (-ey * wpp)
+        _move_roots(dx=d.x, dy=d.y)
+        FEET = FEET + d
+        total += Vector((d.x, d.y, 0.0))
+        ax, ay = feet_anchor_px(cam, cell)
+    sys.exit(
+        "--align-feet-px %s 四轮没收敛（现测 [%s, %s]）⇒ 相机与目标值不在同一投影上，停下来查"
+        % (str(target), ax, ay)
+    )
+
+
 def parse_vec(text):
     parts = [t.strip() for t in text.split(",")]
     if len(parts) != 3:
@@ -3575,9 +3706,23 @@ def main():
         sys.exit("fixture 的 grid.w/h 不相等（%s/%s），本脚本按方格写" % (spec["grid"]["w"], spec["grid"]["h"]))
 
     states = [s.strip() for s in args.state.split(",") if s.strip()]
+    if args.dance_frames and "dance" not in states:
+        sys.exit("--dance-frames 给了但 --state 不含 dance ⇒ 这个旗没有作用对象（存在≠能用，--cell 同族）")
+    if "dance" in states and not (args.model and args.action_map):
+        sys.exit("dance 是剪辑追加轨：必须同时给 --model 与 --action-map dance=<剪辑名> "
+                 "（参数化骨骼那条路径没有这个状态，硬烘会静默产出一支不动的假舞）")
+    if (args.clip_range or args.clip_preview) and not (args.model and args.action_map):
+        sys.exit("--clip-range/--clip-preview 只在剪辑路上有意义：必须与 --model --action-map 一起用")
     unknown = [s for s in states if s not in spec["states"]]
     if unknown:
-        sys.exit("fixture 里没有这些状态: %s" % unknown)
+        if unknown == ["dance"] and args.dance_frames > 0:
+            # 只在内存里合成：fixture 保持九状态 40 行 format-2 一字不动（内置清单过验与
+            # 指纹零税的硬前提，判据 = DESIGN §6.1.26 ⑱）。fps 与占位舞包同档 = 12。
+            spec["states"]["dance"] = {"rows": list(range(args.dance_frames)), "fps": 12, "loop": False}
+        elif "dance" in unknown:
+            sys.exit("--state dance 必须带 --dance-frames N（剪辑追加轨不进 fixture，行数由 CLI 给）")
+        else:
+            sys.exit("fixture 里没有这些状态: %s" % unknown)
     columns = [int(c) for c in args.facing.split(",") if c.strip() != ""]
 
     lift = {}
@@ -3586,6 +3731,9 @@ def main():
     roles = {}
     height = 0.0
     cam_note = None
+    clips = {}
+    ranges = {}
+    frame_map = {}
     nose_src = rear_src = "内置默认点（占位小白）"
     if args.model:
         meshes = load_model(args.model)
@@ -3617,10 +3765,31 @@ def main():
                     "这些状态没给 --action-map 映射：%s\n  模型里可用：%s"
                     % (", ".join(missing), ", ".join(sorted(a.name for a in bpy.data.actions)) or "（没有剪辑）")
                 )
+            ranges = parse_range_map(args.clip_range, "--clip-range") if args.clip_range else {}
+            for st, (s0, s1) in ranges.items():
+                if st not in clips:
+                    sys.exit("--clip-range 的状态 %r 没映射剪辑（--action-map 里找不到它）" % st)
+                act, cstart, clen, _unused = clips[st]
+                if s0 < cstart or s1 > cstart + clen - 1:
+                    sys.exit("--clip-range %s=%d:%d 越出剪辑 %r（可用 %d..%d）"
+                             % (st, s0, s1, act.name, cstart, cstart + clen - 1))
+                # 根位在 s0 重锚：setup_clips 的 base 取的是**剪辑首帧**脚位，lock-root 的增量
+                # 修正会把整段横向拉回那个点 ⇒ 中段挑出来的走位舞会被抹成原地。不重锚 = 真 bug。
+                armature.animation_data.action = act
+                bpy.context.scene.frame_set(s0)
+                bpy.context.view_layer.update()
+                anchored = armature.matrix_world @ armature.pose.bones[bone].head
+                clips[st] = (act, s0, s1 - s0 + 1, anchored.copy())
+                print("BAKE 挑段 %s ← 源 %d..%d（根位已在 %d 重锚）" % (st, s0, s1, s0))
+                rows_n = len(spec["states"][st]["rows"])
+                if s1 - s0 + 1 < rows_n:
+                    print("BAKE 提醒：段 %s 只有 %d 源帧 < %d 状态帧 ⇒ 部分源帧会被采两遍（段太短）"
+                          % (st, s1 - s0 + 1, rows_n))
             home_z = armature.location.z if armature else 0.0
 
             def pose(state, frame, frames, loop):
-                apply_clip(armature, clips, bone, args.lock_root_motion, state, frame, frames, loop)
+                f = apply_clip(armature, clips, bone, args.lock_root_motion, state, frame, frames, loop)
+                frame_map.setdefault(state, []).append([frame, round(f, 4)])
                 if args.plant_feet:
                     lift[(state, frame)] = plant_feet(armature, meshes, home_z)
 
@@ -3775,6 +3944,13 @@ def main():
                 % (len(meshes), ", ".join(outfit_ctx["carrier_hidden"]))
             )
         check_outfit_framing(cam, cell, columns, spec, states, pose, outfit_ctx)
+    if args.clip_preview:
+        n = bake_clip_preview(scene, cam, args, clips, columns, armature, bone, home_z, meshes)
+        print("BAKE --clip-preview：%d 张缩略 → %s（只渲 col %d、50%% 分辨率、samples 4）"
+              "⇒ 产物给眼睛挑段用，不是交付像素，自检与朝向闸都不走；"
+              "摊图点名后带 --clip-range 重跑正式轮" % (n, os.path.join(args.out, "preview"), columns[0]))
+        return
+
     if not args.skip_facing_check:
         geo = check_facing(cam)
         auto_points = not nose_src.startswith("显式") or not rear_src.startswith("显式")
@@ -3847,7 +4023,16 @@ def main():
         return
 
     place_camera(cam, columns[0])
-    ax, ay = feet_anchor_px(cam, cell)
+    align_shift = None
+    if args.align_feet_px:
+        _align_target = parse_vec2(args.align_feet_px)
+        align_shift, (ax, ay) = align_feet(cam, cell, _align_target)
+        print(
+            "BAKE 脚位配准：目标 [%s, %s] → 实测 [%s, %s]（根累计平移 %.5f,%.5f 世界单位）"
+            % (_align_target[0], _align_target[1], ax, ay, align_shift.x, align_shift.y)
+        )
+    else:
+        ax, ay = feet_anchor_px(cam, cell)
     print("BAKE anchor.feet = [%s, %s]（cell=%d, ortho_scale=%.2f, view_transform=%s）" % (ax, ay, cell, ORTHO_SCALE, used_transform))
 
     occ_mask_path = os.path.join(args.out, "occ_mask.png")
@@ -3924,6 +4109,14 @@ def main():
             )
         )
 
+    # 拍点换算式直接打进 stdout：人按秒/源帧报拍点，回写要过这一道换算，不该靠人记
+    for st in sorted(frame_map):
+        _act, cstart, clen, _b = clips[st]
+        frames_n = len(spec["states"][st]["rows"])
+        if clen > 1 and frames_n > 1:
+            print("BAKE 拍点换算 %s：源帧 b → 状态帧 k = round((b − %d) × %d ÷ %d)，k ∈ 0..%d"
+                  % (st, cstart, frames_n - 1, clen - 1, frames_n - 1))
+
     meta = {
         "cell": {"w": cell, "h": cell},
         "feet_px": [ax, ay],
@@ -3946,6 +4139,18 @@ def main():
         "states": {s: len(spec["states"][s]["rows"]) for s in states},
         "columns": columns,
     }
+    if args.action_map:
+        # 舞包留档三键：源 fps（glb 是 24，烘出的 frame_map 浮点按它计）、人挑的段、
+        # 状态帧↔源帧映射（拍点回写与「这帧到底是第几秒」的唯一出处，不必再开 Blender 对表）
+        meta["source_fps"] = bpy.context.scene.render.fps
+        if ranges:
+            meta["clip_range"] = {st: list(v) for st, v in ranges.items()}
+        if frame_map:
+            meta["frame_map"] = frame_map
+    if align_shift is not None:
+        # 配准是相机证据的一部分：不记它，重放这批像素就还原不出同一个场景
+        meta["align_feet_px"] = [_align_target[0], _align_target[1]]
+        meta["align_shift"] = [round(align_shift.x, 5), round(align_shift.y, 5)]
     if args.outfit:
         # 像素里画了帽子的批次必须写明，否则以后没人知道这批图不是"裸宠"
         meta["outfit"] = args.outfit

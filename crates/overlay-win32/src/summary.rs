@@ -30,7 +30,7 @@
 //! `PeakWorkingSetSize` 与 Linux 的 `VmHWM` 语义差在**Windows 会在内存压力下修剪工作集**：
 //! 被 trim 掉的页不算在 WorkingSet 里，所以 `WorkingSetSize` 低可能只是"被换出去了"，不是
 //! "省下来了"。更近的对应物是 `PrivateUsage`（= `GetProcessMemoryInfo` 的 `PrivateWorkingSet`，
-//! 不可共享的私有提交页）。⇒ 三个都打，并明写 ≤200 MiB 那条门禁判在哪个上。这条口径唯一
+//! 不可共享的私有提交页）。⇒ 三个都打，并明写 ≤280 MiB 那条门禁判在哪个上。这条口径唯一
 //! 出处 = 设计书 §6.1.20①（11-10 拍板放宽那一格），历史读数一律不改写。
 
 use overlay_common::accounting::Counters;
@@ -287,7 +287,7 @@ pub fn memory_line(run: &Run) -> String {
         None => format!("CPU 时间 {}", unavailable(run.cpu_reason)),
     };
     format!(
-        "{mem}  {cpu}｜≤200 MiB 那条门禁判在 PrivateWorkingSet 上：Windows 会在内存压力下修剪工作集 ⇒ Peak/Working 两个数是会被换出去的页也算在外的口径"
+        "{mem}  {cpu}｜≤280 MiB 那条门禁判在 PrivateWorkingSet 上：Windows 会在内存压力下修剪工作集 ⇒ Peak/Working 两个数是会被换出去的页也算在外的口径"
     )
 }
 

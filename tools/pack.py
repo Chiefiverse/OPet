@@ -19,6 +19,12 @@ assets_scheduler.rs 的测试钉着）。本脚本按 fixture 的状态顺序，
 ⚠️ 但**字段逐位相等不等于相机相等**：`--body-frames` 补的正是那一格，它比两批各自
 `frames/meta.json` 的 `feet_px`（本项目唯一不可伪造的相机指纹，同 `bake.py` 测量轮那条
 红线②），逐位不等就在写任何产物之前拒绝。不给这个参数则退回"只打印两个数、不判红"。
+
+**dance 追加轨（§6.1.26 ⑱）**：fixture 里永远没有 dance —— 它是产物层组合，不是行布局事实源。
+`--dance-frames N` 与 `frames/dance/`（8×N 帧）两者同时在场才追加，行号恒排底盘之后（40..40+N−1），
+底盘 0..39 逐位不动；dance 在场时自动分段（底盘恒一张 + 舞蹈每 ≤42 行一张，`--split-rows` 可显式
+给逗号分隔的全局边界覆盖）。`--beats "dance=0,8" --beat-sound sfx_dance.ogg` 产**只含 beats**的
+sounds.json（不产 transitions：除了跳舞别处不加声音）。
 """
 
 import argparse
@@ -38,6 +44,7 @@ FIXTURE = os.path.join(REPO, "crates", "petcore", "assets", "cat_shiro.pet.json"
 FACING_COLUMNS = 8  # manifest.rs 的 FACING_COLUMNS，硬校验
 ALPHA_THRESHOLD = 8  # 与 polygon.json、validate.py 同一口径
 MAX_SHEET_PX = 8192  # manifest.rs 的 MAX_SHEET_PX：**逐张**校验的上限（§6.1.27）
+SHEET_BYTES_LIMIT = 4 * 1024 * 1024  # 与 validate.py / manifest.rs 同源：逐张编码体积顶
 
 
 def premul(a):
@@ -68,8 +75,14 @@ def load_meta(frames_dir):
         return json.load(fh)
 
 
-def discover_states(frames_dir, fixture):
-    """按 fixture 顺序返回 (状态名, 帧数)，只含帧目录里真存在的状态。"""
+def discover_states(frames_dir, fixture, dance_frames=0):
+    """按 fixture 顺序返回 (状态名, 帧数)，只含帧目录里真存在的状态。
+
+    dance 是**工具层追加轨**（§6.1.26 ⑱）：fixture 里永远没有它，行表由
+    `frames/dance/` 目录与 `--dance-frames` **两者同时在场**才追加（追加在键序末尾，
+    底盘 0..39 逐位不动）。目录在而参数缺（或反之）= 半只舞，点名退出——
+    清单行表与像素数不许有一个事实源缺席。
+    """
     found = []
     for name in fixture["states"]:
         d = os.path.join(frames_dir, name)
@@ -85,6 +98,33 @@ def discover_states(frames_dir, fixture):
         if per_frame != expected:
             sys.exit("状态 %s 烘了 %d 帧，fixture 声明 %d 帧" % (name, per_frame, expected))
         found.append((name, per_frame))
+    dance_dir = os.path.join(frames_dir, "dance")
+    dance_on_disk = (
+        len([f for f in os.listdir(dance_dir) if f.endswith(".png")])
+        if os.path.isdir(dance_dir)
+        else 0
+    )
+    if dance_on_disk and not dance_frames:
+        sys.exit(
+            "frames/dance/ 有 %d 帧却没给 --dance-frames ⇒ 半只舞不能打（清单行表与像素数必须同源，⑱）"
+            % dance_on_disk
+        )
+    if dance_frames and not dance_on_disk:
+        sys.exit(
+            "--dance-frames %d 给了，但 %s 下面没有烘出的帧 ⇒ 这个旗没有作用对象"
+            % (dance_frames, dance_dir)
+        )
+    if dance_frames:
+        if dance_on_disk % FACING_COLUMNS != 0:
+            sys.exit(
+                "dance 的帧数 %d 不是 %d 的倍数（每帧一个朝向列）" % (dance_on_disk, FACING_COLUMNS)
+            )
+        if dance_on_disk // FACING_COLUMNS != dance_frames:
+            sys.exit(
+                "dance 烘了 %d 帧（每朝向 %d），与 --dance-frames %d 不符 ⇒ 整档重烘齐或改参数"
+                % (dance_on_disk, dance_on_disk // FACING_COLUMNS, dance_frames)
+            )
+        found.append(("dance", dance_frames))
     if not found:
         sys.exit("没找到任何已烘帧，先跑 bake.py")
     if "idle" not in [n for n, _ in found]:
@@ -530,11 +570,35 @@ def main():
     ap.add_argument("--fits", default="", help="逗号分隔的适配本体 slug；默认 = --body 那一只")
     ap.add_argument(
         "--split-rows",
+        default="",
+        help="本体档专用：**默认关**。给了就把一张 sheet 按**逗号分隔的全局行边界**切段"
+        "（每个边界 = 新张的起始行），产物改成 format=3 + sheets=[{file,rows}]"
+        "（行号仍是全局连续，见 DESIGN §6.1.27 裁决 1）。不给 ⇒ 在册那十只本体的产物逐字节不变。"
+        "dance 轨在场且没给 ⇒ 自动边界（底盘恒一张 + 舞蹈每 ≤42 行一张，⑱）。",
+    )
+    ap.add_argument(
+        "--dance-frames",
         type=int,
         default=0,
-        help="本体档专用：**默认关**。给了就把一张 sheet 按行切成每段最多 N 张，"
-        "产物改成 format=3 + sheets=[{file,rows}]（行号仍是全局连续，见 DESIGN §6.1.27 裁决 1）。"
-        "不给 ⇒ 在册那十只本体的产物逐字节不变。",
+        help="dance 追加轨每朝向帧数（frames/dance/ 必须恰有 8×N 帧）；目录与参数缺一即点名退出，"
+        "行号恒排在底盘之后（40..40+N−1）。fixture 里没有 dance，这一轨只活在产物层。",
+    )
+    ap.add_argument(
+        "--dance-fps",
+        type=int,
+        default=12,
+        help="dance 状态的 fps（loop 恒 false：parse_one_shot 结构上拒循环舞，不给开关）",
+    )
+    ap.add_argument(
+        "--beats",
+        default="",
+        help='舞蹈拍点 "dance=0,8,16"（叠层内 0-based 帧号）。给了 sounds.json 就**只含 beats、'
+        "不产 transitions**（用户口径：除了跳舞别处不加声音）；帧号 ≥ 舞帧数即点名退出。",
+    )
+    ap.add_argument(
+        "--beat-sound",
+        default="",
+        help="beats 引用的 .ogg 裸名（在 --sounds-dir 下找并拷进产物目录）；与 is_bare_name 同口径闸。",
     )
     args = ap.parse_args()
 
@@ -638,7 +702,45 @@ def main():
             % (cell, fixture["grid"]["w"], cell)
         )
 
-    states = discover_states(frames_dir, fixture)
+    states = discover_states(frames_dir, fixture, args.dance_frames)
+    dance_count = dict(states).get("dance", 0)
+
+    # 拍点参数在**逐格解码之前**判完：它拒的是"这份产物没有作用对象"，那种事不该先付一遍
+    # 124 行 × 8 列的拼 sheet 代价才被告知（`--cell` / `fits` 同族）。
+    beat_frames = []
+    if args.beats:
+        st, sep, rest = args.beats.partition("=")
+        if not sep:
+            sys.exit('--beats 的形状是 "dance=0,8,16"（= 后面逗号分隔帧号）: %r' % args.beats)
+        st = st.strip()
+        if st != "dance":
+            sys.exit(
+                "--beats 本批只认 dance（用户口径：除了跳舞别处不加声音；beats 键 = AssetKey::as_str，"
+                "底盘状态的音归 transitions 那一档）: %r" % st
+            )
+        if not dance_count:
+            sys.exit("--beats 给了而这批帧没有 dance 轨 ⇒ 这个旗没有作用对象（存在≠能用，--cell 同族）")
+        try:
+            beat_frames = sorted({int(x) for x in rest.split(",") if x.strip()})
+        except ValueError:
+            sys.exit("--beats 的帧号必须是整数: %r" % rest)
+        if not beat_frames:
+            sys.exit("--beats 解析后没有帧号: %r" % args.beats)
+        if beat_frames[-1] >= dance_count:
+            sys.exit(
+                "拍点最大帧号 %d ≥ 舞帧数 %d（0-based 到 %d）"
+                % (beat_frames[-1], dance_count, dance_count - 1)
+            )
+        if not args.beat_sound:
+            sys.exit("--beats 必须配 --beat-sound：beats 条目要引用一个裸文件名")
+        if "/" in args.beat_sound or args.beat_sound.startswith(".") or not args.beat_sound.endswith(
+            ".ogg"
+        ):
+            sys.exit(
+                "--beat-sound 必须是裸 .ogg 文件名（与 audio.rs 的 is_bare_name 同口径闸）: %r"
+                % args.beat_sound
+            )
+
     sheet, row_map, placed = build_sheet(states, frames_dir, cell)
 
     fx, fy = meta["feet_px"]
@@ -687,8 +789,10 @@ def main():
         "states": {
             name: {
                 "rows": row_map[name],
-                "fps": fixture["states"][name]["fps"],
-                "loop": bool(fixture["states"][name].get("loop", False)),
+                "fps": args.dance_fps if name == "dance" else fixture["states"][name]["fps"],
+                "loop": False
+                if name == "dance"
+                else bool(fixture["states"][name].get("loop", False)),
             }
             for name, _ in states
         },
@@ -702,25 +806,73 @@ def main():
     if anchors:
         manifest["outfit_anchors"] = anchors
 
-    # ⚠️ 默认路径（`--split-rows` 不给）在下面**一字不改**地走老路：单张 `sheet.webp` +
+    # ⚠️ 默认路径（`--split-rows` 不给、也没有 dance）在下面**一字不改**地走老路：单张 `sheet.webp` +
     # `format` 抄 fixture。这个开关只是"能把同一批像素分段写"，不是"改产物形状"⇒ 在册十只
     # 本体的产物字节不变（裁决 7）。切点只落在全局行边界（裁决 1：行号全局连续，段只是存放），
     # 而段高上限与 `manifest.rs` 的 MAX_SHEET_PX 同源 —— 超了会被内核逐张拒，这里先拦。
     total_rows = manifest["grid"]["rows"]
     arr = np.asarray(sheet)
+    max_rows_per_sheet = MAX_SHEET_PX // cell
+    split = []
     if args.split_rows:
-        if args.split_rows * cell > MAX_SHEET_PX:
+        try:
+            split = [int(x) for x in args.split_rows.split(",") if x.strip() != ""]
+        except ValueError:
+            sys.exit("--split-rows 必须是逗号分隔的整数全局行边界: %r" % args.split_rows)
+        if not split:
+            sys.exit("--split-rows 解析后没有边界: %r" % args.split_rows)
+        if split != sorted(set(split)):
+            sys.exit("--split-rows 边界必须严格递增且不重复: %s" % split)
+        if split[-1] >= total_rows:
             sys.exit(
-                "--split-rows %d × cell %d = %d > MAX_SHEET_PX %d ⇒ 内核对**每一张**都按这条线校验，"
-                "这样切出来的段过不了 validate。"
-                % (args.split_rows, cell, args.split_rows * cell, MAX_SHEET_PX)
+                "--split-rows 最后一个边界 %d ≥ 总行数 %d ⇒ 最后一段是空的" % (split[-1], total_rows)
             )
+    if dance_count:
+        body_rows = total_rows - dance_count
+        if not split:
+            split = [body_rows] + list(
+                range(body_rows + max_rows_per_sheet, total_rows, max_rows_per_sheet)
+            )
+            print(
+                "PACK 护栏：dance %d 帧在场 ⇒ 自动边界 %s（底盘 %d 行恒一张 + 舞蹈每 ≤%d 行一张）"
+                % (
+                    dance_count,
+                    ",".join(str(b) for b in split),
+                    body_rows,
+                    max_rows_per_sheet,
+                )
+            )
+        elif split[0] != body_rows:
+            sys.exit(
+                "--split-rows 首边界 %d ≠ 底盘行数 %d ⇒ 那会把底盘自己切开。底盘恒单张、"
+                "底盘行表逐位不动是本批第一硬判据（§6.1.26 ⑱）" % (split[0], body_rows)
+            )
+        print(
+            "PACK 底盘行表（dance 之前；必须与在册 %s/pet.json 逐位相同）：%s；dance = %d..%d"
+            % (
+                pet,
+                " ".join(
+                    "%s=%d..%d" % (n, row_map[n][0], row_map[n][-1])
+                    for n, _ in states
+                    if n != "dance"
+                ),
+                row_map["dance"][0],
+                row_map["dance"][-1],
+            )
+        )
+    if split:
+        starts = [0] + split
+        ends = split + [total_rows]
         segs = []
-        at = 0
-        while at < total_rows:
-            n = min(args.split_rows, total_rows - at)
-            segs.append(("sheet_%d.webp" % len(segs), at, n))
-            at += n
+        for i, (s, e) in enumerate(zip(starts, ends)):
+            n = e - s
+            if n * cell > MAX_SHEET_PX:
+                sys.exit(
+                    "段 %d（全局行 %d..%d，%d 行）× cell %d = %d > MAX_SHEET_PX %d ⇒ 内核对**每一张**"
+                    "都按这条线校验，这样切出来的段过不了 validate ⇒ 加密边界重切，像素不动。"
+                    % (i, s, e - 1, n, cell, n * cell, MAX_SHEET_PX)
+                )
+            segs.append(("sheet_%d.webp" % i, s, n))
         manifest.pop("sheet", None)
         manifest["format"] = 3
         manifest["sheets"] = [{"file": f, "rows": n} for f, _, n in segs]
@@ -731,6 +883,16 @@ def main():
             band = arr[start * cell : (start + n) * cell]
             path = os.path.join(out_dir, name)
             Image.fromarray(band).save(path, format="WEBP", lossless=True, quality=90)
+            # 逐张编码体积预检（与 validate.py / manifest.rs 的 4 MiB 同源）：舞蹈张有真实超顶
+            # 风险（40 行本体曾占 98.5%，同宽 8 列的舞蹈张按行数放大），触顶在这里拦，
+            # 不产"内核装载那一刻才拒"的自杀包。
+            size = os.path.getsize(path)
+            if size > SHEET_BYTES_LIMIT:
+                sys.exit(
+                    "段 %s（%d 行）编码后 %d B > SHEET_BYTES_LIMIT %d B ⇒ 内核逐张拒，不产自杀包："
+                    "把该段边界调密（像素不动，只改切点）重打。"
+                    % (name, n, size, SHEET_BYTES_LIMIT)
+                )
             # 读回来对一遍：**写进去的就是装载方会读到的**。判据 = alpha 逐位 + 预乘颜色逐位
             # （libwebp 会把全透明格的 RGB 归零，那在屏上是零贡献；见 §6.1.27）。
             back = np.asarray(Image.open(path).convert("RGBA"))
@@ -763,9 +925,37 @@ def main():
     with open(os.path.join(out_dir, "polygon.json"), "w", encoding="utf-8") as fh:
         json.dump(poly, fh, ensure_ascii=False)
 
-    # sounds.json: 若音效目录有 .ogg 文件则产出（无 = 不产出，向后兼容）。
+    # sounds.json：`--beats` 在场 = **只产 beats、不产 transitions**（用户口径：除了跳舞别处不加
+    # 声音；transitions 键 = State 名、beats 键 = AssetKey::as_str，与 audio.rs 的匹配口径同构）。
+    # 不给 --beats 则走原 transitions 档（有 .ogg 才产，向后兼容）。
     sounds_dir = args.sounds_dir or frames_dir
-    if sounds_dir and os.path.isdir(sounds_dir):
+    if beat_frames:
+        import shutil
+
+        src = os.path.join(sounds_dir, args.beat_sound)
+        if not os.path.isfile(src):
+            sys.exit(
+                "--beat-sound %r 在 %s 下面找不到（把占位 .ogg 放进去或另指 --sounds-dir）"
+                % (args.beat_sound, sounds_dir)
+            )
+        oggs = sorted(f for f in os.listdir(sounds_dir) if f.endswith(".ogg")) if os.path.isdir(sounds_dir) else []
+        extra = [o for o in oggs if o != args.beat_sound]
+        if extra:
+            sys.exit(
+                "%s 下面除 --beat-sound 外还有其它 .ogg %s ⇒ --beats 在场时本工具只产 beats、"
+                "不产 transitions（别处不加声音的口径）：把它们挪走或单独给 --sounds-dir。"
+                % (sounds_dir, extra)
+            )
+        shutil.copy2(src, os.path.join(out_dir, args.beat_sound))
+        sounds = {"beats": {"dance": [{"frame": k, "sound": args.beat_sound} for k in beat_frames]}}
+        with open(os.path.join(out_dir, "sounds.json"), "w", encoding="utf-8") as fh:
+            json.dump(sounds, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+        print(
+            "PACK sounds.json: beats.dance = %d 拍点（%s）→ %s（无 transitions）"
+            % (len(beat_frames), ",".join(str(k) for k in beat_frames), args.beat_sound)
+        )
+    elif sounds_dir and os.path.isdir(sounds_dir):
         oggs = sorted(f for f in os.listdir(sounds_dir) if f.endswith(".ogg"))
         if oggs:
             transitions = {}
