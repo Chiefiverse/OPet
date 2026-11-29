@@ -3,7 +3,7 @@
 use petcore::assets::{Manifest, Scheduler};
 use petcore::behavior::{AssetKey, State};
 use petcore::geom::Facing;
-use petcore::sim::DT;
+use petcore::sim::{DT, Sim};
 
 fn manifest() -> &'static Manifest {
     use std::sync::OnceLock;
@@ -353,4 +353,230 @@ fn a_pack_without_dance_never_touches_the_overlay() {
             assert_ne!(f.key, AssetKey::Dance, "无 dance 行的包不该产出 Dance 帧");
         }
     }
+}
+
+/// ⑳ 裁决（用户判词「我给的舞蹈动作都是正面的」）：dance 叠层的列钉正面 col2，
+/// 底盘朝向不参与；放完交还基底后，底盘列立刻回到原朝向。
+#[test]
+fn dance_plays_in_the_front_column_regardless_of_the_body_facing() {
+    let m = dance_manifest(42);
+    let front = Facing::South.index() as usize;
+    for facing in [Facing::East, Facing::West] {
+        let mut s = Scheduler::new(&m, facing);
+        s.set_fps_caps(30.0, 5.0);
+        let base = s
+            .advance(0.05, State::Walk, facing, None)
+            .expect("底盘 walk 首帧");
+        assert_eq!(
+            base.col,
+            facing.index() as usize,
+            "底盘列不许被 ⑳ 改动（facing {facing:?}）"
+        );
+        let d0 = s
+            .advance(0.05, State::Walk, facing, Some(AssetKey::Dance))
+            .expect("dance 首帧");
+        assert_eq!((d0.key, d0.row, d0.col), (AssetKey::Dance, 40, front));
+        // 8fps ⇒ 0.05 s 一格仍不到帧界，属正常（同帧不重发）
+        assert!(
+            s.advance(0.05, State::Walk, facing, None).is_none(),
+            "叠层钟未到帧界不许重发同帧"
+        );
+        let d1 = s
+            .advance(0.05, State::Walk, facing, None)
+            .expect("dance 次帧");
+        assert_eq!((d1.key, d1.row, d1.col), (AssetKey::Dance, 41, front));
+        assert!(
+            s.advance(0.05, State::Walk, facing, None).is_none(),
+            "帧 1 的第二拍同样不到界"
+        );
+        let back = s
+            .advance(0.05, State::Walk, facing, None)
+            .expect("放完交还基底");
+        assert_eq!(back.key, AssetKey::Walk, "无舞时底盘流不许断档");
+        assert_eq!(
+            back.col,
+            facing.index() as usize,
+            "舞毕列必须回到底盘朝向（不改写朝向，只在叠层窗口里锁列）"
+        );
+    }
+}
+
+/// ⑳ 护舞：舞在放时，turn（朝向变化自动插入）与 react（双击）都不许顶掉叠层；
+/// 唯一的换舞方式 = 再点一次 dance = 从第 0 帧重播。
+#[test]
+fn nothing_cuts_a_playing_dance() {
+    let m = dance_manifest(42);
+    let mut s = Scheduler::new(&m, Facing::East);
+    s.set_fps_caps(30.0, 5.0);
+    s.advance(0.05, State::Idle, Facing::East, None);
+    let d = s
+        .advance(0.05, State::Idle, Facing::East, Some(AssetKey::Dance))
+        .expect("dance 装上");
+    assert_eq!((d.key, d.frame), (AssetKey::Dance, 0));
+    assert!(s.dance_active(), "叠层窗口内 dance_active 必须为真");
+
+    // 朝向翻（旧行为 = turn 顶舞）：0.05 s 未到帧界同帧不重发，但叠层键必须还是舞
+    let mid = s.advance(0.05, State::Walk, Facing::West, None);
+    assert!(
+        mid.is_none() || mid.unwrap().key == AssetKey::Dance,
+        "朝向翻的那一格不许冒出 turn 帧: {mid:?}"
+    );
+    assert!(s.dance_active(), "turn 不许顶舞");
+    let d = s
+        .advance(0.05, State::Walk, Facing::West, None)
+        .expect("舞帧 1");
+    assert_eq!(
+        (d.key, d.frame, d.col),
+        (AssetKey::Dance, 1, Facing::South.index() as usize),
+        "帧界到时必须还是舞帧 1（正面列）"
+    );
+    // react（双击）顶舞：若顶了，这一格会交回 React 帧 0；挡下则同帧无变化
+    let d = s.advance(0.05, State::Walk, Facing::West, Some(AssetKey::React));
+    assert!(
+        d.is_none() || d.unwrap().key == AssetKey::Dance,
+        "react 不许顶舞: {d:?}"
+    );
+    // 舞按自己的两帧日程放完交还基底 = react 没有劫持叠层的实证
+    let back = s
+        .advance(0.05, State::Walk, Facing::West, None)
+        .expect("舞窗 0.25 s 到点交还基底");
+    assert_eq!(back.key, AssetKey::Walk, "交还的是底盘流，不是 React 残影");
+    // 二次 dance = 重播（第 0 帧重来），这是唯一合法的叠层替换
+    let d = s
+        .advance(0.05, State::Walk, Facing::West, Some(AssetKey::Dance))
+        .expect("重播帧 0");
+    assert_eq!(
+        (d.key, d.frame, d.row),
+        (AssetKey::Dance, 0, 40),
+        "二次 dance 必须从第 0 帧重播"
+    );
+}
+
+/// ⑳ 定身（用户拍板「完全定住」）：舞在放的整窗内位置逐 tick 恒定、速度为零；
+/// 叠层交还基底自动放锁，行走从定格位置继续。时长事实只来自清单（0.25 s = 2 帧 @8fps）。
+#[test]
+fn a_playing_dance_pins_the_body_until_the_overlay_hands_back() {
+    use petcore::behavior::{BehaviorConfig, Command};
+    use petcore::world::World;
+
+    let m = dance_manifest(42);
+    let mut sim = Sim::new(
+        World::single("m", 1920.0, 1080.0, 1.0),
+        &m,
+        24,
+        BehaviorConfig::default(),
+    );
+    sim.run(120); // 落定
+    let x = sim.body.pos.x;
+    sim.send(Command::WalkTo { x: x + 300.0 });
+    sim.run(10); // 走进"边跳边走"的病发形状
+
+    sim.send(Command::OneShot(AssetKey::Dance));
+    let (_, intent) = sim.step();
+    assert!(
+        intent.sprite.is_some_and(|f| f.key == AssetKey::Dance),
+        "OneShot 那一 tick 就该出舞帧 0"
+    );
+    assert!(
+        sim.machine.dance_lock(),
+        "叠层装上的那一 tick 锁必须扣上（快照 = 此刻位置）"
+    );
+    let pinned = sim.body.pos;
+    // 舞窗 = 2 帧 @8fps = 0.25 s = 15 tick；第 1 格已跳过，第 2…14 格必须在窗内纹丝不动
+    for i in 2..15 {
+        let (_, intent) = sim.step();
+        assert_eq!(
+            sim.body.pos, pinned,
+            "舞帧第 {i} 格位置动了 ⇒ ⑳ 定身失效（这是用户点名的病）"
+        );
+        assert_eq!(
+            (sim.body.vel.x, sim.body.vel.y),
+            (0.0, 0.0),
+            "定住期间速度必须为零"
+        );
+        assert!(
+            intent.sprite.is_none() || intent.sprite.is_some_and(|f| f.key == AssetKey::Dance),
+            "定身窗口内呈现的不许是别的键: {:?}",
+            intent.sprite.map(|f| f.key)
+        );
+        assert!(
+            sim.machine.dance_lock(),
+            "第 {i} 格仍在舞窗内，锁不许提前松"
+        );
+    }
+    let (_, intent) = sim.step();
+    assert!(
+        !sim.machine.dance_lock(),
+        "0.25 s 舞窗（2 帧 @8fps）放完，锁必须自动交还"
+    );
+    assert_eq!(
+        intent.sprite.map(|f| f.key),
+        Some(AssetKey::Walk),
+        "交还基底 = 底盘流从定格位置继续"
+    );
+    assert_eq!(sim.body.pos, pinned, "交还那一格仍在锁支路里，位置不该跳");
+    sim.run(30);
+    assert_ne!(
+        sim.body.pos, pinned,
+        "放锁后行走应从定格位置恢复（target 还在，300 px 一趟没走完）"
+    );
+}
+
+/// ⑳ 抓手放锁：跳舞中被 DragStart = 位置控制权交还给手（用户判词形状 = "能抓"），
+/// 但叠层照旧是舞（不夺舞）。
+#[test]
+fn grabbing_the_dancer_releases_the_lock_but_not_the_dance() {
+    use petcore::behavior::{BehaviorConfig, Command};
+    use petcore::world::World;
+
+    let m = dance_manifest(42);
+    let mut sim = Sim::new(
+        World::single("m", 1920.0, 1080.0, 1.0),
+        &m,
+        24,
+        BehaviorConfig::default(),
+    );
+    sim.run(120);
+    sim.send(Command::OneShot(AssetKey::Dance));
+    let (_, intent) = sim.step();
+    assert!(intent.sprite.is_some_and(|f| f.key == AssetKey::Dance));
+    assert!(sim.machine.dance_lock());
+    sim.send(Command::DragStart);
+    sim.step();
+    assert!(
+        !sim.machine.dance_lock(),
+        "DragStart 必须放锁 —— 不许和用户的手抢位置"
+    );
+    let p0 = sim.body.pos;
+    sim.send(Command::DragMove {
+        to: petcore::geom::Vec2 {
+            x: p0.x + 80.0,
+            y: p0.y,
+        },
+    });
+    let mut moved = false;
+    let mut saw_dance_frame = false;
+    for _ in 0..10 {
+        let (_, intent) = sim.step();
+        if let Some(f) = intent.sprite {
+            assert_eq!(
+                f.key,
+                AssetKey::Dance,
+                "放了锁，不许顺手夺舞（拖拽中呈现的必须是舞格）"
+            );
+            saw_dance_frame = true;
+        }
+        if sim.body.pos.x > p0.x + 1.0 {
+            moved = true;
+        }
+    }
+    assert!(
+        moved,
+        "放锁后拖拽要真的能把跳舞的宠物搬走（当前位置 {:?}）",
+        sim.body.pos
+    );
+    assert!(
+        saw_dance_frame,
+        "拖拽的 10 拍里舞窗（0.25 s）还没到帧界 = 仪器问题，不是护舞判据"
+    );
 }

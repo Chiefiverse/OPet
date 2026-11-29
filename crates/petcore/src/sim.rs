@@ -165,6 +165,11 @@ impl<'m> Sim<'m> {
             self.machine.take_one_shot(),
         );
 
+        // ⑳ 唯一缝：舞在放 ⇒ 定身锁扣上（首 tick 取位置快照），交还基底 ⇒ 立刻放。
+        // 时长事实只有「清单 → 叠层钟」一个来源，客户端与内核都不复制帧数。
+        self.machine
+            .set_dance_lock(self.scheduler.dance_active(), &mut self.body);
+
         let moved = (self.body.pos.x - self.last_pos.x).abs() > 0.001
             || (self.body.pos.y - self.last_pos.y).abs() > 0.001;
         let needs_redraw = sprite.is_some() || moved || self.last_sprite.is_none();

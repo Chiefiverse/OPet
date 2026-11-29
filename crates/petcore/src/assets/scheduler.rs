@@ -64,6 +64,12 @@ impl<'m> Scheduler<'m> {
         self.current
     }
 
+    /// 舞叠层此刻是否在放。[`crate::sim::Sim::step`] 每 tick 拿它开关定身锁
+    /// （时长事实只有清单→叠层钟这一个来源，内核不复制第二把尺）。
+    pub fn dance_active(&self) -> bool {
+        self.overlay.is_some_and(|c| c.key == AssetKey::Dance)
+    }
+
     fn cap_for(&self, state: State) -> f32 {
         match state {
             State::Idle | State::WallSit | State::Stop | State::Land | State::Sleep => {
@@ -101,20 +107,28 @@ impl<'m> Scheduler<'m> {
             };
         }
 
-        // 朝向变化 ⇒ 若图集有 turn 行组，先用一次性的转身盖住切列的硬跳
+        // 朝向变化 ⇒ 若图集有 turn 行组，先用一次性的转身盖住切列的硬跳。
+        // ⑳：舞在放时不放 turn 进来 —— 转身顶舞是"滑着步跳"那一格的第二个症状
+        // （底盘定住后朝向本不会翻，但拖拽等外部路径仍会，护舞判据不赌上游）。
         if facing != self.facing {
             self.facing = facing;
-            if let Some(turn) = self.pick_turn() {
-                self.overlay = Some(Clock {
-                    key: turn,
-                    elapsed: 0.0,
-                });
+            if !self.dance_active() {
+                if let Some(turn) = self.pick_turn() {
+                    self.overlay = Some(Clock {
+                        key: turn,
+                        elapsed: 0.0,
+                    });
+                }
             }
         }
 
         if let Some(key) = one_shot {
             if self.manifest.has(key) {
-                self.overlay = Some(Clock { key, elapsed: 0.0 });
+                // ⑳：舞正在放时，非 dance 的一次性动画不许顶舞（turn/react 全挡）；
+                // 再点一次 dance = 从头重播（叠层只有一格，重播是唯一的"换舞"语义）。
+                if key == AssetKey::Dance || !self.dance_active() {
+                    self.overlay = Some(Clock { key, elapsed: 0.0 });
+                }
             }
         }
 
@@ -167,7 +181,17 @@ impl<'m> Scheduler<'m> {
         } else {
             raw.min(frames - 1)
         };
-        let (row, col) = self.manifest.cell(key, frame, self.facing);
+        // ⑳ 裁决：dance 的列钉正面（South = col2）。舞包每行八列全烘过，而源舞步是
+        // 正面编排 —— 走底盘的侧身列就是用户判词「舞蹈动作都是正面的」那一格。
+        // 这是正/背保留列的第一次运行时触达，语境吻合付费内容线（现场事实 13 的登记
+        // 是"底盘动作没有触达路径"，不是"列不许被取"；底盘其余键的列不动）。
+        // 底盘朝向不被改写：舞毕交还基底仍是原向，锁列只活在叠层窗口里。
+        let col_facing = if key == AssetKey::Dance {
+            Facing::South
+        } else {
+            self.facing
+        };
+        let (row, col) = self.manifest.cell(key, frame, col_facing);
         let next = SpriteFrame {
             key,
             frame,

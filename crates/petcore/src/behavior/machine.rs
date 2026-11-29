@@ -61,6 +61,12 @@ pub struct BehaviorMachine {
     climb_stamina: f32,
     system_idle: bool,
     one_shot: Option<AssetKey>,
+    /// ⑳ 舞锁（定身）：真 = dance 叠层在放。时长唯一来源 = scheduler 的叠层钟
+    /// （`Sim::step` 依 `dance_active()` 每 tick 开关），内核不持有第二把尺 = 不复制
+    /// 一个能撒谎的帧数/秒数。锁住期间 `tick` 只还原快照与消费指令（用户拍板「完全定住」）。
+    dance_lock: bool,
+    dance_latched: bool,
+    lock_pos: Vec2,
     /// 拖拽钉住（§3.5-j）：真 = 压制自主骰子与自动入睡，位置由支撑面/墙钉住
     pinned: bool,
     /// 路线链剩余途经点数（§3.5-i）
@@ -94,6 +100,9 @@ impl BehaviorMachine {
             climb_stamina: 0.0,
             system_idle: false,
             one_shot: None,
+            dance_lock: false,
+            dance_latched: false,
+            lock_pos: Vec2 { x: 0.0, y: 0.0 },
             pinned: false,
             route_remaining: 0,
             patrol_hops: 0,
@@ -159,6 +168,39 @@ impl BehaviorMachine {
         self.one_shot.take()
     }
 
+    /// ⑳ 舞锁开关（唯一调用者 = `Sim::step`，判据 = `scheduler.dance_active()`）。
+    /// 扣下瞬间取位置快照；此间 `tick` 每格还原快照 + 零速 ⇒ 屏上位置恒定。
+    /// 放锁的两个入口：叠层放完（dance_active 翻假）与 DragStart（用户在抓手，
+    /// 位置控制权交还给手，舞照跳）。
+    /// `dance_latched` 钉"一次叠层只扣一次"：DragStart 放锁后舞还在放，
+    /// 若只看 rising edge 会被下一格的 on=true 重新扣回，等于抓手抢不过舞。
+    /// 放完交还那一格重新定速：锁里零过速，而行走的速度是**入场那一格**设的
+    /// （`goto` → `apply_motion_speeds`，此后 `Body::step` 只是恒速积分）——
+    /// 不补这一步，放锁后的 Walk 就是"有目标、零速度"的定身假象。
+    pub fn set_dance_lock(&mut self, on: bool, body: &mut Body) {
+        if on {
+            if !self.dance_latched {
+                self.dance_latched = true;
+                self.dance_lock = true;
+                self.lock_pos = body.pos;
+            }
+        } else {
+            let was_locked = std::mem::replace(&mut self.dance_lock, false);
+            self.dance_latched = false;
+            if was_locked {
+                match self.state {
+                    State::Walk => self.apply_motion_speeds(body, self.cfg.walk_speed()),
+                    State::Run => self.apply_motion_speeds(body, self.cfg.run_speed()),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    pub const fn dance_lock(&self) -> bool {
+        self.dance_lock
+    }
+
     /// 世界几何变化后调用：宠物可能被夹回舞台（拔屏/改分辨率/面板 resize）。
     pub fn on_stage_change(&mut self, world: &World, body: &mut Body) {
         body.snap_to_stage(world);
@@ -188,6 +230,21 @@ impl BehaviorMachine {
         self.state_timer -= dt;
         self.input_idle += dt;
         let mut out = Vec::new();
+
+        // ⑳ 舞锁支路（用户拍板「完全定住」）：还原快照 + 零速，物理判定与自主骰子
+        // 整体暂停（跳舞不是位移事件）；指令照旧消费 —— 再点舞 = 重播、Wake 照醒、
+        // DragStart 放锁。计时器照常走，放锁后行为链从原状态继续。
+        if self.dance_lock {
+            body.pos = self.lock_pos;
+            body.stop_horizontal();
+            body.set_vertical_speed(0.0);
+            for cmd in commands {
+                if self.consume(*cmd, dt, world, body, &mut out) {
+                    self.input_idle = 0.0;
+                }
+            }
+            return out;
+        }
 
         self.apply_physics(body, outcome, &mut out);
 
@@ -274,6 +331,9 @@ impl BehaviorMachine {
                 true
             }
             Command::DragStart => {
+                // ⑳：抓住跳舞的宠物 = 放锁，不夺舞（叠层仍是 dance，位置控制权交还手）。
+                // 放锁后本 tick 的 drag/钉住链走完整旧路径 —— 锁只在它自己那一步拦过。
+                self.dance_lock = false;
                 self.route_remaining = 0;
                 if self.state != State::Dragged {
                     self.goto(State::Dragged, Trigger::PointerDown, body, out);
