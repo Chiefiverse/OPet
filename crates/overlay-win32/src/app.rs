@@ -216,6 +216,7 @@ mod win {
     use overlay_common::dress::{
         DressView, PickWear, dress_exempt_for, plan_pick_wear, plan_restore, split_body_row,
     };
+    use overlay_common::gesture::DoubleTapGate;
     use overlay_common::menu::{self, CARD_H, CARD_W, MenuAnim, MenuItem, RectI};
     // 面板那一族只引命名空间与四个类型名：`PanelItem` 的各臂一律写成 `panel::PanelItem::X`
     // （与 Wayland 母本同形，也是为了分派臂上"这一格属于共用层"这件事在源码里可读）。
@@ -248,15 +249,12 @@ mod win {
     /// tick 并且每个都提交 —— 那既是硬约束 5 的 CPU 线直接爆掉，也是"宠物瞬移"的症状。
     const MAX_CATCHUP: u32 = 3;
 
-    /// 双击折叠的时间窗与半径，**与 Wayland 逐字同值**（`app.rs:99-100` 的 320 ms / 24 逻辑 px）。
+    /// 双击折叠的时窗与半径自 ㉒ 起住在 `overlay_common::gesture`（两家同一把尺，
+    /// 行为测例在宿主真跑；`tests/dress.rs` 的 `the_double_tap_ruler_is_only_in_gesture`
+    /// 钉这里只剩接线）。搬走前这里是与 Wayland 的逐字双抄（320 ms / 24 逻辑 px），
+    /// 而 `Command::DoubleTap` 是确定性输入的一部分 —— 两平台必须从同一次真实点击里
+    /// 折叠出同一条 `Unpin → DoubleTap → OneShot` 序列，这件事自此由类型系统保证。
     ///
-    /// 同值不是对齐好看：`Command::DoubleTap` 是确定性输入的一部分，而两平台必须从同一次
-    /// 真实点击里折叠出同一条 `Command` 序列 —— 自 §3.5-j 起这条序列是**双击 = `Unpin` 后
-    /// `DoubleTap`、单击按下 = `DragStart`**（见 `on_press` 的 dbl 臂），三枚指令的先后与
-    /// 归属必须两平台逐字一致。半径是**逻辑**像素（内核坐标），不是物理像素。
-    const DOUBLE_TAP_GAP: Duration = Duration::from_millis(320);
-    const DOUBLE_TAP_RADIUS: f32 = 24.0;
-
     /// `MsgWaitForMultipleObjectsEx` 的等待上限。**它是保险丝，不是轮询周期**。
     ///
     /// 真正的 60 Hz 步进源是 `window.rs` 那条 waitable timer（`Wake::Timer`）。这一档存在的
@@ -641,7 +639,9 @@ mod win {
         // ── 指针（`Events` 的那几个回调是唯一写入点）──
         drag: bool,
         grab_offset: Vec2,
-        last_press: Option<(Instant, Vec2)>,
+        /// 双击链状态机（㉒，`overlay_common::gesture`）：与 Wayland 同一把尺，
+        /// 拖过的手松手即断链。判定与行为测例都在共用层，这里只有接线。
+        dbl_gate: DoubleTapGate,
         pointer_world: Vec2,
         pending_scale: Option<f32>,
 
@@ -1039,7 +1039,7 @@ mod win {
                     last_at,
                     drag: false,
                     grab_offset: Vec2::ZERO,
-                    last_press: None,
+                    dbl_gate: DoubleTapGate::default(),
                     pointer_world: Vec2::ZERO,
                     pending_scale: None,
                     gacha: None,
@@ -1365,19 +1365,10 @@ mod win {
         fn on_press(&mut self, world: Vec2) {
             self.pointer_world = world;
             let now = Instant::now();
-            let dbl = match self.last_press {
-                Some((t, p)) => {
-                    now - t <= DOUBLE_TAP_GAP
-                        && ((p.x - self.pointer_world.x).powi(2)
-                            + (p.y - self.pointer_world.y).powi(2))
-                        .sqrt()
-                            < DOUBLE_TAP_RADIUS
-                }
-                None => false,
-            };
-            // **每一次**按下都刷新 `last_press`（照 Wayland）：三连击在两平台折叠出的
-            // 双击次数才相同。只在判定成双击时刷新 = 第三次永远不再算双击，那是本平台独有的行为。
-            self.last_press = Some((now, self.pointer_world));
+            // ㉒：判定走 `overlay_common::gesture` 那把共用的尺 —— 与 Wayland 的 dbl 臂
+            // 同一条 `Unpin → DoubleTap → OneShot` 序列，「每一次按下都刷新起点（三连击
+            // 在两平台折叠出相同双击次数）」这句话现在写在 `DoubleTapGate::press` 的文档里。
+            let dbl = self.dbl_gate.press(now, self.pointer_world);
             let feet = self
                 .sim
                 .as_ref()
@@ -1416,6 +1407,8 @@ mod win {
             if let Some(sim) = self.sim.as_mut() {
                 sim.send(Command::DragEnd);
             }
+            // ㉒：拖过 ⇒ 断链（`capture_lost` 走同一条 on_release，自动吃到）。
+            self.dbl_gate.release();
         }
 
         // ───────────────────────── 菜单面（M5c）─────────────────────────
@@ -3127,6 +3120,7 @@ mod win {
             let world = self.to_world(x, y);
             self.pointer_world = world;
             if self.drag {
+                self.dbl_gate.motion(self.pointer_world);
                 if let Some(sim) = self.sim.as_mut() {
                     let to = Vec2::new(
                         self.pointer_world.x - self.grab_offset.x,

@@ -348,8 +348,13 @@ impl BehaviorMachine {
             }
             Command::DragEnd => {
                 if self.state == State::Dragged {
-                    body.end_drag();
-                    if self.cfg.pin_on_release {
+                    let v = body.end_drag();
+                    let thr = self.cfg.fling_release_speed;
+                    // §3.5-j″：够快的松手 = 甩出 ⇒ 走 E-Fall 抛出旧链，不钉。
+                    // 平方比较（Vec2::dot 无 sqrt），IEEE 乘序确定 = 确定性不破。
+                    // pin_on_release=false 时 else 支 = 逐字旧语义（阈值不参与）。
+                    let fling = v.dot(v) >= thr * thr;
+                    if self.cfg.pin_on_release && !fling {
                         // 松手即钉（§3.5-j/j′）：支撑面 > 墙 > 悬空。悬空那支不再坠落
                         // ——hold_in_air 就地钉住（E1b，Idle 姿零骰子；用户判词"不会怪"）。
                         self.pinned = true;
@@ -384,33 +389,7 @@ impl BehaviorMachine {
                 true
             }
             Command::Unpin => {
-                if self.pinned {
-                    self.pinned = false;
-                    self.route_remaining = 0;
-                    match self.state {
-                        State::Climb => {
-                            body.release_climb();
-                            self.goto(State::Fall, Trigger::Command, body, out);
-                        }
-                        // E5 放生（§3.5-j′）：悬空钉交还重力 ⇒ Fall→Land→Idle。
-                        // 地面钉坐不在这支 —— 就地 settle，"双击掉到地面"只对悬空成立。
-                        State::Idle if body.floating() => {
-                            body.release_hold();
-                            self.goto(State::Fall, Trigger::Command, body, out);
-                        }
-                        State::Idle => {
-                            if let Some((support, y)) = Self::release_support(world, body) {
-                                body.settle_on(support, y);
-                            }
-                        }
-                        _ => {}
-                    }
-                    // 钉坐期间 action_timer 不消耗，可能已是负值：当场补掷一次，
-                    // 防"解钉当格抢跑"
-                    self.action_timer = self
-                        .rng
-                        .uniform(self.cfg.action_interval_min, self.cfg.action_interval_max);
-                }
+                self.unpin(world, body, out);
                 true
             }
             Command::FocusLost => {
@@ -442,6 +421,37 @@ impl BehaviorMachine {
         }
     }
 
+    /// 解钉的唯一出口（E3/E5）：钉旗不许在被任何"要它动"的路径经过时撒谎。
+    fn unpin(&mut self, world: &World, body: &mut Body, out: &mut Vec<Transition>) {
+        if self.pinned {
+            self.pinned = false;
+            self.route_remaining = 0;
+            match self.state {
+                State::Climb => {
+                    body.release_climb();
+                    self.goto(State::Fall, Trigger::Command, body, out);
+                }
+                // E5 放生（§3.5-j′）：悬空钉交还重力 ⇒ Fall→Land→Idle。
+                // 地面钉坐不在这支 —— 就地 settle，"双击掉到地面"只对悬空成立。
+                State::Idle if body.floating() => {
+                    body.release_hold();
+                    self.goto(State::Fall, Trigger::Command, body, out);
+                }
+                State::Idle => {
+                    if let Some((support, y)) = Self::release_support(world, body) {
+                        body.settle_on(support, y);
+                    }
+                }
+                _ => {}
+            }
+            // 钉坐期间 action_timer 不消耗，可能已是负值：当场补掷一次，
+            // 防"解钉当格抢跑"
+            self.action_timer = self
+                .rng
+                .uniform(self.cfg.action_interval_min, self.cfg.action_interval_max);
+        }
+    }
+
     fn handle_go(
         &mut self,
         action: Action,
@@ -459,6 +469,10 @@ impl BehaviorMachine {
         if self.state == State::Sleep {
             self.goto(State::Idle, Trigger::Wakeup, body, out);
         }
+        // §3.5-j″ 加固：显式移动指令 = 用户要它动，钉旗不许撒谎（Go(Sleep) 在上面
+        // 已返回，不参与解钉）。悬空/挂墙的钉被解开后 is_grounded 闸会让本指令放弃
+        // —— 宠物先自由落体回正常生活，不产 (Fall,*,Command) 这类表外边。
+        self.unpin(world, body, out);
         // 显式指令优先于路线链
         self.route_remaining = 0;
         if !self.cfg.is_enabled(action) || !self.state.is_grounded() {

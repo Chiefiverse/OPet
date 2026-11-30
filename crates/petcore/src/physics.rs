@@ -26,7 +26,7 @@ pub enum Motion {
     Climbing,
     /// 自由抛体
     Airborne,
-    /// 被指针拖着走：位置由外部输入决定，不积分
+    /// 被指针拖着走：位置由外部输入决定，不积分（含水平）；手停的格估计速度按格衰减
     Dragged,
     /// 无重力飘行（§3.5-k）：y 由行为层速度决定、夹进 `[ceiling, ground]`，
     /// **不产任何 StepOutcome** —— 落地/搭台的迁移由行为层用 `settle_on` 收口，
@@ -62,6 +62,8 @@ pub struct Body {
     pub half_width: f32,
     /// 上一次落地冲击速度，落地后保留供动画取帧
     pub last_impact: f32,
+    /// 本 tick 是否有新的 `drag_to` 事件——手在动 = 估计可信，手停了 = 估计该过期。
+    drag_event: bool,
 }
 
 impl Body {
@@ -73,6 +75,7 @@ impl Body {
             support: Some(Support::Ground),
             half_width,
             last_impact: 0.0,
+            drag_event: false,
         }
     }
 
@@ -130,6 +133,7 @@ impl Body {
         self.motion = Motion::Dragged;
         self.support = None;
         self.vel = Vec2::ZERO;
+        self.drag_event = false;
     }
 
     /// 指针移动：位置跟手，但**裁剪进舞台**（屏幕坐标 y 向下为正，地面 = 舞台底边），
@@ -154,6 +158,7 @@ impl Body {
             self.vel.y + (inst.y - self.vel.y) * ALPHA,
         );
         self.pos = pos;
+        self.drag_event = true;
     }
 
     /// 松手：保留估计出的速度 ⇒ 进入 Airborne，由 [`crate::behavior`] 走 Dragged→Fall。
@@ -182,13 +187,27 @@ impl Body {
     pub fn step(&mut self, dt: f32, world: &World) -> StepOutcome {
         let mut out = StepOutcome::default();
 
+        // Dragged 档位置 = 手的专属源（Motion::Dragged 的契约「不积分」自此对水平也成立）。
+        // 残留估计速度若继续被积分，手指一停（motion 事件停发）宠物就从手底下沿最后一次
+        // 甩动方向自己滑走 = 真机报的「没再按它自己也跑、放的时候跑掉」根因。
+        // 无新事件的格让估计衰减（τ≈2 格），释放阈值（machine 的 DragEnd）才不撒谎。
+        if self.motion == Motion::Dragged {
+            const DRAG_VEL_FADE: f32 = 0.6;
+            if self.drag_event {
+                self.drag_event = false;
+            } else {
+                self.vel = Vec2::new(self.vel.x * DRAG_VEL_FADE, self.vel.y * DRAG_VEL_FADE);
+            }
+            return out;
+        }
+
         self.integrate_horizontal(dt, world, &mut out);
         match self.motion {
-            Motion::Dragged => {}
             Motion::Grounded => self.settle_on_support(world, &mut out),
             Motion::Climbing => self.integrate_climb(dt, world, &mut out),
             Motion::Airborne => self.integrate_airborne(dt, world, &mut out),
             Motion::Float => self.integrate_float(dt, world),
+            Motion::Dragged => {} // 上面已早退，本支只为穷尽
         }
 
         out
@@ -596,6 +615,51 @@ mod tests {
         let v = b.end_drag();
         assert!(v.x > 300.0 && v.x < 620.0, "估计速度 {:?}", v.x);
         assert_eq!(b.vel, v);
+    }
+
+    /// 拖拽批主犯判卷（真机「没再按它自己也跑」的盘上证人）：拖拽中手停 = 指针事件
+    /// 停发，位置必须逐格恒等 —— 修复前残留估计速度每格被 `integrate_horizontal`
+    /// 自己积分，宠物从手底下沿甩动方向滑走。
+    #[test]
+    fn a_still_pointer_does_not_slide_the_dragged_pet() {
+        let w = world();
+        let mut b = Body::new(Vec2::new(500.0, 300.0), 16.0);
+        b.begin_drag();
+        b.drag_to(&w, Vec2::new(560.0, 300.0), DT);
+        let at = b.pos;
+        assert!(
+            b.vel.x > 0.0,
+            "甩动刚停时估计速度应当非零（否则下一条测例假绿）"
+        );
+        for _ in 0..10 {
+            b.step(DT, &w);
+            assert_eq!(b.pos, at, "手停期间每格位置必须恒等：位置 = 手的专属源");
+        }
+    }
+
+    /// 松手阈值不撒谎的形状保证：连续快甩时估计 = 裸低通（事件格不衰减）；
+    /// 手停 τ≈2 格内必须跌回甩出阈值（config 的 `fling_release_speed` = 1000）以下。
+    #[test]
+    fn the_drag_estimate_fades_while_the_hand_is_still() {
+        let w = world();
+        let mut b = Body::new(Vec2::new(500.0, 300.0), 16.0);
+        b.begin_drag();
+        for i in 1..5 {
+            b.drag_to(&w, Vec2::new(500.0 + i as f32 * 25.0, 300.0), DT);
+            b.step(DT, &w);
+        }
+        assert!(
+            b.vel.x > 1000.0,
+            "连续 25px/tick 快甩的估计应贴着瞬时值 1500：{:?}",
+            b.vel.x
+        );
+        for _ in 0..3 {
+            b.step(DT, &w);
+        }
+        assert!(
+            b.end_drag().length() < 1000.0,
+            "手停 3 格后估计必须跌出甩出阈值 ⇒ 慢慢放 = 钉"
+        );
     }
     #[test]
     fn standing_still_never_drifts_over_8_hours() {

@@ -580,3 +580,88 @@ fn grabbing_the_dancer_releases_the_lock_but_not_the_dance() {
         "拖拽的 10 拍里舞窗（0.25 s）还没到帧界 = 仪器问题，不是护舞判据"
     );
 }
+
+/// ⑳×㉒ 交互：跳舞中被快甩松手 = 舞照叠、人不钉、重力照收。
+/// 判词形状 =「甩跳舞的宠物：抛物线落回，落地后回正常生活」。
+#[test]
+fn flinging_a_dancing_pet_falls_under_gravity() {
+    use petcore::behavior::{BehaviorConfig, Command, State, Trigger};
+    use petcore::geom::Vec2;
+    use petcore::world::World;
+
+    let m = dance_manifest(42);
+    let mut sim = Sim::new(
+        World::single("m", 1920.0, 1080.0, 1.0),
+        &m,
+        24,
+        BehaviorConfig::default(),
+    );
+    sim.run(120);
+    sim.send(Command::OneShot(AssetKey::Dance));
+    sim.step();
+    assert!(sim.machine.dance_lock());
+    sim.send(Command::DragStart);
+    sim.step();
+    assert!(!sim.machine.dance_lock(), "前置：DragStart 已放锁");
+
+    // 向舞台中心、斜上 20px/tick 连甩 4 格（屏幕坐标 y 向下 ⇒ -y = 往上甩）。
+    let sgn = (960.0 - sim.body.pos.x).signum();
+    for _ in 0..4 {
+        let q = sim.body.pos;
+        sim.send(Command::DragMove {
+            to: Vec2 {
+                x: q.x + sgn * 40.0,
+                y: q.y - 20.0,
+            },
+        });
+        sim.step();
+    }
+    assert!(
+        sim.body.vel.length() >= 1000.0,
+        "甩速该破 fling 阈值，否则抛支没被触达: vel={:?}",
+        sim.body.vel
+    );
+    sim.send(Command::DragEnd);
+    let (trans, _intent) = sim.step();
+    assert!(
+        trans.iter().any(|t| t.from == State::Dragged
+            && t.to == State::Fall
+            && t.trigger == Trigger::PointerUp),
+        "甩放必须走 (Dragged,Fall,PointerUp)，实际 {trans:?}"
+    );
+    assert!(!sim.machine.pinned(), "舞中快甩不许钉");
+    assert!(
+        sim.body.vel.x.signum() == sgn && sim.body.vel.x != 0.0,
+        "抛速要带进 Fall: vel={:?}",
+        sim.body.vel
+    );
+    // 放锁不夺舞：落回前的舞窗剩余拍里，scheduler 发出的任何格都必须是舞格
+    // （8fps = 每 7.5 tick 到一次帧界，窗内至少发一格）。
+    let mut saw_air_dance = false;
+    for _ in 0..6 {
+        let (_, intent) = sim.step();
+        if let Some(f) = intent.sprite {
+            assert_eq!(
+                f.key,
+                AssetKey::Dance,
+                "舞窗未断，空中发格只许是舞格（放锁不夺舞）"
+            );
+            assert!(!sim.body.grounded_at(), "发舞格这格应仍在空中");
+            saw_air_dance = true;
+        }
+    }
+    assert!(saw_air_dance, "6 tick 没到帧界 = 仪器问题，不是护舞判据");
+    // 落回地面、回正常生活（Land→Idle 链），全程没有钉旗。
+    let mut landed = false;
+    for _ in 0..600 {
+        let (trans, _) = sim.step();
+        if trans.iter().any(|t| {
+            t.from == State::Fall && t.to == State::Land && t.trigger == Trigger::TouchedDown
+        }) {
+            landed = true;
+            break;
+        }
+    }
+    assert!(landed, "600 tick 没看到 (Fall,Land,TouchedDown)");
+    assert!(!sim.machine.pinned(), "落地后也不许留钉");
+}

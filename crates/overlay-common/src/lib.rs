@@ -50,12 +50,17 @@
 //!   纯决策上提，IO 与像素留在各家。落库那一步（`write_equip`/`clear_equip`）**没有**搬 ——
 //!   它要 `petstore`，而这一层的立身之本是不碰任何带状态的层；代价（"演示态不写"有两份实现）
 //!   明写在 `dress.rs` 头部。
+//! - [`gesture`] —— **两家都用**的双击链一把尺（㉒）：判定本身（320ms/24px）历史上是同值双抄，
+//!   本模块上提的是**新增的那半条规矩**（拖过的手松手即断链，快速同手再按 = 再抓起不是双击）。
+//!   `App` 在 headless 构造不起来（AGENTS.md 现场事实 16）⇒ 双抄版写不出行为测例，上提之后
+//!   判据是宿主真跑的四个行为测例，平台侧各留一条"有没有走这把尺"的形状门禁。
 
 pub mod accounting;
 pub mod action_map;
 pub mod atlas;
 pub mod audio;
 pub mod dress;
+pub mod gesture;
 pub mod region;
 pub mod ui;
 pub mod zone;

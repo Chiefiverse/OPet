@@ -429,7 +429,7 @@ pub const TRANSITION_TABLE: &[Edge] = &[
         from: EdgeFrom::One(State::Dragged),
         to: State::Fall,
         trigger: Trigger::PointerUp,
-        guard: "释放（有初速度）",
+        guard: "释放（有初速度）：|v| ≥ fling_release_speed 的甩出（§3.5-j″）或 pin_on_release=false 的旧抛出对照",
         added_in_impl: false,
     },
     Edge {
@@ -458,14 +458,14 @@ pub const TRANSITION_TABLE: &[Edge] = &[
         from: EdgeFrom::One(State::Dragged),
         to: State::Idle,
         trigger: Trigger::PointerUp,
-        guard: "E1 松手即钉：脚在支撑面（±SUPPORT_EPS）⇒ settle_on 钉坐；半空 ⇒ hold_in_air 悬空钉（Float+零速，Idle 姿不吃骰子）",
+        guard: "E1 松手即钉（低于甩出阈值，§3.5-j″）：脚在支撑面（±SUPPORT_EPS）⇒ settle_on 钉坐；半空 ⇒ hold_in_air 悬空钉（Float+零速，Idle 姿不吃骰子）",
         added_in_impl: true,
     },
     Edge {
         from: EdgeFrom::One(State::Dragged),
         to: State::Climb,
         trigger: Trigger::PointerUp,
-        guard: "E2 贴墙半空松手 ⇒ 挂墙钉（begin_climb(0.0)，爬速/体力冻结）",
+        guard: "E2 贴墙半空松手（低于甩出阈值）⇒ 挂墙钉（begin_climb(0.0)，爬速/体力冻结）",
         added_in_impl: true,
     },
     Edge {

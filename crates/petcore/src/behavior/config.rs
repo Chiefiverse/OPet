@@ -87,6 +87,12 @@ pub struct BehaviorConfig {
     pub arrive_epsilon: f32,
     /// 松手即钉（§3.5-j）：拖拽释放时钉在释放点；false = 旧抛出语义
     pub pin_on_release: bool,
+    /// 甩出阈力（§3.5-j″，本批撤销「钉着不许甩远」前半）：松手瞬间
+    /// `drag_to` 的指针估计速度 |v| ≥ 此值 ⇒ 不钉，走 (Dragged,Fall,PointerUp)
+    /// 抛出旧链（抛物线 + 落地 + 恢复自主）。**指针口径**，不吃 `speed_scale`
+    /// （那是本体倍率，与手无关）。标尺：慢拖 ≤10px/tick ⇒ 估计 ≈600 必钉；
+    /// 刻意甩 ≥17px/tick ⇒ ≥1000 必抛；手停 3 格估计衰减跌出阈值 ⇒ 慢慢放必钉。
+    pub fling_release_speed: f32,
     /// 一次出发的最多途经点数（§3.5-i 路线链；1 = 关掉续跳）
     pub route_max: u8,
     /// 路线链中途经点的停留秒数（固定常数，不吃骰子）
@@ -134,6 +140,7 @@ impl Default for BehaviorConfig {
             stop_on_focus_lost: true,
             arrive_epsilon: 1.0,
             pin_on_release: true,
+            fling_release_speed: 1_000.0,
             route_max: 3,
             route_pause: 0.9,
             route_min_step: 80.0,

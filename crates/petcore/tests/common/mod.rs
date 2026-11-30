@@ -9,6 +9,7 @@ use petcore::assets::Manifest;
 use petcore::behavior::{
     BehaviorConfig, Command, Edge, EnabledActions, State, TRANSITION_TABLE, Trigger,
 };
+use petcore::geom::Vec2;
 use petcore::sim::Sim;
 use petcore::world::{PlatformKind, PlatformSpec, World, WorldEvent};
 
@@ -179,6 +180,35 @@ pub fn cfg_throwing() -> BehaviorConfig {
     BehaviorConfig {
         pin_on_release: false,
         ..cfg_quiet()
+    }
+}
+
+/// §3.5-j″ 之下的拖 = **慢慢放**：每格 ≤`step` px，手不停 = 每格都有事件 ⇒
+/// 稳态估计 ≈ step×60（8px/tick ⇒ 480 ≪ 1000 阈值）。要钉住的场景用它；
+/// 老式一步 150px 单跳的估计 = 3600，在阈值语义下是**甩出**不是钉。
+pub fn drag_ramp(h: &mut Harness, to: Vec2, step: f32) {
+    let from = h.sim.body.pos;
+    let dx = to.x - from.x;
+    let dy = to.y - from.y;
+    let n = ((dx.abs().max(dy.abs()) / step).ceil() as u64).max(1);
+    for i in 1..=n {
+        let t = i as f32 / n as f32;
+        h.send(Command::DragMove {
+            to: Vec2::new(from.x + dx * t, from.y + dy * t),
+        });
+        h.run(1);
+    }
+}
+
+/// §3.5-j″ 之上的甩 = **刻意快甩**：每格 `dir` px 连续甩（40px/tick ⇒ 估计 ≈2000）。
+/// 末格之后立刻 send(DragEnd)：那一格的 step 清了事件旗但不衰减 ⇒ 甩速原样进阈值比较。
+pub fn drag_fling(h: &mut Harness, dir: Vec2, ticks: u64) {
+    for _ in 0..ticks {
+        let p = h.sim.body.pos;
+        h.send(Command::DragMove {
+            to: Vec2::new(p.x + dir.x, p.y + dir.y),
+        });
+        h.run(1);
     }
 }
 

@@ -82,6 +82,9 @@ use overlay_common::dress::{
     BODY_SLOT, DressView, PickWear, coverage_report, dress_exempt_for, plan_pick_wear,
     plan_restore, split_body_row,
 };
+// 双击链的一把尺（㉒）：判定 + 「拖过的手松手即断链」全在共用层，宿主有行为测例；
+// 本文件只留接线，另有一条数接线的形状门禁（`the_double_tap_ruler_is_only_in_gesture`）。
+use overlay_common::gesture::DoubleTapGate;
 
 // 报表与库扫描层（M7-b 前置上提，2026-11-24，理由写在新 crate 的 `lib.rs` 顶上）。
 // 这一族名字**原来就住在本文件**（`Gacha` 492、`Album*`/`album_rows` 878、`SwapBody`/
@@ -111,8 +114,7 @@ const SCALE_UNIT: u32 = 120;
 /// 单轮事件循环最多补几个 tick（合盖/高负载回来后追帧会一次性提交一串 buffer）。
 const MAX_CATCHUP: u32 = 3;
 // 按键码只在 `menu::BTN_*` 一处定义（外部 ABI，两处就会漂移）。
-const DOUBLE_TAP_GAP: Duration = Duration::from_millis(320);
-const DOUBLE_TAP_RADIUS: f32 = 24.0;
+// 双击链的尺在 `overlay_common::gesture`（㉒）：两家同一把，行为判据在宿主真跑。
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -404,7 +406,8 @@ pub struct App {
     drag: bool,
     /// 按下时指针相对脚锚点的偏移（保持"抓在哪就挂在哪"）
     grab_offset: Vec2,
-    last_press: Option<(Instant, Vec2)>,
+    /// 双击链状态机（㉒，`overlay_common::gesture`）：拖过的手松手即断链。
+    dbl_gate: DoubleTapGate,
     /// 世界坐标下的指针位置
     pointer_world: Vec2,
     /// `--db` 没给 ⇒ 菜单与结果卡一律打 DRYRUN 标，且**不产生任何文件**。
@@ -676,7 +679,7 @@ pub fn run(opts: Options) -> Result<(), String> {
         gacha: None,
         ui_error: None,
         restore_pending: true,
-        last_press: None,
+        dbl_gate: DoubleTapGate::default(),
         pointer_world: Vec2::ZERO,
         audio: manifest_parent.and_then(|dir| crate::audio::AudioPlayer::new(dir, manifest_volume)),
         prev_sprite: None,
@@ -4482,6 +4485,7 @@ impl PointerHandler for App {
                 PointerEventKind::Enter { .. } => self.set_cursor(conn),
                 PointerEventKind::Motion { .. } => {
                     if self.drag {
+                        self.dbl_gate.motion(self.pointer_world);
                         if let Some(sim) = self.sim.as_mut() {
                             let to = Vec2::new(
                                 self.pointer_world.x - self.grab_offset.x,
@@ -4493,7 +4497,7 @@ impl PointerHandler for App {
                 }
                 PointerEventKind::Press { button, .. } => {
                     // 左键 = 拖拽/双击（原逻辑），右键 = 开/关菜单，中键 = 忽略。
-                    // 右键**不进** `last_press` 计时，否则"右键两下"会被认成双击宠物。
+                    // 右键**不进**双击链（`dbl_gate`）计时，否则"右键两下"会被认成双击宠物。
                     match menu::pet_press_disposition(button) {
                         menu::PetPressAction::StartDragOrDoubleTap => self.on_press(conn),
                         menu::PetPressAction::ToggleMenu => self.toggle_menu(),
@@ -4538,16 +4542,10 @@ impl App {
 
     fn on_press(&mut self, conn: &Connection) {
         let now = Instant::now();
-        let dbl = match self.last_press {
-            Some((t, p)) => {
-                now - t <= DOUBLE_TAP_GAP
-                    && ((p.x - self.pointer_world.x).powi(2) + (p.y - self.pointer_world.y).powi(2))
-                        .sqrt()
-                        < DOUBLE_TAP_RADIUS
-            }
-            None => false,
-        };
-        self.last_press = Some((now, self.pointer_world));
+        // 尺在 `overlay_common::gesture`（㉒）：判定逐字上提，另加「拖过的手松手即断链」
+        // —— 旧形状里 release 不清 `last_press`，短拖 + 快再按会折叠成双击（Unpin+Run），
+        // 宠物从手里跑掉 = 真机报的那格 footgun。
+        let dbl = self.dbl_gate.press(now, self.pointer_world);
         let feet = self
             .sim
             .as_ref()
@@ -4588,6 +4586,8 @@ impl App {
         if let Some(sim) = self.sim.as_mut() {
             sim.send(Command::DragEnd);
         }
+        // ㉒：这一手拖过 ⇒ 双击链当场断（Leave 提前收尾也走这条路，同判）。
+        self.dbl_gate.release();
         self.set_cursor(conn);
         // 区域回到当前帧的精确轮廓（下一格提交也会更新，这里不等）
         if self.region_full {
@@ -5306,6 +5306,36 @@ mod tests {
         assert_eq!(
             note, 1,
             "缺格点名出现 {note} 处（期望恰 1，立在 region_rects）⇒ 退化路径长第二条了"
+        );
+    }
+
+    /// ㉒ 源级门禁：**双击链只许走 `overlay_common::gesture` 那一把尺**。
+    /// 判定本体（320ms/24px/断链）连同行为测例都在共用层，本文件只许有接线 ⇒
+    /// 任何一侧再手写一次比较式，两平台的"拖过的手"就会开始各说一套。
+    /// needle 口径照批1 教训：`app_code` 砍的是 `mod tests` 之后，注释与调用同张纸 ⇒
+    /// 全部带括号取精确调用形。
+    #[test]
+    fn the_double_tap_ruler_is_only_in_gesture() {
+        let src = include_str!("app.rs");
+        let code = src
+            .split("\nmod tests {")
+            .next()
+            .expect("本文件有 `mod tests`，切不出来说明结构变了");
+        for (needle, want) in [
+            ("dbl_gate.press(", 1usize),
+            ("dbl_gate.motion(", 1),
+            ("dbl_gate.release(", 1),
+        ] {
+            let n = code.matches(needle).count();
+            assert_eq!(
+                n, want,
+                "`{needle}` 出现 {n} 处（期望 {want}）⇒ 双击链漏了一条接线，或多开了一条不报断链的路径"
+            );
+        }
+        let old = code.matches("now - t <=").count();
+        assert_eq!(
+            old, 0,
+            "旧式内联时距比较还剩 {old} 处 ⇒ 判定被抄回了平台侧，共用尺正在变成第二事实源"
         );
     }
 

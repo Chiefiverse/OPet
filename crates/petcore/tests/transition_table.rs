@@ -243,10 +243,9 @@ fn pin_ground_release() -> HashSet<EdgeKey> {
     h.run(2);
     let g = h.sim.world.ground_y();
     let x = h.sim.body.pos.x + 150.0;
-    h.send(Command::DragMove {
-        to: Vec2::new(x, g - 0.2),
-    });
-    h.run(1);
+    // §3.5-j″：坡道 = 低于阈值的"慢慢放"。老式 150px 单跳的估计速度 = 3600，
+    // 在新语义下是甩出不是钉 —— 改坡道是设计内翻新，不是回归。
+    drag_ramp(&mut h, Vec2::new(x, g - 0.2), 8.0);
     h.send(Command::DragEnd);
     h.run(1);
     h.assert_edge(State::Dragged, State::Idle, Trigger::PointerUp);
@@ -276,9 +275,7 @@ fn pin_wall_release_and_unpin() -> HashSet<EdgeKey> {
     h.send(Command::DragStart);
     h.run(2);
     let x = h.sim.world.right_wall();
-    h.send(Command::DragMove {
-        to: Vec2::new(x, 300.0),
-    });
+    drag_ramp(&mut h, Vec2::new(x, 300.0), 8.0);
     h.run(4);
     h.send(Command::DragEnd);
     h.run(1);
@@ -313,9 +310,7 @@ fn pin_wall_stage_detach() -> HashSet<EdgeKey> {
     h.send(Command::DragStart);
     h.run(2);
     let x = h.sim.world.right_wall();
-    h.send(Command::DragMove {
-        to: Vec2::new(x, 300.0),
-    });
+    drag_ramp(&mut h, Vec2::new(x, 300.0), 8.0);
     h.run(4);
     h.send(Command::DragEnd);
     h.run(1);
@@ -352,9 +347,8 @@ fn pin_wall_stage_detach() -> HashSet<EdgeKey> {
     // 重钉段：舞台扩到 1200 后，把宠物拖到**新右墙**再松手 ⇒ (Dragged,Climb,PointerUp) 再现
     h.send(Command::DragStart);
     h.run(2);
-    h.send(Command::DragMove {
-        to: Vec2::new(h.sim.world.right_wall(), 300.0),
-    });
+    let rw = h.sim.world.right_wall();
+    drag_ramp(&mut h, Vec2::new(rw, 300.0), 8.0);
     h.run(4);
     h.send(Command::DragEnd);
     h.run(1);
@@ -374,9 +368,8 @@ fn pin_hover_release_and_drop() -> HashSet<EdgeKey> {
     h.goto_state(State::Idle, 300);
     h.send(Command::DragStart);
     h.run(2);
-    h.send(Command::DragMove {
-        to: Vec2::new(h.sim.body.pos.x + 150.0, 320.0),
-    });
+    let hover_x = h.sim.body.pos.x + 150.0;
+    drag_ramp(&mut h, Vec2::new(hover_x, 320.0), 8.0);
     h.run(1);
     h.send(Command::DragEnd);
     h.run(1);
@@ -412,6 +405,187 @@ fn pin_hover_release_and_drop() -> HashSet<EdgeKey> {
         "双击放生最终必须落回地面"
     );
     h.fired
+}
+
+/// §3.5-j″ 甩出：快甩立刻松手 ⇒ (Dragged,Fall,PointerUp) + 不钉 + 抛速保留，
+/// 抛物线落地后回正常生活。判词原话 =「快甩还想以前一样，甩出然后落下的重力效果」。
+fn fling_throws_and_resumes() -> HashSet<EdgeKey> {
+    let mut h = Harness::new(cfg_quiet(), 91, stage(1000.0, 600.0));
+    h.goto_state(State::Idle, 300);
+    h.send(Command::DragStart);
+    h.run(2);
+    // 往舞台中心方向甩：撞墙夹取会把 Δpx 夹成 0 ⇒ 假低速，判卷格必须避开夹取臂。
+    let dir = Vec2::new((500.0 - h.sim.body.pos.x).signum() * 40.0, 0.0);
+    drag_fling(&mut h, dir, 4);
+    assert!(
+        h.sim.body.vel.length() >= 1000.0,
+        "40px/tick 连甩 4 格的估计该破阈值: vel={:?}",
+        h.sim.body.vel
+    );
+    h.send(Command::DragEnd);
+    h.run(1);
+    h.assert_edge(State::Dragged, State::Fall, Trigger::PointerUp);
+    assert!(!h.sim.machine.pinned(), "甩出松手不许留钉旗");
+    assert!(
+        h.sim.body.vel.x.signum() == dir.x.signum() && h.sim.body.vel.x != 0.0,
+        "抛速要带着甩动方向进 Fall（抛物线的水平分量）: vel={:?}",
+        h.sim.body.vel
+    );
+    h.run_until_state(State::Idle, 6000);
+    h.assert_edge(State::Fall, State::Land, Trigger::TouchedDown);
+    assert!(!h.sim.machine.pinned(), "落地回自主生活后也不该有钉");
+    h.fired
+}
+
+/// 阈值在数字上必须干脆二分：15px/tick（估计 ≈858 < 1000）当场放 ⇒ 必钉；
+/// 20px/tick（估计 ≈1144 ≥ 1000）当场放 ⇒ 必抛。判词 =「拖着慢慢放就能钉住，拖快了放就钉不住」。
+fn the_threshold_forks_at_the_exact_speed() -> HashSet<EdgeKey> {
+    // 钉侧：同一格窗口、只差步长。
+    let mut slow = Harness::new(cfg_quiet(), 92, stage(1000.0, 600.0));
+    slow.goto_state(State::Idle, 300);
+    slow.send(Command::DragStart);
+    slow.run(2);
+    let sgn = (500.0 - slow.sim.body.pos.x).signum();
+    for _ in 0..6 {
+        let p = slow.sim.body.pos;
+        slow.send(Command::DragMove {
+            to: Vec2::new(p.x + sgn * 15.0, p.y),
+        });
+        slow.run(1);
+    }
+    let es = slow.sim.body.vel.x.abs();
+    assert!(
+        es > 800.0 && es < 1000.0,
+        "15px/tick×6 的估计该落在 (800,1000): vel.x={es}"
+    );
+    slow.send(Command::DragEnd);
+    slow.run(1);
+    slow.assert_edge(State::Dragged, State::Idle, Trigger::PointerUp);
+    assert!(slow.sim.machine.pinned(), "阈值以下当场放必须钉住");
+
+    // 抛侧。
+    let mut fast = Harness::new(cfg_quiet(), 93, stage(1000.0, 600.0));
+    fast.goto_state(State::Idle, 300);
+    fast.send(Command::DragStart);
+    fast.run(2);
+    let sgn = (500.0 - fast.sim.body.pos.x).signum();
+    for _ in 0..6 {
+        let p = fast.sim.body.pos;
+        fast.send(Command::DragMove {
+            to: Vec2::new(p.x + sgn * 20.0, p.y),
+        });
+        fast.run(1);
+    }
+    let ef = fast.sim.body.vel.x.abs();
+    assert!(ef >= 1000.0, "20px/tick×6 的估计该破阈值: vel.x={ef}");
+    fast.send(Command::DragEnd);
+    fast.run(1);
+    fast.assert_edge(State::Dragged, State::Fall, Trigger::PointerUp);
+    assert!(!fast.sim.machine.pinned(), "阈值以上当场放不许钉");
+    fast.run_until_state(State::Idle, 6000);
+
+    let mut s = slow.fired;
+    s.extend(fast.fired.iter().cloned());
+    s
+}
+
+/// 甩完停顿再放 = 慢慢放：单跳 150px（估计 3600）后手停 20 格 ⇒ 每格位置恒等
+/// （S1 根修的机器层镜像），估计衰进阈值以下 ⇒ 当场放必钉在停手处。
+fn a_paused_drag_pins_where_the_hand_stopped() -> HashSet<EdgeKey> {
+    let mut h = Harness::new(cfg_quiet(), 94, stage(1000.0, 600.0));
+    h.goto_state(State::Idle, 300);
+    h.send(Command::DragStart);
+    h.run(2);
+    let p = h.sim.body.pos;
+    let sgn = (500.0 - p.x).signum();
+    h.send(Command::DragMove {
+        to: Vec2::new(p.x + sgn * 150.0, p.y),
+    });
+    h.run(1);
+    assert!(
+        h.sim.body.vel.x.abs() > 1000.0,
+        "单跳后估计该还破着阈值（这才证明后面跌下去是衰减不是没到过）: vel={:?}",
+        h.sim.body.vel
+    );
+    let held = h.sim.body.pos;
+    for i in 0..20 {
+        h.tick();
+        assert_eq!(
+            h.sim.body.pos, held,
+            "手停第 {i} 格不许漂移 = 真机「没再按也自己跑」根因"
+        );
+    }
+    assert!(
+        h.sim.body.vel.x.abs() < 1000.0,
+        "20 格衰减后估计该跌出阈值: vel={:?}",
+        h.sim.body.vel
+    );
+    h.send(Command::DragEnd);
+    h.run(1);
+    h.assert_edge(State::Dragged, State::Idle, Trigger::PointerUp);
+    assert!(h.sim.machine.pinned());
+    assert_eq!(
+        h.sim.body.pos.x, held.x,
+        "钉的位置 = 停手的位置，不是漂出去的位置"
+    );
+    h.fired
+}
+
+/// S3b 加固：显式移动指令先解钉再走（钉旗不许撒谎）；Go(Sleep) 在 unpin 之前
+/// 早退 ⇒ 钉着暂停照旧、钉旗保留。
+fn go_on_a_pin_unpins_first() -> HashSet<EdgeKey> {
+    let mut h = Harness::new(cfg_quiet(), 95, stage(1000.0, 600.0));
+    h.goto_state(State::Idle, 300);
+    let g = h.sim.world.ground_y();
+    h.send(Command::DragStart);
+    h.run(2);
+    let px = h.sim.body.pos.x;
+    let sgn = (500.0 - px).signum();
+    drag_ramp(&mut h, Vec2::new(px + sgn * 80.0, g - 0.2), 8.0);
+    h.send(Command::DragEnd);
+    h.run(1);
+    assert!(h.sim.machine.pinned(), "前置：地面钉已成立");
+    h.send(Command::Go(Action::Walk));
+    h.run(1);
+    assert!(!h.sim.machine.pinned(), "显式移动指令必须先解钉");
+    // 判卷格看的是「解钉 + 立刻动身」；seed 95 的 pick_target 落点远 ⇒ start_moving
+    // 升档成 (Idle,Run,TargetFar)（handle_go 的既有选距行为，Walk/Run 不在本批判据）。
+    assert!(
+        matches!(h.state(), State::Walk | State::Run),
+        "解钉后 Go 指令该让它动起来，实际 {:?}",
+        h.state()
+    );
+    assert!(
+        h.fired
+            .contains(&(State::Idle, State::Walk, Trigger::Command))
+            || h.fired
+                .contains(&(State::Idle, State::Run, Trigger::TargetFar)),
+        "解钉后缺表内出发边，已走过:\n  {}",
+        common::describe(&h.fired)
+    );
+
+    // Go(Sleep) 一支不顺手解钉（handle_go 的 Sleep 早退在 unpin 之前）。
+    let mut cfg = cfg_quiet();
+    cfg.enabled.sleep = true;
+    let mut b = Harness::new(cfg, 96, stage(1000.0, 600.0));
+    b.goto_state(State::Idle, 300);
+    let g = b.sim.world.ground_y();
+    b.send(Command::DragStart);
+    b.run(2);
+    let px = b.sim.body.pos.x;
+    let sgn = (500.0 - px).signum();
+    drag_ramp(&mut b, Vec2::new(px + sgn * 80.0, g - 0.2), 8.0);
+    b.send(Command::DragEnd);
+    b.run(1);
+    assert!(b.sim.machine.pinned(), "前置：地面钉已成立（睡眠档）");
+    b.send(Command::Go(Action::Sleep));
+    b.run(1);
+    assert_eq!(b.state(), State::Sleep, "钉着也要能手动暂停");
+    assert!(b.sim.machine.pinned(), "Go(Sleep) 不许顺手解钉");
+
+    let mut s = h.fired;
+    s.extend(b.fired.iter().cloned());
+    s
 }
 
 /// 全屏升空巡线（§3.5-k）：patrol_share=1.0 ⇒ 每次出发都试图升空。
@@ -570,6 +744,10 @@ fn all_scenarios() -> HashSet<EdgeKey> {
         pin_wall_release_and_unpin(),
         pin_wall_stage_detach(),
         pin_hover_release_and_drop(),
+        fling_throws_and_resumes(),
+        the_threshold_forks_at_the_exact_speed(),
+        a_paused_drag_pins_where_the_hand_stopped(),
+        go_on_a_pin_unpins_first(),
         patrol_full_screen(),
         patrol_blocked_by_geometry(),
         double_tap(),
@@ -619,9 +797,8 @@ fn gacha_double_tap_never_unpins() {
     let g = h.sim.world.ground_y();
     h.send(Command::DragStart);
     h.run(2);
-    h.send(Command::DragMove {
-        to: Vec2::new(h.sim.body.pos.x + 150.0, g - 0.2),
-    });
+    let tx = h.sim.body.pos.x + 150.0;
+    drag_ramp(&mut h, Vec2::new(tx, g - 0.2), 8.0);
     h.run(1);
     h.send(Command::DragEnd);
     h.run(1);
@@ -646,9 +823,8 @@ fn gacha_double_tap_never_unpins() {
     w.goto_state(State::Idle, 300);
     w.send(Command::DragStart);
     w.run(2);
-    w.send(Command::DragMove {
-        to: Vec2::new(w.sim.body.pos.x + 150.0, 320.0),
-    });
+    let tx = w.sim.body.pos.x + 150.0;
+    drag_ramp(&mut w, Vec2::new(tx, 320.0), 8.0);
     w.run(1);
     w.send(Command::DragEnd);
     w.run(1);

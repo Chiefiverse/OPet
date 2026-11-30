@@ -1046,6 +1046,33 @@ mod tests {
         );
     }
 
+    /// ㉒ 源级门禁（与 Wayland `app.rs` 的 `the_double_tap_ruler_is_only_in_gesture`
+    /// 一条断言）：**双击链只许走 `overlay_common::gesture` 那一把尺**。
+    /// 判定本体（320ms/24px/拖过断链）与行为测例都在共用层，本平台只许有接线；
+    /// 任何一侧把手写比较式抄回来，"拖过的手"就会两平台各说一套（本平台历史上
+    /// 那份 `last_press` 就是逐字双抄，headless 一条测例都写不出）。
+    #[test]
+    fn the_double_tap_ruler_is_only_in_gesture() {
+        let code = app_code();
+        for (needle, want) in [
+            ("dbl_gate.press(", 1usize),
+            ("dbl_gate.motion(", 1),
+            ("dbl_gate.release(", 1),
+        ] {
+            let n = code.matches(needle).count();
+            assert_eq!(
+                n, want,
+                "`{needle}` 出现 {n} 处（期望 {want}）⇒ 双击链漏了一条接线，\
+                 或多开了一条不报断链的路径"
+            );
+        }
+        let old = code.matches("now - t <=").count();
+        assert_eq!(
+            old, 0,
+            "旧式内联时距比较还剩 {old} 处 ⇒ 判定被抄回了平台侧，共用尺正在变成第二事实源"
+        );
+    }
+
     /// **拍点台账（`prev_sprite`）只许由 `note_frame` 写**——与 Wayland `app.rs` 的同名门禁
     /// 一条断言：裸赋值 `self.prev_sprite = intent.sprite` 在"本 tick 没有新帧"时把台账覆成
     /// `None`（scheduler 只在帧变化 tick 发 `Some`）⇒ 叠层装上误判冷启，第二次跳舞不响
