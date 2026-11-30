@@ -101,9 +101,10 @@ use crate::ipc;
 use crate::l10n::Lang;
 use crate::menu::{self, CARD_H, CARD_W, ItemRect, MenuAnim, RectI};
 use crate::panel::{self, CollectionTab, PanelKind};
-use crate::region::{CellRect, Regions};
+use crate::region::{CellRect, RegionGaps, Regions};
 use crate::settings::{self, Motion};
 use crate::text;
+use crate::zone::{Zone, zone_at};
 
 /// `wp_fractional_scale` 的 scale 单位是 1/120（180 = 1.5×，本机 eDP-1 实测值）。
 const SCALE_UNIT: u32 = 120;
@@ -336,6 +337,8 @@ pub struct App {
     body_regions: Option<Regions>,
     /// **已经并好配件轮廓**的那份区域表（没穿配件时就是本体那份，逐位不变）。
     regions: Option<Regions>,
+    /// "缺格退化成整格"的点名单与计数（批3：这条沉默降级 v1 时代连一行日志都没有）。
+    region_gaps: RegionGaps,
     /// 配件库（启动时扫过四道门禁、**一像素未解**的那几件）；空 = 库里没一件能用。
     ///
     /// 换装页的"换一件"就是在这个表里挪下标 ⇒ 它必须**不含像素**，否则"浏览一下库"
@@ -652,6 +655,7 @@ pub fn run(opts: Options) -> Result<(), String> {
         margin: (0, 0),
         region_full: false,
         active_region: None,
+        region_gaps: RegionGaps::default(),
         frame_pending: false,
         pending_since: None,
         on_output: None,
@@ -3846,7 +3850,7 @@ impl App {
     }
 
     /// 该帧该用的穿透矩形：拖拽中 = 整块 surface，否则 = 该格的精确轮廓。
-    fn target_region(&self, row: u32, col: u32) -> Vec<CellRect> {
+    fn target_region(&mut self, row: u32, col: u32) -> Vec<CellRect> {
         if self.drag {
             if let Some(r) = self.regions.as_ref() {
                 return r.full_surface();
@@ -3856,10 +3860,17 @@ impl App {
         self.region_rects(row, col)
     }
 
-    /// 该格的穿透矩形；资产里没有这格 ⇒ 退化成整格（含 margin 之外）。
-    fn region_rects(&self, row: u32, col: u32) -> Vec<CellRect> {
-        if let Some(r) = self.regions.as_ref().and_then(|r| r.rects(row, col)) {
-            return r.to_vec();
+    /// 该格的穿透矩形；**表在而缺这格** ⇒ 退化成整格，但不再是沉默降级：
+    /// 首次点名 + 计数进收尾报表（v1 时代"屏上点这里不穿透"没有任何日志对得上号）。
+    /// `regions == None`（这份资产根本没 polygon）不算缺格 ⇒ 不点名，那是合法配置。
+    fn region_rects(&mut self, row: u32, col: u32) -> Vec<CellRect> {
+        if let Some(r) = self.regions.as_ref() {
+            if let Some(rects) = r.rects(row, col) {
+                return rects.to_vec();
+            }
+            if self.region_gaps.note(row, col) {
+                eprintln!("polygon 缺格 ({row},{col}) ⇒ 退化成整格，这一格的透明缝会吃掉点击");
+            }
         }
         let m = SURFACE_MARGIN as i32;
         vec![CellRect::new(
@@ -3868,6 +3879,44 @@ impl App {
             self.manifest.grid.w as i32,
             self.manifest.grid.h as i32,
         )]
+    }
+
+    /// surface 局部坐标 → 部位。**尺在 `overlay_common::zone`（三家同一把）**：这里只负责
+    /// 把 `Regions` 表翻成它的两个输入（命中与否 + 剪影界）。Windows 一侧对应的是
+    /// `Stage::zone`（读合成 alpha 列扫），两家喂同一个 `zone_at` —— 共尺判据的盘上证人
+    /// = `zone.rs::both_rulers_agree_on_the_same_cell`。
+    ///
+    /// 缺格退化成整格的那一片**分不出部位**（命中集合已经不是剪影），如实给 `Indeterminate`，
+    /// 不许拿包络时代的假命中当分区依据。
+    pub fn zone_at_cell(regions: &Regions, cell: (u32, u32), sx: i32, sy: i32) -> Zone {
+        let Some(rects) = regions.rects(cell.0, cell.1) else {
+            return Zone::Indeterminate;
+        };
+        let hit = rects
+            .iter()
+            .any(|r| r.x <= sx && sx < r.x + r.w && r.y <= sy && sy < r.y + r.h);
+        if !hit {
+            return Zone::Off;
+        }
+        match regions.bands(cell.0, cell.1) {
+            Some(b) => zone_at(true, b, (sy - regions.margin()).max(0) as u32),
+            None => Zone::Indeterminate,
+        }
+    }
+
+    /// 当前画着的格 + surface 局部坐标 → 部位（薄壳；本批只到查询口，挠痒痒归内容批）。
+    /// 拖拽中 = `full_surface`，整块都点得到 ⇒ 分不出部位是**对的**，不是退化。
+    pub fn zone_under(&self, surface_local: (i32, i32)) -> Zone {
+        if self.drag {
+            return Zone::Indeterminate;
+        }
+        let Some(cell) = self.drawn_cell else {
+            return Zone::Off;
+        };
+        match self.regions.as_ref() {
+            Some(r) => Self::zone_at_cell(r, cell, surface_local.0, surface_local.1),
+            None => Zone::Indeterminate,
+        }
     }
 
     /// (物理格宽, 物理格高, 物理边距)
@@ -4006,6 +4055,13 @@ impl App {
             },
             self.counters.replay_commits,
             self.counters.configure_commits,
+        );
+        // 批3：v1 时代"缺格 ⇒ 退化成整格"是条没有读数的沉默降级 ⇒ 账进收尾报表。
+        // 0 是期望值；非 0 时屏上"某处点不透"要能在启动日志里找到点名的格。
+        println!(
+            "  polygon 缺格: {} 次 / {} 格（每格首次已点名；0 = 轮廓表全覆盖）",
+            self.region_gaps.count,
+            self.region_gaps.cells(),
         );
         println!(
             "  surface 逻辑 {}x{} ⇒ buffer {}x{}（scale {:.2}×，viewport {}）",
@@ -5194,6 +5250,65 @@ mod tests {
         );
     }
 
+    /// 批3 链路判据：runs 表经 `Regions` 翻成分区答案 —— **列内透明缝从此 `Off`**
+    /// （包络时代它落在 `(min,max)` 里，答的是"在身上"）。缺格退化的那片给 `Indeterminate`，
+    /// 不给假答案。App 构造不起来（离开 compositor），所以测的是共尺缝 `zone_at_cell`。
+    #[test]
+    fn the_region_table_answers_the_zone_from_the_polygon_runs() {
+        let dir = std::env::temp_dir().join(format!("opet-wl-zone-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("polygon.json");
+        // 一格 24x48（margin 0）：x=4 列头 0..11、身+腿 14..47，缝 12..13；x=9 只有一段。
+        std::fs::write(
+            &path,
+            r#"{"schema":2,"cell":{"w":24,"h":48},"alpha_threshold":8,"frames":[
+                 {"row":0,"col":0,"runs":[[4,0,11],[4,14,47],[9,20,30]]}]}"#,
+        )
+        .unwrap();
+        let reg = Regions::load(path.to_str().unwrap(), 24, 48, 0.0).expect("v2 要读得进");
+        // bands = 0..47（band 48）：上 1/3 = y<16，下 1/3 = 3·rel ≥ 96
+        assert_eq!(App::zone_at_cell(&reg, (0, 0), 4, 2), Zone::Head);
+        assert_eq!(
+            App::zone_at_cell(&reg, (0, 0), 4, 12),
+            Zone::Off,
+            "缝里的点必须穿透 —— v1 包络会把 (4,12) 判成 Torso，这 9% 的假可命中区就是批3 的病"
+        );
+        assert_eq!(App::zone_at_cell(&reg, (0, 0), 4, 40), Zone::Limb);
+        assert_eq!(App::zone_at_cell(&reg, (0, 0), 9, 25), Zone::Torso);
+        assert_eq!(App::zone_at_cell(&reg, (0, 0), 20, 25), Zone::Off);
+        assert_eq!(
+            App::zone_at_cell(&reg, (7, 7), 1, 1),
+            Zone::Indeterminate,
+            "缺格退化区 = 命中集合已不是剪影，分不出就明说"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 批3 源级门禁：**宠物那块的输入区域只许由 `App::set_input_region` 一扇门写**
+    /// （菜单/面板是另一块 surface 的 `surface.set_input_region(`，不算同扇门，needle
+    /// 带 `self.` 前缀把它们隔开）。同族第二道：缺格点名只许立在 `region_rects` 一处
+    /// —— 出现第二处退化 = 第二条会撒谎的兜底路径。
+    /// needle 不带左括号实参以外的花活 = 批1 教训（`app_code` 砍 `mod tests` 之前，注释同张纸）。
+    #[test]
+    fn the_input_region_is_written_only_by_one_door() {
+        let src = include_str!("app.rs");
+        let code = src
+            .split("\nmod tests {")
+            .next()
+            .expect("本文件有 `mod tests`，切不出来说明结构变了");
+        let door = code.matches("self.set_input_region(").count();
+        assert_eq!(
+            door, 4,
+            "宠物面的区域写入出现 {door} 处（期望 4：draw_cell / test_rect_frame / 拖拽撑满 / 松手复原）\
+             ⇒ 新接口进来要并进唯一扇门，另开一口要在这里翻账并写明理由"
+        );
+        let note = code.matches("region_gaps.note(").count();
+        assert_eq!(
+            note, 1,
+            "缺格点名出现 {note} 处（期望恰 1，立在 region_rects）⇒ 退化路径长第二条了"
+        );
+    }
+
     #[test]
     fn every_locale_pull_line_is_sayable_with_the_bundled_font() {
         // 抽一次真东西，逐 locale 过一遍：这条抓的是"某个 locale 的模板里有一个没进子集的字"
@@ -6123,19 +6238,20 @@ mod tests {
             .collect()
     }
 
+    /// 夹具产的就是 v2（批3 起读侧不留 v1 支路 ⇒ 这里漂了会红在解析上，不会静默）。
     fn polygon_json(cell: u32, frames: &[Frame]) -> String {
         let parts: Vec<String> = frames
             .iter()
             .map(|f| {
                 let (r, c) = f.cell;
                 format!(
-                    r#"{{"row":{r},"col":{c},"spans":{}}}"#,
+                    r#"{{"row":{r},"col":{c},"runs":{}}}"#,
                     serde_json::to_string(f.spans).expect("span 表该编得出去")
                 )
             })
             .collect();
         format!(
-            r#"{{"cell":{{"w":{cell},"h":{cell}}},"frames":[{}]}}"#,
+            r#"{{"schema":2,"cell":{{"w":{cell},"h":{cell}}},"alpha_threshold":8,"frames":[{}]}}"#,
             parts.join(",")
         )
     }

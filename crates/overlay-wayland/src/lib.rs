@@ -18,4 +18,4 @@ pub mod settings;
 /// 2026-11-22（M5 第二批拍板③）同一手法办了第二件事：绘制层六模块（`card/font/l10n/
 /// menu/panel/text`）整搬进 `overlay_common::ui`，`crate::menu::…` 这类路径靠下面的再导出
 /// 原样成立；`settings` 只有值类型与预检上提，优先级链仍在本 crate。
-pub use overlay_common::{atlas, card, font, l10n, menu, panel, region, text};
+pub use overlay_common::{atlas, card, font, l10n, menu, panel, region, text, zone};

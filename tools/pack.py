@@ -5,6 +5,7 @@
     python3 tools/pack.py --accessory cap_blue --slot head --body <本体>/pet.json \
                           --frames <配件帧目录> --out <配件产物目录> \
                           --body-frames <本体帧目录>        # 可选：把"同一台相机"钉成硬拒绝
+    python3 tools/pack.py --repolygon <产物目录>   # 只重出 polygon.json（schema v2 真 runs），像素不动
 
 行布局的唯一事实源是 `crates/petcore/assets/cat_shiro.pet.json`（那份被
 assets_scheduler.rs 的测试钉着）。本脚本按 fixture 的状态顺序，把**已烘出帧**的状态
@@ -159,15 +160,47 @@ def build_sheet(states, frames_dir, cell):
     return sheet, row_map, placed
 
 
-def column_spans(alpha):
-    """逐列取不透明 y 区间。比轮廓点集紧凑，且纯 numpy 可算（本机没有 scikit-image）。"""
+def column_runs(alpha):
+    """逐列把不透明像素切成**连续段**，每列可多条 `[x, y0, y1]`（闭区间，按 (x, y0) 升序）。
+
+    v2 之前这里是每列一条 `min..max` 包络 ⇒ 列内透明缝被运行时当成可命中区
+    （tiger 实测包络面积里 9.0% 是透明像素）。段与段之间至少隔 1 个空行（`diff > 1`
+    才断），所以产物天然满足 validate 的"列内 y0 严格升且不重叠"。
+    """
     mask = alpha > ALPHA_THRESHOLD
-    spans = []
+    runs = []
     for x in range(mask.shape[1]):
         ys = np.nonzero(mask[:, x])[0]
-        if ys.size:
-            spans.append([int(x), int(ys.min()), int(ys.max())])
-    return spans
+        if not ys.size:
+            continue
+        breaks = np.nonzero(np.diff(ys) > 1)[0]
+        starts = np.concatenate(([0], breaks + 1))
+        ends = np.concatenate((breaks, [ys.size - 1]))
+        for s, e in zip(starts, ends):
+            runs.append([int(x), int(ys[s]), int(ys[e])])
+    return runs
+
+
+def build_polygon(arr, cell_w, cell_h, rows):
+    """polygon.json 的**唯一**生产者（本体/配件/--repolygon 三处共用一把尺）。
+
+    `rows` = 全局逻辑行号的迭代（升序，与 sheet 的行号空间同一套，§6.1.27 裁决 1）；
+    `arr` = 整张（或全部段叠回的）RGBA 数组。schema v2：`runs` 取代 `spans`（改名是有意的
+    ——留着旧名就等于允许老读者静默读到包络），`alpha_threshold` 由 Rust 读侧真比对。
+    """
+    frames = []
+    for row in rows:
+        for col in range(FACING_COLUMNS):
+            block = arr[
+                row * cell_h : (row + 1) * cell_h, col * cell_w : (col + 1) * cell_w, 3
+            ]
+            frames.append({"row": int(row), "col": int(col), "runs": column_runs(block)})
+    return {
+        "schema": 2,
+        "cell": {"w": int(cell_w), "h": int(cell_h)},
+        "alpha_threshold": ALPHA_THRESHOLD,
+        "frames": frames,
+    }
 
 
 def load_outfit_anchors(frames_dir, cell):
@@ -491,13 +524,12 @@ def pack_accessory(args):
     sheet.save(sheet_path, format="WEBP", lossless=True, quality=90)
 
     arr = np.asarray(sheet)
-    poly = {"cell": {"w": cell, "h": cell}, "threshold": ALPHA_THRESHOLD, "frames": []}
-    for name, n in states:
-        for frame in range(n):
-            row = row_map[name][frame]
-            for col in range(FACING_COLUMNS):
-                block = arr[row * cell : (row + 1) * cell, col * cell : (col + 1) * cell, 3]
-                poly["frames"].append({"row": row, "col": col, "spans": column_spans(block)})
+    poly = build_polygon(
+        arr,
+        cell,
+        cell,
+        [row_map[name][frame] for name, n in states for frame in range(n)],
+    )
 
     manifest_path = os.path.join(out_dir, "accessory.json")
     with open(manifest_path, "w", encoding="utf-8") as fh:
@@ -547,9 +579,113 @@ def pack_accessory(args):
     print("PACK → %s（accessory.json + sheet.webp + polygon.json，三件必须同目录）" % out_dir)
 
 
+def repolygon(dir_path):
+    """`--repolygon`：从**在册** sheet + 清单只重出 polygon.json（schema v2），别的文件一字不碰。
+
+    存在的理由 = 配件帧源与配方参数已不在盘上（2026-11-30 侦察实证：20/20 件无 `frames/`，
+    `--outfit-anchor` 从未落盘）⇒ `--accessory` 重打路线不可行，而 polygon 只由 sheet 的
+    alpha 通道决定 ⇒ 从产物本身重算是唯一不依赖已丢事实源的路线。parity 前提已在册验证过：
+    31/31 件按 `alpha > 8` 从盘上 sheet 现算的每列包络与在册 v1 polygon 逐格逐位相等。
+    像素不变 ⇒ sheet/pet.json 的 sha 必须原样（S7 用 `sha256sum -c` 当硬证）。
+    """
+    manifest_path = None
+    for name in ("pet.json", "accessory.json"):
+        cand = os.path.join(dir_path, name)
+        if os.path.exists(cand):
+            manifest_path = cand
+            break
+    if manifest_path is None:
+        sys.exit("--repolygon %s：目录里没有 pet.json 也没有 accessory.json ⇒ 不是产物目录" % dir_path)
+    with open(manifest_path, encoding="utf-8") as fh:
+        manifest = json.load(fh)
+
+    problems = sheet_layout.check(manifest)
+    if problems:
+        sys.exit("--repolygon %s：清单分段描述不可用: %s" % (dir_path, "; ".join(problems)))
+    grid = manifest["grid"]
+    cell_w, cell_h = int(grid["w"]), int(grid["h"])
+    cols = int(grid["cols"])
+    total_rows = int(grid["rows"])
+    if cols != FACING_COLUMNS:
+        sys.exit("--repolygon %s：grid.cols=%d != %d" % (dir_path, cols, FACING_COLUMNS))
+
+    # 逐段解码叠回全高（分段只是存放，行号空间全局连续，§6.1.27 裁决 1）
+    segs = sheet_layout.segments(manifest)
+    planes = []
+    expect_base = 0
+    for name, base, n in segs:
+        if base != expect_base:
+            sys.exit("--repolygon %s：段 %s 起始行 %d != 期望 %d ⇒ 分段没有平铺全局行号" % (dir_path, name, base, expect_base))
+        path = os.path.join(dir_path, name)
+        if not os.path.exists(path):
+            sys.exit("--repolygon %s：清单点名的像素文件不存在: %s" % (dir_path, path))
+        a = np.asarray(Image.open(path).convert("RGBA"))
+        if a.shape != (n * cell_h, cols * cell_w, 4):
+            sys.exit(
+                "--repolygon %s：%s 解出 %s != 期望 (%d, %d, 4) ⇒ 像素与清单不同批"
+                % (dir_path, name, a.shape, n * cell_h, cols * cell_w)
+            )
+        planes.append(a)
+        expect_base += n
+    arr = np.vstack(planes) if len(planes) > 1 else planes[0]
+
+    old_path = os.path.join(dir_path, "polygon.json")
+    old_cells = old_span_area = 0
+    if os.path.exists(old_path):
+        with open(old_path, encoding="utf-8") as fh:
+            old = json.load(fh)
+        old_cells = len(old.get("frames", []))
+        for f in old.get("frames", []):
+            for x, y0, y1 in f.get("runs", f.get("spans", [])):
+                old_span_area += abs(int(y1) - int(y0)) + 1
+
+    poly = build_polygon(arr, cell_w, cell_h, range(total_rows))
+    assert len(poly["frames"]) == total_rows * FACING_COLUMNS
+
+    envelope = real = 0
+    for f in poly["frames"]:
+        by_x = {}
+        for x, y0, y1 in f["runs"]:
+            by_x.setdefault(x, [y0, y1])
+            by_x[x][0] = min(by_x[x][0], y0)
+            by_x[x][1] = max(by_x[x][1], y1)
+            real += y1 - y0 + 1
+        for y0, y1 in by_x.values():
+            envelope += y1 - y0 + 1
+    fake_pct = 100.0 * (envelope - real) / envelope if envelope else 0.0
+
+    with open(old_path, "w", encoding="utf-8") as fh:
+        json.dump(poly, fh, ensure_ascii=False)
+
+    n_runs = sum(len(f["runs"]) for f in poly["frames"])
+    print(
+        "PACK repolygon %s: 格数 %d→%d（必须相等）/ runs 段数 %d / 可命中 px %d（包络 px %d，旧包络记录 %d）/ 假可命中 %.1f%% / 像素源 %d 段"
+        % (
+            dir_path,
+            old_cells,
+            len(poly["frames"]),
+            n_runs,
+            real,
+            envelope,
+            old_span_area,
+            fake_pct,
+            len(segs),
+        )
+    )
+    if old_cells and old_cells != len(poly["frames"]):
+        print("⚠️ 格数与旧 polygon 不符 ⇒ 旧产物不是按当前清单行空间打的，先查清单再重放")
+
+
 def main():
     ap = argparse.ArgumentParser(description="OPet 图集打包")
     ap.add_argument("--pet", default="", help="本体宠物 slug（不带 --accessory 那一档）")
+    ap.add_argument(
+        "--repolygon",
+        default="",
+        metavar="产物目录",
+        help="只从在册 sheet+清单重出 polygon.json（schema v2 真 runs）；像素与清单逐字节不动。"
+        "与 --pet/--accessory 互斥。",
+    )
     ap.add_argument("--frames", default="", help="帧目录（默认 <产物目录>/frames）")
     ap.add_argument("--sounds-dir", default="", help="音效 .ogg 目录（默认 = 帧目录）；有 .ogg 则产 sounds.json")
     ap.add_argument("--out", default="", help="产物目录")
@@ -601,6 +737,15 @@ def main():
         help="beats 引用的 .ogg 裸名（在 --sounds-dir 下找并拷进产物目录）；与 is_bare_name 同口径闸。",
     )
     args = ap.parse_args()
+
+    if args.repolygon:
+        if args.pet or args.accessory:
+            sys.exit(
+                "--repolygon 是独立档（只重出 polygon.json），与 --pet/--accessory 互斥：这次还给了 %s"
+                % " ".join(x for x in (args.pet and "--pet", args.accessory and "--accessory") if x)
+            )
+        repolygon(args.repolygon)
+        return
 
     if args.accessory:
         if args.pet:
@@ -905,19 +1050,12 @@ def main():
         segs = [("sheet.webp", 0, total_rows)]
         sheet.save(os.path.join(out_dir, "sheet.webp"), format="WEBP", lossless=True, quality=90)
 
-    poly = {
-        "cell": {"w": cell, "h": cell},
-        "threshold": ALPHA_THRESHOLD,
-        "frames": [],
-    }
-    for name, n in states:
-        for frame in range(n):
-            row = row_map[name][frame]
-            for col in range(FACING_COLUMNS):
-                block = arr[row * cell : (row + 1) * cell, col * cell : (col + 1) * cell, 3]
-                poly["frames"].append(
-                    {"row": row, "col": col, "spans": column_spans(block)}
-                )
+    poly = build_polygon(
+        arr,
+        cell,
+        cell,
+        [row_map[name][frame] for name, n in states for frame in range(n)],
+    )
 
     with open(os.path.join(out_dir, "pet.json"), "w", encoding="utf-8") as fh:
         json.dump(manifest, fh, ensure_ascii=False, indent=2)

@@ -1464,13 +1464,14 @@ mod tests {
         write_segment(dir.path(), "sheet_a.webp", &ROW_RGBA[..2]);
         write_segment(dir.path(), "sheet_b.webp", &ROW_RGBA[2..]);
         // 全局行 0（第一段的第 0 行）与全局行 2（第二段的第 0 行）各写一份**不同**轮廓；
-        // 行 1 给空 spans = 全透明帧（"什么都不遮"那一档），行 3 干脆不写 = 表里没有这格。
+        // 行 1 给空 runs = 全透明帧（"什么都不遮"那一档），行 3 干脆不写 = 表里没有这格。
+        // （批3 起 schema v2：`runs` + `schema` + `alpha_threshold`，v1 文档会被 Regions::load 点名拒绝。）
         std::fs::write(
             dir.path().join("polygon.json"),
-            r#"{"cell": {"w": 4, "h": 4}, "threshold": 8, "frames": [
-                 {"row": 0, "col": 0, "spans": [[0, 0, 3], [2, 1, 1]]},
-                 {"row": 1, "col": 0, "spans": []},
-                 {"row": 2, "col": 0, "spans": [[1, 0, 1]]}]}"#,
+            r#"{"schema": 2, "cell": {"w": 4, "h": 4}, "alpha_threshold": 8, "frames": [
+                 {"row": 0, "col": 0, "runs": [[0, 0, 3], [2, 1, 1]]},
+                 {"row": 1, "col": 0, "runs": []},
+                 {"row": 2, "col": 0, "runs": [[1, 0, 1]]}]}"#,
         )
         .expect("写 polygon");
         let regions = crate::region::Regions::load(

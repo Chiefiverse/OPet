@@ -1,23 +1,26 @@
-//! `polygon.json` 的逐列 y 区间 → `wl_region` 能吃的矩形列表。
+//! `polygon.json`（schema v2，逐列多条闭区间 run）→ `wl_region` 能吃的矩形列表。
 //!
 //! 内核的 [`petcore::intent::InputRegion`] 是**多边形**，且 `Sim::intent()` 只给整格粗近似；
 //! Wayland 的点击穿透靠 `wl_surface.set_input_region`，而 `wl_region` **只接受矩形**，
-//! 所以逐帧精确轮廓必须在客户端从 `pack.py` 产的 span 表还原。
+//! 所以逐帧精确轮廓必须在客户端从 `pack.py` 产的 runs 表还原。
 //!
-//! ⚠️ **本模块的调用方只有 Wayland 客户端**，这不是遗漏而是分工：Windows 的
-//! `WM_NCHITTEST` 是逐点同步回答的，它直接读**刚交给 `UpdateLayeredWindow` 那块 buffer 的
-//! alpha 字节**（阈值 = [`crate::atlas::ALPHA_HIT_THRESHOLD`），读的是屏上像素本身；
-//! 这里的矩形是那份像素在 `pack.py` 那一刻的预计算近似。把近似搬到 Windows 上 =
-//! 同一只宠物的剪影出现两个事实源，而分叉的症状只有眼睛看得见。
+//! ⚠️ **本模块的调用方只有 Wayland 客户端**（分区查询两家共用的尺在 [`crate::zone`]），
+//! 这不是遗漏而是分工：Windows 的 `WM_NCHITTEST` 是逐点同步回答的，它直接读**刚交给
+//! `UpdateLayeredWindow` 那块 buffer 的 alpha 字节**（阈值 = [`crate::atlas::ALPHA_HIT_THRESHOLD`]），
+//! 读的是屏上像素本身。v2 之前这里的矩形是那份像素的**包络近似**（列内透明缝被当成可命中区，
+//! tiger 实测假可命中 9.0%）；schema v2 起 `runs` 是逐列精确形状，近似只剩 webp/帧源差异。
 //!
-//! `polygon.json` 的 `spans` 是 `[[x, y_top, y_bottom], …]`，两端**闭区间**（`tools/pack.py:column_spans`）。
-//! 相邻且 y 区间相同的列合并成一个 run，实测把每格 ~40 个 span 压到几个矩形。
+//! `polygon.json` 的 `runs` 是 `[[x, y_top, y_bottom], …]`，两端**闭区间**、一列可多条
+//! （`tools/pack.py:column_runs`）。`alpha_threshold` 由本模块**真读真比**（v1 里 `threshold`
+//! 是写了没人看的谎字段，批3 起阈值由 Rust 反向钉住 pack.py）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 
 use petcore::intent::SURFACE_MARGIN;
 use serde::Deserialize;
+
+use crate::zone::Bands;
 
 /// surface 局部坐标里的一个矩形，整数像素（`wl_region` 的口径）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,42 +41,71 @@ impl CellRect {
     }
 }
 
-/// 一列的 y 覆盖区间（闭区间）。
+/// 一列的一段 y 覆盖区间（闭区间）。v2 起同一列可以有多条，段与段之间至少隔 1 个空行。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Span {
+pub struct Run {
     pub x: u32,
     pub y0: u32,
     pub y1: u32,
 }
 
-/// 把 span 表合并成 run，返回 `(x, y, w, h)`（**格子局部**，`h` 已按闭区间 +1）。
+/// 把 run 表合并成矩形 `(x, y, w, h)`（**格子局部**，`h` 已按闭区间 +1）。
 ///
-/// 输入可以不有序（`pack.py` 是有序的，但这里不依赖它）；同列重复只保留并集范围，
-/// 否则一个畸形 polygon.json 会让 region 出现负宽高。
-pub fn coalesce_spans(spans: &[Span]) -> Vec<(u32, u32, u32, u32)> {
-    if spans.is_empty() {
+/// 输入可以不有序（`pack.py` 是有序的，但这里不依赖它）：
+/// - **列内**只合并重叠或紧邻（`next.y0 <= cur.y1 + 1`）的区间；
+/// - **横向**只并"相邻列且区间列表完全相同"的列（加宽）。
+///
+/// ⚠️ v1 的老语义是"同列取 `(min,max)` 包络并集"——那一步会把真 runs **重新压回包络**，
+/// 正是 9% 假可命中区的成因，2026-11-30 批3 出局（测例
+/// `duplicate_columns_merge_only_when_the_intervals_overlap` 钉着新语义）。
+/// 畸形区间（`y1 < y0`）仍先摆正，否则 `y1 - y0 + 1` 在 debug 下 panic、release 下回绕成
+/// 一个巨高矩形 ⇒ 整列可点、穿透失效。
+pub fn coalesce_runs(runs: &[Run]) -> Vec<(u32, u32, u32, u32)> {
+    if runs.is_empty() {
         return Vec::new();
     }
-    // 同列取并集：BTreeMap 保证按 x 有序且唯一
-    let mut by_x: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
-    for s in spans {
-        // ⚠️ 先把区间摆正：畸形 span（`y1 < y0`）若直接取并集，下面 `y1 - y0 + 1`
-        // 会在 debug 下 panic、release 下回绕成一个巨大高度 ⇒ 整列都可点，穿透失效。
+    // 按列分组（BTreeMap 保证 x 升序），列内摆正 + 排序 + 合并重叠/紧邻
+    let mut by_x: BTreeMap<u32, Vec<(u32, u32)>> = BTreeMap::new();
+    for s in runs {
         let (lo, hi) = (s.y0.min(s.y1), s.y0.max(s.y1));
-        let e = by_x.entry(s.x).or_insert((lo, hi));
-        e.0 = e.0.min(lo);
-        e.1 = e.1.max(hi);
+        by_x.entry(s.x).or_default().push((lo, hi));
     }
-    let mut runs: Vec<(u32, u32, u32, u32)> = Vec::new();
-    for (x, (y0, y1)) in by_x {
-        let h = y1 - y0 + 1;
-        match runs.last_mut() {
-            // 紧邻且 y 区间相同 ⇒ 同一个矩形
-            Some(last) if last.0 + last.2 == x && last.1 == y0 && last.3 == h => last.2 += 1,
-            _ => runs.push((x, y0, 1, h)),
+    let cols = by_x.into_iter().map(|(x, mut iv)| {
+        iv.sort_unstable();
+        let mut merged: Vec<(u32, u32)> = Vec::new();
+        for (lo, hi) in iv {
+            match merged.last_mut() {
+                Some(last) if lo <= last.1 + 1 => last.1 = last.1.max(hi),
+                _ => merged.push((lo, hi)),
+            }
+        }
+        (x, merged)
+    });
+
+    // 横向加宽：相邻列且整个区间列表逐位相同，才把这一组的矩形一起加宽
+    /// 一条横向组记录：(该组第一个矩形在 out 的下标, 矩形条数, 组覆盖到的最后一个 x, 区间表)
+    type Group = (usize, usize, u32, Vec<(u32, u32)>);
+    let mut out: Vec<(u32, u32, u32, u32)> = Vec::new();
+    let mut groups: Vec<Group> = Vec::new();
+    for (x, ivs) in cols {
+        match groups.last_mut() {
+            Some((start, n, last_x, last_ivs)) if *last_x + 1 == x && last_ivs == &ivs => {
+                *last_x = x;
+                for rect in &mut out[*start..*start + *n] {
+                    rect.2 += 1;
+                }
+            }
+            _ => {
+                let start = out.len();
+                for (lo, hi) in &ivs {
+                    out.push((x, *lo, 1, hi - lo + 1));
+                }
+                let n = ivs.len();
+                groups.push((start, n, x, ivs));
+            }
         }
     }
-    runs
+    out
 }
 
 /// run + 边距 → surface 局部矩形，并 clamp 进 `[0, surface_w] × [0, surface_h]`。
@@ -81,12 +113,12 @@ pub fn coalesce_spans(spans: &[Span]) -> Vec<(u32, u32, u32, u32)> {
 /// 越界的 run 会被裁掉而不是报错：`polygon.json` 是烘焙产物，一列超出格子说明上游 bug，
 /// 但穿透区域宁可少一点也不能让 `wl_region` 收到负尺寸（协议层会直接杀连接）。
 pub fn rects_with_margin(
-    spans: &[Span],
+    runs: &[Run],
     margin: i32,
     surface_w: i32,
     surface_h: i32,
 ) -> Vec<CellRect> {
-    coalesce_spans(spans)
+    coalesce_runs(runs)
         .into_iter()
         .filter_map(|(x, y, w, h)| {
             let mut rr = CellRect::new(x as i32 + margin, y as i32 + margin, w as i32, h as i32);
@@ -114,23 +146,57 @@ pub fn rects_with_margin(
         .collect()
 }
 
+/// 剪影矩形 + 边距 → 格内纵向极值（分区尺的输入）。
+///
+/// 从 **clamp 之后的矩形**算：bands 回答的是"实际点得到的范围"，与越界裁掉的像素无关。
+/// 空矩形（全透明格）⇒ `None`，分不出就不分。
+fn bands_of(rects: &[CellRect], margin: i32) -> Option<Bands> {
+    let mut top = i32::MAX;
+    let mut bottom = i32::MIN;
+    for rr in rects {
+        top = top.min(rr.y);
+        bottom = bottom.max(rr.y + rr.h - 1);
+    }
+    if top > bottom {
+        return None;
+    }
+    Some(Bands::new(
+        (top - margin).max(0) as u32,
+        (bottom - margin).max(0) as u32,
+    ))
+}
+
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PolygonFile {
+    // Option + 显式判：缺 `schema` 的 v1 产物要**点名**指路 `--repolygon`，
+    // 而不是让 serde 抛一句没人看得懂的 "missing field"。
+    schema: Option<u32>,
+    alpha_threshold: Option<u32>,
     cell: CellJson,
     frames: Vec<FrameJson>,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CellJson {
     w: u32,
     h: u32,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FrameJson {
     row: u32,
     col: u32,
-    spans: Vec<[u32; 3]>,
+    runs: Vec<[u32; 3]>,
+}
+
+/// 一格：wl_region 矩形（surface 局部）+ 格内剪影纵界（分区用）。
+#[derive(Clone, Debug)]
+struct CellData {
+    rects: Vec<CellRect>,
+    bands: Option<Bands>,
 }
 
 /// 全部格子的穿透矩形，按 `(row, col)` 索引。
@@ -142,22 +208,53 @@ struct FrameJson {
 pub struct Regions {
     pub cell_w: u32,
     pub cell_h: u32,
-    frames: BTreeMap<(u32, u32), Vec<CellRect>>,
+    frames: BTreeMap<(u32, u32), CellData>,
     margin: i32,
     surface_w: i32,
     surface_h: i32,
 }
 
 impl Regions {
-    /// 读 `polygon.json`。`grid_*` 与清单必须一致，否则说明资产不同批产出。
+    /// 读 `polygon.json`（**只认 schema v2**，不留 v1 兼容支路：在册 31 件随批3 一次性
+    /// `pack.py --repolygon` 重打；双读 = 一条永远测不到的支路，它的失效形态正是批3 修的病）。
+    /// `grid_*` 与清单必须一致，否则说明资产不同批产出。
     pub fn load(path: &str, grid_w: u32, grid_h: u32, margin: f32) -> Result<Regions, String> {
         let mut buf = Vec::new();
         std::fs::File::open(path)
             .map_err(|e| format!("读 {path} 失败: {e}"))?
             .read_to_end(&mut buf)
             .map_err(|e| format!("读 {path} 失败: {e}"))?;
-        let file: PolygonFile =
-            serde_json::from_slice(&buf).map_err(|e| format!("解析 {path} 失败: {e}"))?;
+        let dir = std::path::Path::new(path)
+            .parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| ".".into());
+        let file: PolygonFile = serde_json::from_slice(&buf).map_err(|e| {
+            format!(
+                "解析 {path} 失败: {e}（若这是 v1 包络产物 ⇒ 跑 python3 tools/pack.py --repolygon {dir}）"
+            )
+        })?;
+        match file.schema {
+            None => {
+                return Err(format!(
+                    "{path} 没有 schema 字段（= v1 包络产物，列内透明缝会被当成可命中区）⇒ \
+                     跑 python3 tools/pack.py --repolygon {dir} 重出"
+                ));
+            }
+            Some(2) => {}
+            Some(other) => {
+                return Err(format!("{path} 的 schema={other}，本客户端只认 2"));
+            }
+        }
+        match file.alpha_threshold {
+            Some(t) if t == crate::atlas::ALPHA_HIT_THRESHOLD => {}
+            other => {
+                return Err(format!(
+                    "{path} 的 alpha_threshold={other:?} != 运行时 ALPHA_HIT_THRESHOLD={} \
+                     ⇒ 阈值两家必须同数，重打或改常数，不许静默错档",
+                    crate::atlas::ALPHA_HIT_THRESHOLD
+                ));
+            }
+        }
         if file.cell.w != grid_w || file.cell.h != grid_h {
             return Err(format!(
                 "{path} 的 cell {}x{} 与清单 grid {grid_w}x{grid_h} 不一致",
@@ -168,19 +265,20 @@ impl Regions {
         // surface = 格子 + 四边余量（内核 sim.rs:195-201 的口径）
         let surface_w = grid_w as i32 + margin * 2;
         let surface_h = grid_h as i32 + margin * 2;
-        let mut frames: BTreeMap<(u32, u32), Vec<CellRect>> = BTreeMap::new();
+        let mut frames: BTreeMap<(u32, u32), CellData> = BTreeMap::new();
         for f in file.frames {
-            let spans: Vec<Span> = f
-                .spans
+            let runs: Vec<Run> = f
+                .runs
                 .iter()
-                .map(|[x, y0, y1]| Span {
+                .map(|[x, y0, y1]| Run {
                     x: *x,
                     y0: *y0,
                     y1: *y1,
                 })
                 .collect();
-            let rects = rects_with_margin(&spans, margin, surface_w, surface_h);
-            frames.insert((f.row, f.col), rects);
+            let rects = rects_with_margin(&runs, margin, surface_w, surface_h);
+            let bands = bands_of(&rects, margin);
+            frames.insert((f.row, f.col), CellData { rects, bands });
         }
         Ok(Regions {
             cell_w: grid_w,
@@ -192,10 +290,17 @@ impl Regions {
         })
     }
 
-    /// 该格的矩形列表。`None` = 资产里没有这格（调用方退化成整格区域）。
-    /// 全透明帧给的是 `Some(空)`：此时应当**什么都不遮**，即空 region = 完全穿透。
+    /// 该格的矩形列表。`None` = 资产里没有这格（调用方退化成整格区域，**必须点名**，
+    /// 见 [`RegionGaps`]）。全透明帧给的是 `Some(空)`：此时应当**什么都不遮**，
+    /// 即空 region = 完全穿透。
     pub fn rects(&self, row: u32, col: u32) -> Option<&[CellRect]> {
-        self.frames.get(&(row, col)).map(|v| &v[..])
+        self.frames.get(&(row, col)).map(|c| &c.rects[..])
+    }
+
+    /// 该格剪影在**格内坐标**的纵向极值（[`crate::zone::zone_at`] 的输入）。
+    /// 缺格或全透明格 ⇒ `None`（分不出就不分，不许猜）。
+    pub fn bands(&self, row: u32, col: u32) -> Option<Bands> {
+        self.frames.get(&(row, col)).and_then(|c| c.bands)
     }
 
     /// 这些格里第一个**没有条目**的格（按传入顺序）；全部有 ⇒ `None`。
@@ -209,9 +314,11 @@ impl Regions {
     /// 把配件的逐格矩形并到本体上，返回一块新的 `Regions`（`self` 不被改动 ⇒ 无配件路径
     /// 用的还是原来那份，逐位不变）。
     ///
-    /// **为什么"两份列表直接拼接"就是并集**：`wl_region` 只接受矩形，而它的语义就是这些
-    /// 矩形的并（`app.rs::set_input_region` 逐条 `region.add`）。⇒ 不需要先把两边的 span
+    /// **为什么"两份列表直接拼接"就是并集**：`wl_region` 吃的就是矩形的并，而它的语义就是这些
+    /// 矩形的并（`app.rs::set_input_region` 逐条 `region.add`）。⇒ 不需要先把两边的 run
     /// 合成一份再重新裁矩形 —— 那一步各自 `load` 时已经做过，且带各自的边距与 clamp。
+    ///
+    /// `bands` 取两方的 min(top)/max(bottom) = 并集剪影的精确界（分区尺读的是合成后的剪影）。
     ///
     /// 逐格语义（一条：画出来的必须点得到，点不到的必须是透明的）：
     /// - 两边都有这格 ⇒ 本体矩形 ++ 配件矩形。
@@ -233,9 +340,17 @@ impl Regions {
             ));
         }
         let mut frames = self.frames.clone();
-        for (cell, rects) in &acc.frames {
+        for (cell, acc_cell) in &acc.frames {
             match frames.get_mut(cell) {
-                Some(body) => body.extend_from_slice(rects),
+                Some(body) => {
+                    body.rects.extend_from_slice(&acc_cell.rects);
+                    body.bands = match (body.bands, acc_cell.bands) {
+                        (Some(a), Some(b)) => {
+                            Some(Bands::new(a.top.min(b.top), a.bottom.max(b.bottom)))
+                        }
+                        (a, b) => a.or(b),
+                    };
+                }
                 None => {
                     return Err(format!(
                         "配件轮廓里有格 ({},{}) 而本体没有 ⇒ 那一格本来会退化成整格，\
@@ -274,6 +389,29 @@ impl Regions {
     }
 }
 
+/// "缺格退化成整格"这条**沉默降级**的点名器（v1 时代它连一行日志都没有，现场事实第 9 条同族）。
+///
+/// 纯状态壳，无 compositor ⇒ 注入式测例。首次遇到某格返回 `true`（调用方据此打一次告警），
+/// 计数进收尾报表：**屏上"点这里不穿透"必须能从日志里对上号**。
+#[derive(Clone, Debug, Default)]
+pub struct RegionGaps {
+    warned: BTreeSet<(u32, u32)>,
+    pub count: u64,
+}
+
+impl RegionGaps {
+    /// 记一次缺格；**首次**见到该格返回 `true`。
+    pub fn note(&mut self, row: u32, col: u32) -> bool {
+        self.count += 1;
+        self.warned.insert((row, col))
+    }
+
+    /// 被点过名的不同格数。
+    pub fn cells(&self) -> usize {
+        self.warned.len()
+    }
+}
+
 /// 缺省边距：与内核同源。
 pub const DEFAULT_MARGIN: f32 = SURFACE_MARGIN;
 
@@ -281,62 +419,109 @@ pub const DEFAULT_MARGIN: f32 = SURFACE_MARGIN;
 mod tests {
     use super::*;
 
-    fn span(x: u32, y0: u32, y1: u32) -> Span {
-        Span { x, y0, y1 }
+    fn run(x: u32, y0: u32, y1: u32) -> Run {
+        Run { x, y0, y1 }
+    }
+
+    /// v2 文档头（schema + alpha_threshold），测试只改 frames 那一段。
+    fn v2(frames: &str) -> String {
+        format!(
+            "{{\"schema\":2,\"cell\":{{\"w\":96,\"h\":96}},\"alpha_threshold\":{},\"frames\":{frames}}}",
+            crate::atlas::ALPHA_HIT_THRESHOLD
+        )
+    }
+
+    fn load_str(dir_name: &str, body: &str) -> Result<Regions, String> {
+        let dir =
+            std::env::temp_dir().join(format!("opet-region-{dir_name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("polygon.json");
+        std::fs::write(&path, body).unwrap();
+        let r = Regions::load(path.to_str().unwrap(), 96, 96, DEFAULT_MARGIN);
+        let _ = std::fs::remove_dir_all(&dir);
+        r
     }
 
     #[test]
-    fn adjacent_same_span_columns_merge_into_one_run() {
+    fn adjacent_same_run_columns_merge_into_one_rect() {
         // 闭区间 10..20 ⇒ 高 11
-        let runs = coalesce_spans(&[span(3, 10, 20), span(4, 10, 20), span(5, 10, 20)]);
+        let runs = coalesce_runs(&[run(3, 10, 20), run(4, 10, 20), run(5, 10, 20)]);
         assert_eq!(runs, vec![(3, 10, 3, 11)]);
     }
 
     #[test]
     fn differing_y_range_starts_a_new_run() {
-        let runs = coalesce_spans(&[span(0, 5, 9), span(1, 5, 8)]);
+        let runs = coalesce_runs(&[run(0, 5, 9), run(1, 5, 8)]);
         assert_eq!(runs, vec![(0, 5, 1, 5), (1, 5, 1, 4)]);
     }
 
     #[test]
     fn gap_between_columns_breaks_the_run() {
-        let runs = coalesce_spans(&[span(0, 5, 9), span(2, 5, 9)]);
+        let runs = coalesce_runs(&[run(0, 5, 9), run(2, 5, 9)]);
         assert_eq!(runs, vec![(0, 5, 1, 5), (2, 5, 1, 5)]);
     }
 
     #[test]
-    fn unsorted_input_is_sorted_and_duplicated_columns_unioned() {
-        // 乱序 + 同列重复：x=1 的两条并成 6..12，不产生负宽高
-        let runs = coalesce_spans(&[span(1, 8, 12), span(0, 8, 12), span(1, 6, 9)]);
+    fn duplicate_columns_merge_only_when_the_intervals_overlap() {
+        // 乱序 + 同列重复：x=1 的 (8,12) 与 (6,9) 重叠 ⇒ 并成 6..12。
+        // ⚠️ 语义翻向记录：v1 叫 "duplicated_columns_unioned"，那一步取的是 (min,max) 包络
+        // ——正是 9% 假可命中区的成因，2026-11-30 批3 出局；**不重叠**的两条从此各留各的
+        // （见 two_runs_in_one_column_become_two_rects）。
+        let runs = coalesce_runs(&[run(1, 8, 12), run(0, 8, 12), run(1, 6, 9)]);
         assert_eq!(runs, vec![(0, 8, 1, 5), (1, 6, 1, 7)]);
     }
 
     #[test]
-    fn empty_spans_give_no_rects() {
-        assert!(coalesce_spans(&[]).is_empty());
+    fn two_runs_in_one_column_become_two_rects() {
+        // **本批核心判据**：一列两条不相邻的 run（中间隔着透明缝）必须原样给两个矩形。
+        // 包络语义会把它们压成 (5..24)，那一格的缝就"能吃点击"了。
+        let runs = coalesce_runs(&[run(0, 5, 9), run(0, 20, 24)]);
+        assert_eq!(runs, vec![(0, 5, 1, 5), (0, 20, 1, 5)]);
+        // 邻列只有一条时**不许**跨列并包络
+        let two_cols = coalesce_runs(&[run(0, 5, 9), run(0, 20, 24), run(1, 5, 9)]);
+        assert_eq!(two_cols, vec![(0, 5, 1, 5), (0, 20, 1, 5), (1, 5, 1, 5)]);
+    }
+
+    #[test]
+    fn touching_runs_in_one_column_still_merge() {
+        // 紧邻（10 <= 9+1）说明两行都实打实命中，合并不改变命中集合
+        let runs = coalesce_runs(&[run(0, 5, 9), run(0, 10, 14)]);
+        assert_eq!(runs, vec![(0, 5, 1, 10)]);
+    }
+
+    #[test]
+    fn identical_neighbouring_columns_still_widen_the_run() {
+        // 区间列表逐位相同的相邻列 ⇒ 每个区间各自加宽（多段也可以横向并）
+        let runs = coalesce_runs(&[run(0, 5, 9), run(0, 20, 24), run(1, 5, 9), run(1, 20, 24)]);
+        assert_eq!(runs, vec![(0, 5, 2, 5), (0, 20, 2, 5)]);
+    }
+
+    #[test]
+    fn empty_runs_give_no_rects() {
+        assert!(coalesce_runs(&[]).is_empty());
         assert!(rects_with_margin(&[], 16, 128, 128).is_empty());
     }
 
     #[test]
     fn margin_offsets_cell_local_to_surface_local() {
-        let r = rects_with_margin(&[span(0, 0, 0)], 16, 128, 128);
+        let r = rects_with_margin(&[run(0, 0, 0)], 16, 128, 128);
         assert_eq!(r, vec![CellRect::new(16, 16, 1, 1)]);
     }
 
     #[test]
-    fn closed_interval_span_becomes_height_one_longer() {
+    fn closed_interval_run_becomes_height_one_longer() {
         // y0=10,y1=20 闭区间 ⇒ 覆盖 11 行
-        let r = rects_with_margin(&[span(2, 10, 20)], 0, 96, 96);
+        let r = rects_with_margin(&[run(2, 10, 20)], 0, 96, 96);
         assert_eq!(r, vec![CellRect::new(2, 10, 1, 11)]);
     }
 
     #[test]
-    fn reversed_span_is_sorted_instead_of_underflowing() {
+    fn reversed_run_is_sorted_instead_of_underflowing() {
         // 畸形产物 `y1 < y0`：不摆正的话 `y1 - y0 + 1` 在 debug 下 panic、release 下回绕
         // 成一个巨高矩形 ⇒ 整列可点、穿透失效。这里只允许"摆正"。
-        let r = rects_with_margin(&[span(2, 20, 10)], 0, 96, 96);
+        let r = rects_with_margin(&[run(2, 20, 10)], 0, 96, 96);
         assert_eq!(r, vec![CellRect::new(2, 10, 1, 11)]);
-        let mixed = rects_with_margin(&[span(2, 20, 10), span(3, 10, 20)], 0, 96, 96);
+        let mixed = rects_with_margin(&[run(2, 20, 10), run(3, 10, 20)], 0, 96, 96);
         assert_eq!(
             mixed,
             vec![CellRect::new(2, 10, 2, 11)],
@@ -347,68 +532,147 @@ mod tests {
     #[test]
     fn rects_are_clamped_into_surface_and_dropped_if_empty() {
         // 格子 96 + 边距 16 ⇒ surface 128。一列伸到 x=200 必须被裁进 surface 内。
-        let r = rects_with_margin(&[span(200, 0, 50)], 16, 128, 128);
+        let r = rects_with_margin(&[run(200, 0, 50)], 16, 128, 128);
         assert!(
             r.is_empty(),
             "完全在 surface 外的列应被丢弃，不能给 wl_region 负尺寸"
         );
         // y 方向越界 ⇒ 裁短
-        let r = rects_with_margin(&[span(10, 100, 400)], 16, 128, 128);
+        let r = rects_with_margin(&[run(10, 100, 400)], 16, 128, 128);
         assert_eq!(r, vec![CellRect::new(26, 116, 1, 12)]);
     }
 
     #[test]
     fn full_surface_covers_the_whole_surface() {
-        let spans: Vec<Span> = (0..96).map(|x| span(x, 0, 95)).collect();
-        let file = format!(
-            "{{\"cell\":{{\"w\":96,\"h\":96}},\"threshold\":8,\"frames\":[{{\"row\":0,\"col\":0,\"spans\":{}}}]}}",
-            serde_json::to_string(
-                &spans
-                    .iter()
-                    .map(|s| [s.x, s.y0, s.y1])
-                    .collect::<Vec<[u32; 3]>>()
-            )
-            .unwrap()
-        );
-        let dir = std::env::temp_dir().join(format!("opet-region-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("polygon.json");
-        std::fs::write(&path, &file).unwrap();
-        let reg = Regions::load(path.to_str().unwrap(), 96, 96, DEFAULT_MARGIN).unwrap();
+        let runs: Vec<[u32; 3]> = (0..96).map(|x| [x, 0, 95]).collect();
+        let file = v2(&format!(
+            "[{{\"row\":0,\"col\":0,\"runs\":{}}}]",
+            serde_json::to_string(&runs).unwrap()
+        ));
+        let reg = load_str("full", &file).unwrap();
         assert_eq!(reg.frame_count(), 1);
         assert_eq!(reg.surface_size(), (128, 128));
         // 一整列连续的格子被合成一个矩形，且整体加了边距
         assert_eq!(reg.rects(0, 0), Some(&[CellRect::new(16, 16, 96, 96)][..]));
         assert_eq!(reg.rects(9, 9), None, "资产里没有的格要退化成整格");
         assert_eq!(reg.full_surface(), vec![CellRect::new(0, 0, 128, 128)]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn load_rejects_cell_size_mismatch() {
-        let dir = std::env::temp_dir().join(format!("opet-region-bad-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("polygon.json");
-        std::fs::write(
-            &path,
-            r#"{"cell":{"w":128,"h":128},"threshold":8,"frames":[]}"#,
+        let e = load_str(
+            "badcell",
+            &v2(r#"[{"row":0,"col":0,"runs":[[0,0,1]]}]"#)
+                .replace("\"w\":96,\"h\":96", "\"w\":128,\"h\":128"),
         )
-        .unwrap();
-        let e = Regions::load(path.to_str().unwrap(), 96, 96, 16.0).unwrap_err();
+        .unwrap_err();
         assert!(e.contains("不一致"), "{e}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 一条帧记录 = 格键 + 它的矩形集合（`Option` 的两种形状见 [`made_of`]）。
+    #[test]
+    fn schema_v1_is_refused_by_name() {
+        // v1 文档（无 schema、spans 键）⇒ 拒绝且指路 --repolygon
+        let e = load_str(
+            "v1",
+            r#"{"cell":{"w":96,"h":96},"threshold":8,"frames":[{"row":0,"col":0,"spans":[[0,0,1]]}]}"#,
+        )
+        .unwrap_err();
+        assert!(e.contains("schema") && e.contains("--repolygon"), "{e}");
+        // 认得下别的版本号也要点名（不许静默按 v2 读）
+        let e = load_str("v3", &v2("[]").replace("\"schema\":2", "\"schema\":3")).unwrap_err();
+        assert!(e.contains("schema=3"), "{e}");
+    }
+
+    #[test]
+    fn unknown_field_is_refused() {
+        // deny_unknown_fields：多一个键 = 第二个事实源想进产物，拒（Petdex 第三方口径同钉）。
+        let e = load_str(
+            "unknown",
+            &v2("[{\"row\":0,\"col\":0,\"runs\":[[0,0,1]],\"extra\":1}]"),
+        )
+        .unwrap_err();
+        assert!(e.contains("extra"), "{e}");
+        let e = load_str(
+            "unknown_top",
+            &v2("[]").replace("\"schema\":2,", "\"schema\":2,\"future\":true,"),
+        )
+        .unwrap_err();
+        assert!(e.contains("future"), "{e}");
+    }
+
+    #[test]
+    fn threshold_mismatch_is_refused() {
+        // 阈值自此由 Rust 反向钉住 pack.py（v1 的 `threshold` 是写了没人看的谎字段）。
+        let e = load_str(
+            "thresh",
+            &v2("[]").replace("\"alpha_threshold\":8", "\"alpha_threshold\":9"),
+        )
+        .unwrap_err();
+        assert!(e.contains("alpha_threshold"), "{e}");
+        let e = load_str("thresh0", &v2("[]").replace("\"alpha_threshold\":8,", "")).unwrap_err();
+        assert!(e.contains("alpha_threshold"), "{e}");
+    }
+
+    #[test]
+    fn bands_are_the_cell_local_silhouette_extent() {
+        let runs = "[[4,10,20],[4,30,40],[9,12,15]]";
+        let reg = load_str(
+            "bands",
+            &v2(&format!("[{{\"row\":0,\"col\":0,\"runs\":{runs}}}]")),
+        )
+        .unwrap();
+        // 格内坐标（边距 SURFACE_MARGIN=16 已从 surface 局部折回去）
+        assert_eq!(
+            reg.bands(0, 0),
+            Some(Bands::new(10, 40)),
+            "bands = 剪影（含缝）的纵向极值"
+        );
+        assert_eq!(reg.bands(9, 9), None, "缺格给 None，不许猜");
+        // 全透明格：有条目、无矩形 ⇒ 无 bands
+        let reg = load_str("bands0", &v2("[{\"row\":0,\"col\":0,\"runs\":[]}]")).unwrap();
+        assert_eq!(reg.rects(0, 0), Some(&[][..]));
+        assert_eq!(reg.bands(0, 0), None);
+    }
+
+    #[test]
+    fn merged_bands_are_the_union() {
+        let body = load_str("mb", &v2("[{\"row\":0,\"col\":0,\"runs\":[[4,30,40]]}]")).unwrap();
+        let acc = load_str("ma", &v2("[{\"row\":0,\"col\":0,\"runs\":[[4,10,20]]}]")).unwrap();
+        let m = body.merged_with(&acc).expect("同几何要能并");
+        assert_eq!(m.bands(0, 0), Some(Bands::new(10, 40)), "并集剪影的精确界");
+        // 配件全透明（有格无矩形）⇒ 本体 bands 原样
+        let acc0 = load_str("ma0", &v2("[{\"row\":0,\"col\":0,\"runs\":[]}]")).unwrap();
+        let m = body.merged_with(&acc0).unwrap();
+        assert_eq!(m.bands(0, 0), Some(Bands::new(30, 40)));
+    }
+
+    #[test]
+    fn region_gaps_names_a_missing_cell_only_once() {
+        let mut g = RegionGaps::default();
+        assert!(g.note(7, 3), "首次点名");
+        assert!(!g.note(7, 3), "同格第二次不重复点名");
+        assert!(g.note(7, 4), "换格再点名");
+        assert_eq!(g.count, 3, "次数要全记（报表口径 = 次数/格数）");
+        assert_eq!(g.cells(), 2);
+    }
+
+    /// 一条帧记录 = 格键 + 它的矩形集合 + 剪影界（`Option` 的两种形状见 [`made_of`]）。
     type Frame = ((u32, u32), Option<Vec<CellRect>>);
 
     /// 直接造 `Regions`（不经过文件）。`None` = 这份资产里**没有**那一格的条目，
     /// `Some(vec![])` = 有条目但那一格全透明 —— 两者在并集里走向完全不同，必须分得开。
+    /// bands 与 `load` 同式（从矩形反推），不留第二条算法。
     fn made_of(entries: &[Frame]) -> Regions {
         let mut frames = BTreeMap::new();
         for (cell, rects) in entries {
             if let Some(r) = rects {
-                frames.insert(*cell, r.clone());
+                frames.insert(
+                    *cell,
+                    CellData {
+                        rects: r.clone(),
+                        bands: bands_of(r, 16),
+                    },
+                );
             }
         }
         Regions {
@@ -427,7 +691,7 @@ mod tests {
 
     #[test]
     fn merging_concatenates_both_silhouettes_per_cell() {
-        // `wl_region` 吃的就是矩形的并 ⇒ 拼接两份列表 == 两块剪影的并，不必重新合 span。
+        // `wl_region` 吃的就是矩形的并 ⇒ 拼接两份列表 == 两块剪影的并，不必重新合 run。
         let body = made_of(&[((0, 0), Some(vec![r(16, 16, 40, 60)]))]);
         let acc = made_of(&[((0, 0), Some(vec![r(30, 4, 36, 12)]))]);
         let m = body.merged_with(&acc).expect("同几何要能并");

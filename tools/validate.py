@@ -67,6 +67,130 @@ def measure_rss_mb(sheet_paths):
     return int(out.stdout.split()[0]) / 1024.0, None
 
 
+def true_runs(block):
+    """一格的**真 runs** 表：逐列不透明 y 段 `[x, y0, y1]`，按 (x, y0) 升序。
+
+    与 `pack.py column_runs` 同一把尺（`> ALPHA_THRESHOLD`、断段条件 `diff > 1`），
+    所以它是 polygon 第④检"盘上证人"的另一半：JSON 说的段必须能从像素里原样数回来。
+    """
+    hit = block > ALPHA_THRESHOLD
+    runs = []
+    for x in range(hit.shape[1]):
+        ys = np.nonzero(hit[:, x])[0]
+        if ys.size == 0:
+            continue
+        breaks = np.nonzero(np.diff(ys) > 1)[0]
+        starts = np.concatenate(([0], breaks + 1))
+        ends = np.concatenate((breaks, [ys.size - 1]))
+        for s, e in zip(starts, ends):
+            runs.append([x, int(ys[s]), int(ys[e])])
+    return runs
+
+
+def check_polygon(rep, d, w, h, rows, cols, cell_block):
+    """polygon.json 六检（批3，DESIGN §6.1.26 ㉑）：本体与配件**共用**这一份。
+
+    ⚠️ 老"同空同满"检（比较 `len(spans)>0` 与覆盖率>0）在第④检里以逐列逐段的强形式
+    存在，弱形式随 v1 一起退役。`alpha_threshold` 从"写了没人读的谎字段"变成第①检的
+    硬对比项：它和 Rust 侧 `atlas::ALPHA_HIT_THRESHOLD` 不同值 = 两家可点区不是一个东西。
+    """
+    poly_path = os.path.join(d, "polygon.json")
+    if not os.path.exists(poly_path):
+        rep.add("polygon.json 存在", "缺失", "必须存在（schema v2）", False)
+        return
+    poly = load_json(poly_path)
+    frames = poly.get("frames", [])
+    expected = rows * cols
+
+    # ① 版本三件套：schema / alpha_threshold / 键名 runs（v1 残留 = 指路 --repolygon）
+    v_probs = []
+    if poly.get("schema") != 2:
+        v_probs.append("schema=%s" % poly.get("schema", "(缺)"))
+    if "spans" in poly or any("spans" in e for e in frames):
+        v_probs.append("还有 spans 键（v1 包络字段名）")
+    elif frames and any("runs" not in e for e in frames):
+        v_probs.append("有帧缺 runs 键")
+    if poly.get("alpha_threshold") != ALPHA_THRESHOLD:
+        v_probs.append("alpha_threshold=%s ≠ %d" % (poly.get("alpha_threshold", "(缺)"), ALPHA_THRESHOLD))
+    rep.add(
+        "polygon schema v2 / 阈值同源",
+        "schema=%s threshold=%s" % (poly.get("schema", "(缺)"), poly.get("alpha_threshold", "(缺)")),
+        "schema==2 且 alpha_threshold==%d 且键名 runs" % ALPHA_THRESHOLD,
+        not v_probs,
+        "; ".join(v_probs) + (" ⇒ 跑 python3 tools/pack.py --repolygon %s" % d if v_probs else ""),
+    )
+
+    # ② 格数（重复 (row,col) 先抓：dict 会把它静默吃掉，格数就永远"对"）
+    keys = [(e.get("row"), e.get("col")) for e in frames]
+    dups = sorted({k for k in keys if keys.count(k) > 1})
+    rep.add(
+        "polygon 格数",
+        "%d / %d%s" % (len(set(keys)), expected, "（重复 %d）" % len(dups) if dups else ""),
+        "== %d 且无重复" % expected,
+        len(set(keys)) == expected and not dups,
+        str(dups[:3]),
+    )
+
+    # ③ 界内 + 逐列有序不重叠不相邻（紧邻该在 pack 侧已合并 ⇒ 红 = 打包器又退化成并集）
+    bad_bounds, bad_order = [], []
+    for e in frames:
+        runs = [list(map(int, r)) for r in e.get("runs", [])]
+        if any(x < 0 or x >= w or y0 < 0 or y1 >= h or y0 > y1 for x, y0, y1 in runs):
+            bad_bounds.append((e.get("row"), e.get("col")))
+            continue
+        if runs != sorted(runs):
+            bad_order.append((e.get("row"), e.get("col"), "未按 (x,y0) 排序"))
+            continue
+        by_col = {}
+        for x, y0, y1 in runs:
+            by_col.setdefault(x, []).append((y0, y1))
+        for x, segs in sorted(by_col.items()):
+            for (a0, a1), (b0, _) in zip(segs, segs[1:]):
+                if b0 <= a1 + 1:
+                    bad_order.append((e.get("row"), e.get("col"), "x=%d 段 %s/%s 重叠或紧邻" % (x, (a0, a1), (b0, _))))
+    rep.add("polygon 越界", "%d 格" % len(bad_bounds), "0 格", not bad_bounds, str(bad_bounds[:3]))
+    rep.add("polygon runs 有序不重叠", "%d 处" % len(bad_order), "0 处", not bad_order, str(bad_order[:3]))
+
+    # ④ 与像素逐列一致（盘上证人）：JSON 的段集合 == 从 sheet alpha 现数的段集合
+    drift = []
+    run_total = 0
+    hit_px = 0
+    env_px = 0
+    for e in frames:
+        r, c = e.get("row"), e.get("col")
+        if r is None or c is None or r >= rows or c >= cols:
+            drift.append("(%s,%s) 非法格号" % (r, c))
+            continue
+        json_runs = [list(map(int, x)) for x in e.get("runs", [])]
+        real = true_runs(cell_block(r, c))
+        run_total += len(real)
+        for x, y0, y1 in real:
+            hit_px += y1 - y0 + 1
+        by_col = {}
+        for x, y0, y1 in real:
+            by_col.setdefault(x, []).append((y0, y1))
+        env_px += sum(segs[-1][1] - segs[0][0] + 1 for segs in by_col.values())
+        if json_runs != real:
+            drift.append("(%d,%d) json %d 段 vs 像素 %d 段" % (r, c, len(json_runs), len(real)))
+    rep.add(
+        "polygon 逐列 runs 与像素一致",
+        "%d 处不一致" % len(drift),
+        "0 处",
+        not drift,
+        "老「同空同满」的强形式（弱形式随 v1 退役）" + ("；例: " + "; ".join(drift[:3]) if drift else ""),
+    )
+
+    # ⑤ 报数（信息行）：run 数新口径 + 包络失真率（证明确实存在被 v1 吃掉的透明缝）
+    distort = 100.0 * (1.0 - float(hit_px) / env_px) if env_px else 0.0
+    rep.add(
+        "polygon 报数",
+        "%d 格 / %d runs / 包络失真 %.1f%%" % (len(frames), run_total, distort),
+        "信息行（恒绿）",
+        True,
+        "失真率 = 包络面积里透明像素的占比（v1 把它们全算成可命中）",
+    )
+
+
 def validate_accessory(d):
     """配件产物的**单文件自洽**检查（2026-11-29 解锁批新增，DESIGN §6.1.26 ⑰）。
 
@@ -131,6 +255,14 @@ def validate_accessory(d):
             iw == cols * w and ih == rows * h,
             "单张产物：清单数与文件必须逐项对得上（分段只属于本体）",
         )
+        # polygon 六检（批3：配件从此有仪器，与本体共用同一份 check_polygon）
+        if iw == cols * w and ih == rows * h:
+            arr = np.asarray(Image.open(path).convert("RGBA"))
+
+            def acc_cell_block(row, col, _arr=arr):
+                return _arr[row * h : (row + 1) * h, col * w : (col + 1) * w, 3]
+
+            check_polygon(rep, d, w, h, rows, cols, acc_cell_block)
     else:
         rep.add(
             "sheet 存在且像素尺寸对得上清单",
@@ -377,25 +509,8 @@ def main():
             "同朝向跨帧；同帧跨朝向极差 %s 是俯视投影差，不算抖动" % dict(sorted(face_spread.items())),
         )
 
-    # polygon.json
-    poly_path = os.path.join(d, "polygon.json")
-    if os.path.exists(poly_path):
-        poly = load_json(poly_path)
-        cells = {(e["row"], e["col"]): e["spans"] for e in poly["frames"]}
-        expected = rows * cols
-        bad_bounds = [
-            (r, c)
-            for (r, c), spans in cells.items()
-            if any(x < 0 or x >= w or y0 < 0 or y1 >= h or y0 > y1 for x, y0, y1 in spans)
-        ]
-        mismatch = [
-            (r, c) for (r, c), sp in cells.items() if (len(sp) > 0) != (coverage.get((r, c), 0.0) > 0.0)
-        ]
-        rep.add("polygon 格数", "%d / %d" % (len(cells), expected), "== %d" % expected, len(cells) == expected)
-        rep.add("polygon 越界", "%d 处" % len(bad_bounds), "0 处", not bad_bounds, str(bad_bounds[:3]))
-        rep.add("polygon 与 alpha 同空同满", "%d 处不一致" % len(mismatch), "0 处", not mismatch, str(mismatch[:3]))
-    else:
-        rep.add("polygon.json 存在", "缺失", "必须存在", False)
+    # polygon.json（批3 起六检走本体/配件共用的那一份，见 check_polygon）
+    check_polygon(rep, d, w, h, rows, cols, cell_block)
 
     # 15. sounds.json 引用检查（有则验，无 = 静默通过）。
     sounds_path = os.path.join(d, "sounds.json")

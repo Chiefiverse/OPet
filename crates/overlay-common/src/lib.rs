@@ -31,11 +31,16 @@
 //! - [`accounting`] —— **每个平台都用**，用的是同一份的**同一组恒等式**。那句
 //!   `核对: 五档合计 N vs tick M` 是跨平台唯一可比的省电读数；两家各写一份 `Counters`
 //!   的话，两边报的数不再是同一件事，而且没有任何东西会为此变红。
-//! - [`region`] —— **目前只有 Wayland 侧用**。`wl_region` 只接受矩形（协议限制，不是偏好），
-//!   所以精确轮廓必须在客户端从 `pack.py` 产的 span 表还原成矩形列表。Windows 侧不需要它：
-//!   穿透靠 `WM_NCHITTEST` 当场读**刚交出去那块 buffer 的 alpha 字节**，读的是屏上像素本身，
-//!   而 `polygon.json` 是那份像素的预计算近似（同一阈值 `atlas::ALPHA_HIT_THRESHOLD`）。
+//! - [`region`] —— **矩形这一侧只有 Wayland 用**。`wl_region` 只接受矩形（协议限制，不是偏好），
+//!   所以精确轮廓必须在客户端从 `pack.py` 产的 runs 表（schema v2，**逐列多条闭区间**）还原成
+//!   矩形列表。Windows 侧不需要它：穿透靠 `WM_NCHITTEST` 当场读**刚交出去那块 buffer 的
+//!   alpha 字节**，读的是屏上像素本身（同一阈值 `atlas::ALPHA_HIT_THRESHOLD`，且 `load` 会拿
+//!   `polygon.json` 的 `alpha_threshold` 反向钉住它）。v2 之前 polygon 是那份像素的**包络近似**
+//!   （列内透明缝吃点击）；v2 起它是精确形状，两家在分区上共用 [`zone`] 那一把尺。
 //!   留着它是因为另一个消费者真的需要它，不是为了"看起来对称"。
+//! - [`zone`] —— **两家都用**的分区尺（批3）：格内坐标 → 头/身/四肢。像素只回答"剪影从哪到
+//!   哪"（Wayland 走 runs 表、Windows 走 alpha 列扫），部位语义是这里的三个整数常数 ⇒
+//!   挠痒痒那类互动将来只有一个裁决处。测例 `both_rulers_agree_on_the_same_cell` 钉两家同判。
 //! - [`ui`] —— 2026-11-22（M5 第二批拍板③）起是**菜单/卡面/面板/词表/文字**的唯一实现，
 //!   六个模块自 `overlay-wayland` 整搬而来，搬的判据 = 它们头部自带的"零 wayland 类型"约束
 //!   与实测依赖面（只有 `petcore` + `ab_glyph`）。`overlay-wayland` 与 `overlay-win32`
@@ -53,6 +58,7 @@ pub mod audio;
 pub mod dress;
 pub mod region;
 pub mod ui;
+pub mod zone;
 
 /// 再导出：搬进来的六个模块内部互引全走 `crate::menu::…` 这类**根路径**，把它们钉在 crate
 /// 根就等于**一个引用都不用改**（与 [`atlas`]/[`region`] 上提时 wayland 侧的同款手法是一对

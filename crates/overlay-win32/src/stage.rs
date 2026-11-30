@@ -7,14 +7,17 @@
 //!
 //! ## 为什么 Windows 读像素、Wayland 读 `polygon.json`，而这不是两个事实源
 //!
-//! `overlay_common::region` 那份矩形是 `tools/pack.py` 在**烘焙那一刻**从 alpha 算出来的
-//! 预计算近似（`column_spans`，`tools/pack.py:109`），Wayland 用它是因为 `wl_region` 只收矩形。
-//! Win32 的 `WM_NCHITTEST` 是逐点同步回答的，那就直接读**刚交出去的那份像素**本身。
-//! 阈值同源 = [`ALPHA_HIT_THRESHOLD`]，比较式同形（`>` 而不是 `>=`）。
+//! `overlay_common::region` 那份矩形是 `tools/pack.py` 在**烘焙那一刻**从 sheet alpha 现算的
+//! 逐列 runs（v2 起是**精确剪影**，不再是包络近似；见 §6.1.26 ㉑），Wayland 用它是因为
+//! `wl_region` 只收矩形。Win32 的 `WM_NCHITTEST` 是逐点同步回答的，那就直接读**刚交出去的
+//! 那份像素**本身。阈值同源 = [`ALPHA_HIT_THRESHOLD`]，比较式同形（`>` 而不是 `>=`），
+//! 而且 polygon.json 自带的 `alpha_threshold` 会被 Wayland 读侧反向钉住它。
 //! 把矩形近似搬到 Windows 上才会造出两个事实源：分叉的形态是屏上剪影与可点区域不一致，
-//! 而那**只有手会摸出来**。
+//! 而那**只有手会摸出来**。分区（[`overlay_common::zone`]）两家共用同一把纯函数尺，
+//! Windows 这一侧的答案来自 [`Stage::bands`] 的合成后列扫 ⇒ 天然含叠好的配件剪影。
 
 use overlay_common::atlas::{ALPHA_HIT_THRESHOLD, Atlas, AtlasSet};
+use overlay_common::zone::{Bands, Zone, zone_at};
 use petcore::assets::{AccessoryManifest, Manifest};
 use petcore::behavior::AssetKey;
 
@@ -27,6 +30,10 @@ use crate::layout::Frame;
 pub struct Stage {
     px: Vec<u8>,
     frame: Frame,
+    /// 当前帧的格内剪影纵界（**格内物理坐标**，margin 之外不算），paint 时随像素一起现算。
+    /// `Option` 的 `None` = 这一帧没有可命中像素（空帧/失败帧），不是"还没算"——
+    /// 每次 paint 路径都重写它，没有陈旧值可达（缓存失效点 = 写入点，同 §不变量立在写入点）。
+    bands: Option<Bands>,
 }
 
 /// 一件**穿着中**的配件：清单（回答"这一档状态烘过像素吗"）+ 图集（供像素）。
@@ -50,6 +57,7 @@ impl Stage {
         Self {
             px: vec![0u8; frame.buffer_bytes()],
             frame,
+            bands: None,
         }
     }
 
@@ -61,6 +69,7 @@ impl Stage {
     pub fn resize(&mut self, frame: Frame) {
         self.frame = frame;
         self.px = vec![0u8; frame.buffer_bytes()];
+        self.bands = None;
     }
 
     pub fn frame(&self) -> Frame {
@@ -108,8 +117,22 @@ impl Stage {
     /// "它归第几张 sheet"只能由 [`Manifest::locate`] 现算，而那个换算只在
     /// [`AtlasSet::blit`] 里发生一次。少带清单 = 客户端自己猜段号，症状是身上混两批像素且
     /// 一错都不报。配件仍是单张（[`Worn`] 那段说明）。
-    #[allow(clippy::too_many_arguments)]
     pub fn paint_composited(
+        &mut self,
+        body: (&AtlasSet, &Manifest),
+        worn: Option<&Worn>,
+        cell: (u32, u32),
+        key: AssetKey,
+    ) -> Result<(), String> {
+        let outcome = self.paint_composited_inner(body, worn, cell, key);
+        // 缓存失效点 = 唯一的像素写入点：两条 paint 路径都覆盖 `px` 全体，
+        // 失败支路缓冲也是确定的（清零 / 半帧），扫出来就是"这块 buffer 现在的样子"。
+        self.bands = Self::scan_bands(&self.px, &self.frame);
+        outcome
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_composited_inner(
         &mut self,
         body: (&AtlasSet, &Manifest),
         worn: Option<&Worn>,
@@ -172,6 +195,7 @@ impl Stage {
                 }
             }
         }
+        self.bands = Self::scan_bands(&self.px, &self.frame);
     }
 
     /// 窗口物理像素 → 该点 alpha；越界给 `None`（**不许** `as usize` 直接把负数当索引）。
@@ -201,6 +225,58 @@ impl Stage {
     pub fn hit(&self, x: i32, y: i32) -> bool {
         self.alpha_at(x, y)
             .is_some_and(|a| a > ALPHA_HIT_THRESHOLD as u8)
+    }
+
+    /// 格区内 alpha 极值扫（批3，分区尺的 Windows 半边）：与 [`Self::hit`] **同一把阈值尺**
+    /// （`>`、读 index 3、`get` 不越界），坐标是**格内**的（margin 那圈不参与）。
+    /// 一次 = 每帧一遍 pw×ph 的字节扫（192 档 ≈ 37 K 次 `get`），与 blit 同量级的零头；
+    /// 结果缓存在 [`Self::bands`]，失效点 = 两条 paint 路径与 `resize`。
+    fn scan_bands(px: &[u8], frame: &Frame) -> Option<Bands> {
+        let (pw, ph) = frame.cell_phys();
+        let stride = frame.stride();
+        let off = frame.cell_offset_bytes();
+        let mut top = 0u32;
+        let mut bottom = 0u32;
+        let mut found = false;
+        for y in 0..ph {
+            let base = off + (y as usize) * stride;
+            if px.get(base + 3..base + pw as usize * 4 + 4).is_none() {
+                continue; // 缓冲比 frame 小（只可能 frame/px 失步）⇒ 那些行当没有
+            }
+            let row_hit =
+                (0..pw).any(|x| px[base + (x as usize) * 4 + 3] > ALPHA_HIT_THRESHOLD as u8);
+            if row_hit {
+                if !found {
+                    top = y as u32;
+                    found = true;
+                }
+                bottom = y as u32;
+            }
+        }
+        found.then(|| Bands::new(top, bottom))
+    }
+
+    /// 当前帧的格内剪影纵界；整帧无可命中像素 ⇒ `None`。
+    pub fn bands(&self) -> Option<Bands> {
+        self.bands
+    }
+
+    /// 分区查询（批3 只开**查询口**，挠痒痒的裁决归内容批）：窗口物理坐标进
+    /// （与 `WM_NCHITTEST` 同一套坐标），[`Zone`] 出。
+    ///
+    /// 口径与 Wayland 的 `App::zone_at_cell` 逐字同尺（`overlay_common::zone`）：
+    /// `Off` 的唯一来源 = 该点透明；命中而 `bands == None` 结构上不可达
+    /// （同一块缓冲同一把阈值），真到了那里给 `Indeterminate` 而不是猜。
+    pub fn zone(&self, x: i32, y: i32) -> Zone {
+        let Some(bands) = self.bands else {
+            return if self.hit(x, y) {
+                Zone::Indeterminate
+            } else {
+                Zone::Off
+            };
+        };
+        let local_y = y - self.frame.margin_phys();
+        zone_at(self.hit(x, y), bands, local_y.max(0) as u32)
     }
 }
 
@@ -1190,6 +1266,133 @@ mod tests {
             px_at(&f, s.bytes(), 0, 0),
             [0, 0, 255, 255],
             "idle 帧帽子没盖住本体 ⇒ covers 判据整个没生效，上面那条 dance 是假绿"
+        );
+    }
+
+    // ── ⑦ 分区（批3）：bands 列扫 + zone 查询口 ──────────────────────────────
+
+    /// 分区测例专用大图集（`fixture::CELL = 4` 装不下 band ≥ 6 的三段）。
+    /// 8 列 × 1 行，格 8×24 ⇒ band = 24：Head 3y<24、Limb 3y≥48。
+    const ZW: u32 = 8;
+    const ZH: u32 = 24;
+
+    /// 列 0 的剪影像素（走真 encode+load，不开构造后门）。`with_head` 决定上半截在不在。
+    /// 形状刻意带**两种缝**：颈缝 6..7 整行空、腿中缝 x=4（16..23 空）
+    /// —— 都是 v1 包络会吃掉点击的部位。
+    fn zone_rgba(with_head: bool) -> Vec<u8> {
+        let w = (SHEET_COLS * ZW) as usize;
+        let h = ZH as usize;
+        let mut rgba = vec![0u8; w * h * 4];
+        for y in 0..ZH {
+            for x in 0..ZW {
+                let head = with_head && y < 6 && (2..6).contains(&x);
+                let torso = (8..16).contains(&y) && (1..7).contains(&x);
+                let leg = y >= 16 && ((1..4).contains(&x) || (5..7).contains(&x));
+                if head || torso || leg {
+                    let i = (y as usize * w + x as usize) * 4;
+                    rgba[i..i + 4].copy_from_slice(&[10, 20, 30, 255]);
+                }
+            }
+        }
+        rgba
+    }
+
+    fn zone_manifest(name: &str) -> Manifest {
+        Manifest::parse(&format!(
+            r#"{{"format":2,"slug":"zone","sheet":"{name}","grid":{{"cols":{SHEET_COLS},"rows":1,"w":{ZW},"h":{ZH}}},"states":{{"idle":{{"rows":[0],"fps":8,"loop":true}}}},"anchor":{{"feet":[4,23]}}}}"#,
+        ))
+        .expect("分区夹具清单该合法")
+    }
+
+    /// 像素表 → 单张本体集合（与 `set_in` 同路，只是格尺寸换成 8×24）。
+    fn zone_set(dir: &std::path::Path, name: &str, rgba: &[u8]) -> (AtlasSet, Manifest) {
+        let m = zone_manifest(name);
+        let webp =
+            overlay_common::atlas::encode_lossless_rgba(rgba, SHEET_COLS * ZW, ZH).expect("encode");
+        std::fs::write(dir.join(name), webp).expect("write");
+        (AtlasSet::load(dir, &m).expect("load"), m)
+    }
+
+    /// **分区查询口的链路判据**：bands 从合成后 alpha 现扫（含叠上的配件 ⇒ 见下一条），
+    /// 缝里的点必须 `Off`（v1 包络时代答"在身上"，那正是本批修的病），三段判词按
+    /// `overlay_common::zone` 的整数比点名。margin 那圈与越界同样 `Off`，不许 panic。
+    #[test]
+    fn the_stage_answers_the_zone_from_the_composited_alpha() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let (set, m) = zone_set(dir.path(), "zone.webp", &zone_rgba(true));
+        let f = Frame::new(1.0, ZW, ZH).expect("1.0 合法");
+        let mut s = Stage::new(f);
+        s.paint((&set, &m), 0, 0).expect("paint");
+        let mg = f.margin_phys();
+        let z = |x: i32, y: i32| s.zone(mg + x, mg + y);
+
+        assert_eq!(s.bands(), Some(Bands::new(0, ZH - 1)));
+        assert_eq!(z(3, 2), Zone::Head, "头 blob");
+        assert_eq!(
+            z(3, 6),
+            Zone::Off,
+            "颈缝整行透明还判在身上 ⇒ bands/hit 读的不是同一块 buffer"
+        );
+        assert_eq!(z(3, 8), Zone::Torso);
+        assert_eq!(z(2, 20), Zone::Limb);
+        assert_eq!(z(4, 20), Zone::Off, "两腿之间的列缝必须穿透");
+        assert_eq!(z(7, 12), Zone::Off, "本格 x=7 无像素");
+        // 越界与 margin：查询口沿用 hit 的边界口径，不 panic、不绕回。
+        assert_eq!(s.zone(0, 0), Zone::Off);
+        assert_eq!(s.zone(-1, -1), Zone::Off);
+        let (w, h) = f.surface_phys();
+        assert_eq!(s.zone(w, h), Zone::Off);
+    }
+
+    /// **bands 是合成后的事实**：本体没有上半截时剪影界只到身（8..23），点上帽子
+    /// 纵界扩到 0..23 ⇒ 同一个 y 的判词从 `Head`（无头时"上 1/3"落在脖子上）翻成
+    /// `Torso`、帽子上翻成 `Head`。这条钉的是"分区读屏上像素本身"与 `hit_follows_the_composite`
+    /// 同一族的口径：配件改像素，就必须同步改分区。
+    #[test]
+    fn the_accessory_extends_the_bands_and_the_zone() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let (set, m) = zone_set(dir.path(), "headless.webp", &zone_rgba(false));
+        let f = Frame::new(1.0, ZW, ZH).expect("1.0 合法");
+
+        // 无头本体：band = 16（8..23），y=8 落上 1/3 ⇒ 按约定是 Head。
+        let mut s = Stage::new(f);
+        s.paint((&set, &m), 0, 0).expect("paint");
+        assert_eq!(s.bands(), Some(Bands::new(8, ZH - 1)));
+        let mg = f.margin_phys();
+        assert_eq!(s.zone(mg + 3, mg + 8), Zone::Head);
+        assert_eq!(
+            s.zone(mg + 3, mg + 2),
+            Zone::Off,
+            "前提：没帽子时头顶是空的"
+        );
+
+        // 帽子 = 不透明绿块 0..5 x∈[2,6)，走真 Atlas::load（配件仍是单张）。
+        let mut hat = vec![0u8; (SHEET_COLS * ZW * ZH * 4) as usize];
+        let w = (SHEET_COLS * ZW) as usize;
+        for y in 0..6u32 {
+            for x in 2..6u32 {
+                let i = (y as usize * w + x as usize) * 4;
+                hat[i..i + 4].copy_from_slice(&[0, 255, 0, 255]);
+            }
+        }
+        let hat_path = dir.path().join("hat.webp");
+        std::fs::write(
+            &hat_path,
+            overlay_common::atlas::encode_lossless_rgba(&hat, SHEET_COLS * ZW, ZH).expect("encode"),
+        )
+        .expect("write");
+        let atlas =
+            Atlas::load(hat_path.to_str().expect("UTF-8"), SHEET_COLS, 1, ZW, ZH).expect("load");
+        let acc = worn_with(atlas, &["idle"]);
+        s.paint_composited((&set, &m), Some(&acc), (0, 0), AssetKey::Idle)
+            .expect("idle 该叠上");
+
+        assert_eq!(s.bands(), Some(Bands::new(0, ZH - 1)), "帽子没扩剪影界");
+        assert_eq!(s.zone(mg + 3, mg + 2), Zone::Head, "帽子上该命中且是上 1/3");
+        assert_eq!(
+            s.zone(mg + 3, mg + 8),
+            Zone::Torso,
+            "band 从 16 变 24 后同一颗 y=8 的判词必须跟着翻（分区读的是合成后的界）"
         );
     }
 }
