@@ -965,6 +965,30 @@ mod tests {
             "段形不同那一臂必须自带「峰值两只本体」那一行 ⇒ 它是那条合法例外唯一的读数"
         );
 
+        // ⑨″ **换本体 = 换歌单**（2026-12-01，与 Wayland `⑥′` 同族同两条 needle）。本平台更极端：
+        //    `App` 整个在 `#[cfg(windows)]` 里 ⇒ 宿主连一条构造测都写不出，运行期换本体切不切歌
+        //    在盘上没有任何读得出它的行为测例 ⇒ 这条 textual 是唯一防线。
+        //    · `AudioPlayer::new(` 从 1 翻 **2**（startup 字段 `audio:` + swap_body 重建）；删回去掉到 1
+        //      ⇒ 红。走启动同一个构造路径 = 唯一尺（新包没 sounds.json ⇒ None ⇒ 静音且面板行消失）。
+        assert_eq!(
+            code.matches("AudioPlayer::new(").count(),
+            2,
+            "`AudioPlayer::new` 只许两个落点：`startup` 建启动那一只 + `swap_body` 换本体重建（换歌单）\
+             ⇒ 掉回 1 = 换本体不切歌的老洞回来了（实际 {} 处）",
+            code.matches("AudioPlayer::new(").count()
+        );
+        assert_eq!(
+            code.matches("self.audio = ").count(),
+            1,
+            "`self.audio` 的重指派只许 `swap_body` 那一处（启动是字段初始化 `audio:`，不写 `self.audio =`）\
+             ⇒ 第二处 = 有人在别处偷改音频层（实际 {} 处）",
+            code.matches("self.audio = ").count()
+        );
+        assert!(
+            swap_arm.contains("self.audio = crate::audio::AudioPlayer::new(dir"),
+            "重建必须发生在 `swap_body` 里、且吃换进来那一只的 `dir`（不是启动 manifest 目录）"
+        );
+
         // ⑨′ **八步的次序**（本轮最承重的一族）。换像素是不可回头的那一条线，所以：
         //    判定与"卸下旧帽"排在它**前**（失败时屏上还是原来那只、账一个字不动），
         //    记账、`drawn_cell = None`、`candidates` 重跑排在它**后**。

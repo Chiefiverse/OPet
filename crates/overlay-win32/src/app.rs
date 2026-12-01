@@ -2598,6 +2598,14 @@ mod win {
             // 换本体 = 死映射的第二条路：新包未必烘着 `--action-map` 指的那支动画。
             // 这不是第二个判据，是同一个判据（`warn_dead`）的第二个时机。
             overlay_common::action_map::warn_dead(self.opts.action_map, m);
+            // 换本体 = 换歌单（Wayland 母本同形）。`self.audio` 的目录本锁在启动那一只的 manifest
+            // 上（`startup` 里建一次），不换 = 换了本体、舞乐仍是启动那只的 `sounds.json`/ogg ⇒
+            // 与屏上本体是两个事实源。重建走**启动同一个构造路径**（唯一尺）：新目录没
+            // `sounds.json`（或 map 空、或设备起不来）⇒ `None` ⇒ 这只没舞乐、面板「静音」行随之
+            // 消失。音量传 `self.ui.volume` ⇒ 静音态（muted 即 0）自动带住。`prev_sprite` **不碰**：
+            // 换本体后 `swap_manifest` 让新那只从 frame 0 重启，首帧天然落 `retargeted=true` 走
+            // 「冷启不出声」闸；台账口仍只由那个共用写者维护（裸赋值由同名源级门禁挡死）。
+            self.audio = crate::audio::AudioPlayer::new(dir, self.ui.volume);
 
             // —— 第 5 步：按**新本体**重跑配件发现 ⇒ `fits` 不含新 `slug` 的那几件当场出局
             // （`AccessoryManifest::validate_against` 比的就是 `body.slug`），出局的每一件走既有的

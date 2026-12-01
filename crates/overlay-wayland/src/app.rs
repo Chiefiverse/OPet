@@ -2826,6 +2826,15 @@ impl App {
         // 换本体 = 死映射的第二条路：新包未必烘着 `--action-map` 指的那支动画。
         // 这不是第二个判据，是同一个判据（`warn_dead`）的第二个时机。
         overlay_common::action_map::warn_dead(self.opts.action_map, m);
+        // 换本体 = 换歌单。`self.audio` 的目录本锁在启动那一只的 manifest 上（`run()` 里建一次），
+        // 不换 = 收藏册里换了本体、舞乐仍是启动那只的 `sounds.json`/ogg ⇒ 与屏上本体是两个事实源。
+        // 重建走**启动同一个构造路径**（唯一尺）：新目录没 `sounds.json`（或 map 空、或设备起不来）
+        // ⇒ `None` ⇒ 这只没舞乐、面板「静音」行随之消失（同「无音面不产行」那条既有口径）。
+        // 音量传 `self.ui.volume` ⇒ 静音态（muted 即 0）自动带住，`self.ui.muted` 不动。
+        // `prev_sprite` **不碰**：换本体后 `swap_manifest` 让新那只从 frame 0 重启，首帧天然落
+        // `retargeted=true` 走「冷启不出声」闸，不吃旧本体拍点窗；台账口仍只由那个共用写者维护
+        // （对它的裸赋值由同名源级门禁挡死，加一处 = 开第二个可撒谎的写入者）。
+        self.audio = crate::audio::AudioPlayer::new(dir, self.ui.volume);
 
         // —— 第 6 步：按**新本体**重跑配件发现 ⇒ `fits` 不含新 `slug` 的那几件当场出局
         // （`AccessoryManifest::validate_against` 比的就是 `body.slug`），出局的每一件走既有的
@@ -5110,6 +5119,33 @@ mod tests {
         assert!(
             swap_arm.contains("**峰值两只本体**"),
             "段形不同那一臂必须自带「峰值两只本体」那一行 ⇒ 它是那条合法例外唯一的读数"
+        );
+
+        // ⑥′ **换本体 = 换歌单**（2026-12-01）。`self.audio` 的目录锁在启动那一只的 manifest 上
+        //    ⇒ 收藏册换了本体、舞乐仍是启动那只（屏上 A、响的 B = 第二个可撒谎源，而 App 无
+        //    compositor 构造不起来 ⇒ headless 读不到接线、只有这条 textual 读数，与上面那批同族）。
+        //    · `AudioPlayer::new(` 从 1 翻 **2** = 启动字段 `audio:` 一处 + 本批 `swap_body` 重建一处；
+        //      删回去（回退成本批）计数掉到 1 ⇒ 红。走**启动同一个构造路径** = 唯一尺（新包没
+        //      `sounds.json` ⇒ `None` ⇒ 静音且面板行消失，与启动「无音面不产行」同一把尺）。
+        //    · 正 needle 认「重建点」与「用的是换进来那一只的 `dir`」两件事。
+        assert_eq!(
+            code.matches("AudioPlayer::new(").count(),
+            2,
+            "`AudioPlayer::new` 只许两个落点：`run()` 建启动那一只 + `swap_body` 换本体重建（换歌单）\
+             ⇒ 掉回 1 = 换本体不切歌的老洞回来了（实际 {} 处）",
+            code.matches("AudioPlayer::new(").count()
+        );
+        assert_eq!(
+            code.matches("self.audio = ").count(),
+            1,
+            "`self.audio` 的重指派只许 `swap_body` 那一处（启动是字段初始化 `audio:`，不写 `self.audio =`）\
+             ⇒ 第二处 = 有人在别处偷改音频层（实际 {} 处）",
+            code.matches("self.audio = ").count()
+        );
+        assert!(
+            swap_arm.contains("self.audio = crate::audio::AudioPlayer::new(dir"),
+            "重建必须发生在 `swap_body` 里、且吃的是换进来那一只的 `dir`（不是启动 manifest 目录），\
+             否则「换本体不切歌」原样存在"
         );
 
         // ⑦ **九步的次序**（本轮最承重的四行了）。`reload` 是不可回头的那一条线，所以：
