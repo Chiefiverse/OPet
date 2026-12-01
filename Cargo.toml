@@ -97,6 +97,12 @@ windows-sys = { version = "=0.61.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_UI_WindowsAndMessaging",
+    # 托盘（㉗）：**只为 `Shell_NotifyIconW` + `NOTIFYICONDATAW` 那一族常量**。
+    # 菜单三调用（`CreatePopupMenu` / `AppendMenuW` / `TrackPopupMenu`）与 `GetCursorPos`
+    # 实测都在已开的 `Win32_UI_WindowsAndMessaging`（`windows-sys-0.61.2` 的
+    # `UI/WindowsAndMessaging/mod.rs:7,68,441`，全部 `link!("user32.dll")`）⇒ 本行是
+    # 导入表多出的那**一名**的唯一出处，出处注释同步在 `scripts/build_windows.sh` 白名单旁。
+    "Win32_UI_Shell",
     "Win32_UI_HiDpi",
     "Win32_System_Threading",
     "Win32_System_ProcessStatus",

@@ -1070,6 +1070,18 @@ mod tests {
         );
     }
 
+    /// `window.rs` 的**非测试**部分，㉗ 托盘那条门禁要读它（`app_code()` 只覆盖 `app.rs`）。
+    ///
+    /// 与 [`app_code`] 同一条切法：本平台 `window.rs` 也没有 `mod tests`（要真窗口），
+    /// 但切这一刀是为了"以后谁在那里加测例，门禁不数到自己"。
+    fn window_code() -> &'static str {
+        let src = include_str!("window.rs");
+        match src.find("\nmod tests {") {
+            Some(at) => &src[..at],
+            None => src,
+        }
+    }
+
     /// ㉒ 源级门禁（与 Wayland `app.rs` 的 `the_double_tap_ruler_is_only_in_gesture`
     /// 一条断言）：**双击链只许走 `overlay_common::gesture` 那一把尺**。
     /// 判定本体（320ms/24px/拖过断链）与行为测例都在共用层，本平台只许有接线；
@@ -1115,6 +1127,134 @@ mod tests {
             1,
             "台账口在 tick 环里恰好一次调用（实际 {} 处）；成 0 = 缝被拆了，成 2 = 有第二条台账",
             code.matches("note_frame").count()
+        );
+    }
+
+    // ── ㉗ 托盘：一扇门、三个 op、一条派发 ─────────────────────────────────────
+    //
+    // 为什么这一族又只能读源码文本：`Client` 与 `App` 都要真窗口才构造得起来 ⇒ 宿主上一条
+    // 托盘接线测例都写不出来（`tray.rs` 那 18 条判的是**决策与像素**，判不了"谁调了
+    // `Shell_NotifyIconW`"）。这与 `#[cfg(windows)]` 那片构造不起来的老账同族：交叉 clippy 只证
+    // 类型与链接，"能编译"不许被引用成"通过"。
+    //
+    /// **托盘只许有一扇门**（㉗）。三条断言各对一个"只有真机看得见"的症状：
+    ///
+    /// * 每次调用都要自带 `cbSize`/`hWnd`/`uID`/`uCallbackMessage` ⇒ 三份字段填充迟早漂移，
+    ///   而漂移的形态是"`NIM_MODIFY` 静默退 `false`"（屏幕上什么都没发生）。所以实现是
+    ///   **一处 `Shell_NotifyIconW` 调用点（`Client::notify`）+ 三个 op 各一次**，不是三处调用。
+    ///   ⚠️ 这是对批准计划那句"`Shell_NotifyIconW(` = 3（ADD/MODIFY/DELETE 各一）"的**有意偏离**：
+    ///   判据意图（一扇门 + 三个 op 各一次）不变，形状换了 ⇒ 登记进 DESIGN §6.1.26 ㉗。
+    /// * 托盘那一行与屏上菜单同一行必须逐字同效 ⇒ 派发只有 `dispatch_menu` 一条门，调用方两个。
+    /// * 图标只从"这一轮真交出去的那份像素"派生 ⇒ 两个 `TrayIcon::` 构造口都关在 `sync_tray`
+    ///   里，而重派旗只有三个写入者（启动 = 构造函数的字段初值、换本体、换 DPI）。
+    ///
+    /// `tray.rs` 零 `HWND` / 零 `windows_sys` / 零 `unsafe` 由它自己的
+    /// `tray_names_no_window_type` 钉着，这里**不重数**（同一条判据数两遍 = 第二个可撒谎源）。
+    #[test]
+    fn the_tray_is_wired_through_the_same_door() {
+        let code = app_code();
+        let win = window_code();
+
+        // ① 一扇门（`Client::notify`）+ 三个 op 各一次，全在 `window.rs`。
+        assert_eq!(
+            code.matches("Shell_NotifyIcon").count(),
+            0,
+            "`app.rs` 里出现了 OS 调用名 ⇒ 托盘那一层不该越过 `Client` 直接打 shell32"
+        );
+        assert_eq!(
+            code.matches("NIM_").count(),
+            0,
+            "`app.rs` 里出现了 `NIM_*` ⇒ 有人在本体侧自开了一条注册路径"
+        );
+        assert_eq!(
+            win.matches("unsafe { Shell_NotifyIconW(").count(),
+            1,
+            "`Shell_NotifyIconW` 的直接调用点应当只有一处（`Client::notify`）⇒ 多一处 = 多一份字段填充"
+        );
+        for op in ["NIM_ADD", "NIM_MODIFY", "NIM_DELETE"] {
+            let needle = format!("notify({op},");
+            assert_eq!(
+                win.matches(&needle).count(),
+                1,
+                "`{needle}` 应当恰好一次 ⇒ 0 = 那一档没接线（挂不上图标 / 退出留鬼图标），\
+                 ≥2 = 有人绕开薄封装直接调 `notify`（字段填错的机会回来了）"
+            );
+        }
+
+        // ② 消息臂与事件出口各一条（`WM_APP+1` 的定义只许在 `tray.rs`，见那条测例）。
+        assert_eq!(
+            win.matches("crate::tray::TRAY_MESSAGE =>").count(),
+            1,
+            "`wnd_proc` 里托盘那一臂应当恰好一处 ⇒ 两处 = 同一个点击办两遍（模态菜单会叠开）"
+        );
+        assert_eq!(
+            win.matches("ev.tray_tapped();").count(),
+            1,
+            "回调出 `wnd_proc` 只走 `Events::tray_tapped` 一条缝 ⇒ 在臂里直接办事就是第二个执行点"
+        );
+
+        // ③ 派发只有一条门，两个调用方（屏上菜单的 `press` 臂 + 托盘原生菜单）。
+        let dispatch = code.matches("self.dispatch_menu(").count();
+        assert_eq!(
+            dispatch, 2,
+            "`self.dispatch_menu(` 期望 2（屏上 + 托盘各一处，实际 {dispatch}）⇒ 3 = 又开了一张菜单\
+             一条自己的派发；1 = 托盘那一面绕开共用的门另办了一遍事"
+        );
+        assert!(
+            fn_body(code, "open_tray_menu").contains("client.tray_menu(&rows)"),
+            "`open_tray_menu` 没有走 `Client::tray_menu` ⇒ 原生菜单被挪到了别处（第二个建菜单的地方）"
+        );
+        assert_eq!(
+            fn_body(code, "open_tray_menu")
+                .matches("self.exit_requested = true")
+                .count(),
+            0,
+            "托盘那侧不许自己置退出旗：退出只有 `dispatch_menu` 的 `Quit` 那一臂一条路"
+        );
+
+        // ④ 像素派生与旗的三个写入者。⚠️ needle **带左括号**：`sync_tray` 上方的文档注释里就写着
+        // [`TrayIcon::fallback`]，不带括号会把它数进来（批1 那条"文档同张纸"的教训，同形复发一次）。
+        for ctor in ["TrayIcon::from_cell(", "TrayIcon::fallback("] {
+            assert_eq!(
+                code.matches(ctor).count(),
+                1,
+                "`{ctor}` 全文件只许一次 ⇒ 两处构造 = 图标有了第二个像素源"
+            );
+            assert_eq!(
+                fn_body(code, "sync_tray").matches(ctor).count(),
+                1,
+                "`{ctor}` 应当在 `sync_tray` 里 ⇒ 挪出去 = 绕开\"这一轮真交出去的那份像素\"那条闸"
+            );
+        }
+        assert_eq!(
+            code.matches("self.tray_pending = true;").count(),
+            2,
+            "重派旗只许两个写入者（换本体、换 DPI）⇒ 启动那一次是构造函数的字段初值，不算写入者"
+        );
+        assert_eq!(
+            code.matches("tray_pending: true,").count(),
+            1,
+            "启动那一航只写在构造函数里一处"
+        );
+        assert_eq!(
+            fn_body(code, "sync_tray")
+                .matches("self.tray_pending = false;")
+                .count(),
+            1,
+            "唯一的吃旗处在 `sync_tray` 里 ⇒ 别处吃掉它 = 图标不再跟随本体/DPI"
+        );
+        assert_eq!(
+            code.matches("std::mem::take(&mut self.pending_tray_menu)")
+                .count(),
+            1,
+            "托盘那面旗在 `round` 里只被消费一次（与 `pending_menu_toggle`/`pending_menu_close` 同形）"
+        );
+        assert_eq!(
+            fn_body(code, "tray_tapped")
+                .matches("self.pending_tray_menu = true;")
+                .count(),
+            1,
+            "`Events::tray_tapped` 只置旗不办事 ⇒ 回调手里没有 `&mut Client`，办事要等到环外那一格"
         );
     }
 

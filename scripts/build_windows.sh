@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
 # M5 第一批（设计书 §3.7 / §6.1.25）—— 在 Linux 上交叉打包 Windows 测试产物。
 #
-# 一条命令做完五件事，产出可以整个拷到 Windows 11 机器上的目录：
+# 一条命令做完七件事，产出可以整个拷到 Windows 11 机器上的目录：
 #   1. 宿主门禁（fmt + 全量测试 + clippy）—— 打包脚本不该是第一个发现回归的地方；
 #   2. 交叉 clippy + 交叉测试**编译**（--no-run）；
 #   3. 交叉 release 构建 `opet-overlay-win32.exe`；
 #   4. exe 的 DLL 导入表对白名单核一遍（判据在下面，多一个名字就让构建失败）；
-#   5. 摊开 dist/opet-win32/ = exe + 资产三件套 + README（含报告表）+ run.bat（CRLF）；
-#   6. 打成单个 zip（带 CRC 自检 + sha256）—— 要跨机器拷的东西，目录树少一个文件不会报错。
+#   5. 摊开 dist/opet-win32/ = exe + 资产三件套 + README（含报告表）+ run.bat（CRLF，
+#      **一份正文 + 一张替换表**：这里的 run.bat 是解压版，装机版另摊在 dist/.installer/）；
+#   6. 打成单个 zip（带 CRC 自检 + sha256）—— 要跨机器拷的东西，目录树少一个文件不会报错；
+#   7. NSIS 安装包（㉗）= 同一份正文编两个包：全勾交付包 + 引擎档判据样本（-DNO_ASSETS）。
+#      内容数**不数 makensis 日志**（这份 3.13 连 /V5 都不打 `File:` 行）⇒ 编之前核素材源
+#      目录非空、编之后核"交付包严格大于判据样本"，装机后的实测文件数归 Wine 第 10 轮。
+#      探不到 makensis 就 **SKIP 并打红字**，"没跑"不当"绿了"。
 #
 # 用法：
 #   bash scripts/build_windows.sh                 # 完整流程（默认本体 = assets/pets/tiger）
@@ -16,7 +21,7 @@
 #   bash scripts/build_windows.sh --clean         # 删掉产物目录与该 target 的构建目录后退出
 #
 # ⚠️ 三条硬边界：
-#   * **本机的 Windows 面 = Wine 11.22**（`bash scripts/test_windows_wine.sh` 九轮全判据化）。
+#   * **本机的 Windows 面 = Wine 11.22**（`bash scripts/test_windows_wine.sh` 十轮全判据化）。
 #     交叉这几层证明"能编、能链、导入表干净"，Wine 那一套证明"逻辑在真 Win32 API 上自洽"；
 #     但 **Wine 读数不是 Win11 判据**（D5）⇒ 屏上对不对、内存线、DPI 档位只有第 10 步用户
 #     那台真机回答，README 里那张报告表就是为这一格写的。
@@ -56,6 +61,16 @@ DO_CLEAN=0
 # 两个都是 **UCRT 的 api set**，Win10 起随系统 ⇒ 与 `libwinpthread` 那一族性质相反（那两个是
 # 交叉链的私货，这两个是 C 运行时的分模块）。**换依赖 / 换工具链必须重拿这张表**，见下面第 5 步。
 #
+# ⚠️ **2026-12-02 ㉗ 托盘重跑到 22 个**：`window.rs` 第一次静态调用 `Shell_NotifyIconW` ⇒ 多一个
+# `shell32.dll`。实测出处（同一枚 objdump，`-x` 展开那一节）=
+#   `DLL Name: shell32.dll` 底下**只有**一行：`<none> 0091  Shell_NotifyIconW`
+# ⇒ 这一个名字带来的不是"一整个 DLL 的表面积"而是**一枚符号**，且 `shell32.dll` 是 Windows
+# 客户端的四大件之一（`kernel32/user32/gdi32/shell32`，Win95 起随系统）⇒ 与 `libwinpthread`
+# 那类交叉链私货不同性质。**除此之外零新名字**：菜单/游标/前台窗口那几枚全在已开的 `user32`
+# 里（出处 = `windows-sys-0.61.2` 的 `UI/WindowsAndMessaging/mod.rs`，每个都是 `link!("user32.dll")`），
+# 位图与图标在已开的 `gdi32`。`test_windows_wine.sh` 第 4 轮的 `--probe` 第五节把那枚符号的
+# 可见性打成现场读数（⚠️ 点名 `"shell32.dll"`，不许 `GetModuleHandleW(null)` —— 陷阱 ④ 同族）。
+#
 # 为什么这张表必须存在：交叉链最容易带进来的私货是 `libwinpthread-1.dll` 与
 # `libgcc_s_seh-1.dll`。用户机器上没有这两个名字，缺 DLL 的 PE 在 `main` 之前就被加载器拒掉，
 # 症状是一句"找不到 xxx.dll"而没有任何一行我们的输出 —— 那一轮会 entirely 丢掉证据。
@@ -80,6 +95,7 @@ ALLOWED_DLLS=(
   "ntdll.dll"
   "ole32.dll"              # rodio→cubeb: CoInitializeEx（WASAPI 前置）
   "oleaut32.dll"           # rodio→cubeb: OLE Automation（COM VARIANT 转换）
+  "shell32.dll"            # ㉗ 托盘：唯一一枚符号 `Shell_NotifyIconW`（实测出处见上面）
   "user32.dll"             # 分层窗口本体：CreateWindowExW / UpdateLayeredWindow / 消息与捕获
 )
 
@@ -119,8 +135,8 @@ if [ "$DO_CLEAN" = 1 ]; then
   exit 0
 fi
 
-# ── 0/6 前置条件 ─────────────────────────────────────────────────────────
-step "0/6 前置条件"
+# ── 0/7 前置条件 ─────────────────────────────────────────────────────────
+step "0/7 前置条件"
 command -v cargo >/dev/null || fail "PATH 里没有 cargo"
 command -v "$LINKER" >/dev/null ||
   fail "找不到 $LINKER ⇒ mingw-w64 没装（.cargo/config.toml 里那条 linker 就是为这个报错点名的）。装法以当时的 pacman -F 为准。"
@@ -160,9 +176,9 @@ ls assets/pets/$PET/sheet*.webp >/dev/null 2>&1 ||
 LOG_DIR="$HOME/.local/share/opet/scratch"
 mkdir -p "$LOG_DIR" || fail "建不出 $LOG_DIR"
 
-# ── 1/6 宿主门禁 ────────────────────────────────────────────────────────
+# ── 1/7 宿主门禁 ────────────────────────────────────────────────────────
 if [ "$QUICK" = 0 ]; then
-  step "1/6 宿主门禁：fmt / test / clippy"
+  step "1/7 宿主门禁：fmt / test / clippy"
   cargo fmt --check || fail "fmt 不干净（先 cargo fmt）"
 
   # 测试日志**留盘**、不删：本轮报的是 `637 passed` 这种"逐行相加"的总数，而总数没有
@@ -188,11 +204,11 @@ if [ "$QUICK" = 0 ]; then
   fi
   echo "   ✅ 宿主 clippy 0 warning（原文 = $CLOG）"
 else
-  step "1/6 跳过宿主门禁（--quick）"
+  step "1/7 跳过宿主门禁（--quick）"
 fi
 
-# ── 2/6 交叉构建 ────────────────────────────────────────────────────────
-step "2/6 交叉 clippy（$TARGET）"
+# ── 2/7 交叉构建 ────────────────────────────────────────────────────────
+step "2/7 交叉 clippy（$TARGET）"
 # ⚠️ 退出码不算判据：clippy **带着警告也退 0**，而且 cargo 缓存命中时末行照打
 # `Finished` ⇒ "看到 Finished 就当干净"是这条门禁最容易犯的假绿。判据 = `^warning` 行数。
 XLOG="$LOG_DIR/cross_clippy_$(date -Is).log"
@@ -207,19 +223,19 @@ if grep -q '^warning' "$XLOG"; then
 fi
 echo "   ✅ 交叉 clippy 0 warning（原文 = $XLOG）"
 
-step "3/6 交叉测试**编译**（--no-run）"
+step "3/7 交叉测试**编译**（--no-run）"
 # 跑不了：本机没有 wine，也没有 Windows。所以这一层能证的只有"这些测例在 Windows
 # 目标上建得起来"——这已经比"只在 Linux 上编过"多一格：测例里的 cfg 与链接错误都抓得住。
 cargo test --no-run -p overlay-win32 -p overlay-common -p overlay-report -p petstore --target "$TARGET" ||
   fail "交叉测试构建失败"
 
-step "4/6 交叉 release 构建"
+step "4/7 交叉 release 构建"
 cargo build --release -p overlay-win32 --target "$TARGET" || fail "交叉 release 构建失败"
 EXE="target/$TARGET/release/$BIN.exe"
 [ -f "$EXE" ] || fail "构建说成功了但 $EXE 不在（不要把「没有」读成「没问题」）"
 
-# ── 5/6 DLL 导入表 ─────────────────────────────────────────────────────
-step "5/6 DLL 导入表核对（判据 = 本脚本顶部那两张表）"
+# ── 5/7 DLL 导入表 ─────────────────────────────────────────────────────
+step "5/7 DLL 导入表核对（判据 = 本脚本顶部那两张表）"
 PE="$(mktemp)" || fail "mktemp 失败"
 # 先落盘再看结果：写成 `objdump | sed || fail` 的话 `$?` 是 sed 的，那道门等于没立。
 if ! "$OBJDUMP" -p "$EXE" >"$PE" 2>&1; then
@@ -254,10 +270,15 @@ for required in kernel32.dll user32.dll gdi32.dll ntdll.dll; do
   printf '%s\n' "$DLLS" | grep -qxF "$required" ||
     fail "导入表里没有 $required ⇒ 这个 exe 不是窗口那条路径的产物"
 done
-echo "   ✅ $(printf '%s\n' "$DLLS" | wc -l) 个名字全在白名单内，且窗口四件套齐全"
+# ㉗ 托盘单独立一条反向判据，理由与上面同族而更硬：`Shell_NotifyIconW` 全仓只有一个调用点，
+# 哪天它被 LTO 掉（`App` 不再调 `sync_tray`）或那条接线被挪出 release 构建，屏上症状只是
+# "托盘没了"—— 宿主一条测例都写不出（`App` 要真窗口），而导入表**当场**就红。
+printf '%s\n' "$DLLS" | grep -qxF shell32.dll ||
+  fail "导入表里没有 shell32.dll ⇒ 托盘那条路没被链进这个 exe（`Client::notify` 还有调用方吗？）"
+echo "   ✅ $(printf '%s\n' "$DLLS" | wc -l) 个名字全在白名单内，且窗口四件套 + 托盘（shell32）齐全"
 
-# ── 6/6 摊开产物目录 ───────────────────────────────────────────────────
-step "6/6 摊开 $OUT"
+# ── 6/7 摊开产物目录 ───────────────────────────────────────────────────
+step "6/7 摊开 $OUT"
 rm -rf "$OUT"
 mkdir -p "$OUT/assets/pets" "$OUT/assets/accessories" || fail "建不出 $OUT"
 cp "$EXE" "$OUT/$BIN.exe" || fail "拷 exe 失败"
@@ -297,18 +318,73 @@ done
 # 默认是 936（GBK）⇒ 一份 UTF-8 的中文批处理里，某个双字节的后字节可能落在 `%`/引号上被当成
 # 引导字节吃掉下一格。exe 自己的中文输出没这个问题（Rust 走 WriteConsoleW，不经代码页），
 # 所以要区分的是"我们写的脚本"与"脚本打印的东西"。
-cat >"$OUT/run.bat" <<'BAT'
+#
+# ── run.bat = **一份正文 + 一张替换表**（㉗ T4）──────────────────────────────
+# 正文里两个占位符各自展开成两种装机形态：
+#   `__SET_ROOTS__`  zip = 两行 set 把库根指到包内（解压位置不在程序自己会找的根上 =
+#                          M8 真机反馈 1/2 那两条打包缺陷当时的临时解）；
+#                    installed = **什么都不设**。安装器把素材放进 `%LOCALAPPDATA%\opet\{pets,accessories}`，
+#                          而那正是 `petstore::paths::AssetRoot` 的 Windows 链第一档默认
+#                          （`windows_asset_root_chain_is_a_strict_ladder` 钉着那个后缀）。
+#                          留着 set = 把装机版又指回解压目录，等于给"库根是谁给的"造第二个可撒谎源。
+#   `__MANIFEST__`   zip = `assets\pets\<id>\pet.json`（相对包内目录树）；
+#                    installed = `%LOCALAPPDATA%\opet\pets\<id>\pet.json`。
+#                    这一格不是装饰：装机版的 `$INSTDIR\assets` 根本不存在 ⇒ 沿用相对写法
+#                    = 三条 run 全指向虚空，症状与 `fail "开机本体不在产物里"` 那条同族。
+# 写两遍正文才是这里真正的代价（改一段忘一段 = 两种形态报的是不同的事），所以正文只有一份，
+# 差别全在这张表里，而表的两条都由下面的反查钉住。
+RUNBAT_TPL="$ROOT/dist/.run.bat.tpl"
+runbat_roots() {
+  case "$1" in
+    zip)
+      printf '%s\n' \
+        'REM Point the two asset libraries at THIS folder. Without these two lines the' \
+        'REM client looks in %LOCALAPPDATA%\opet\pets, that folder does not exist, and' \
+        'REM every collection / dress-up row is a read-only "would do nothing" row' \
+        'REM (real-machine round 1, 2026-11-26, reports 1 and 2 - packaging gap).' \
+        'set "OPET_PETS=%~dp0assets\pets"' \
+        'set "OPET_ACCESSORIES=%~dp0assets\accessories"' ;;
+    installed)
+      printf '%s\n' \
+        'REM No library-root variables here, on purpose. The installer put the two' \
+        'REM libraries into %LOCALAPPDATA%\opet\pets and %LOCALAPPDATA%\opet\accessories,' \
+        'REM which is exactly where the client looks when OPET_PETS and' \
+        'REM OPET_ACCESSORIES are unset. Setting them here would point the installed' \
+        'REM copy back at whatever folder the zip happened to be unpacked into.' ;;
+    *) fail "run.bat 的替换表不认识这一档：$1" ;;
+  esac
+}
+runbat_manifest() {
+  case "$1" in
+    zip)       printf '%s\n' "assets\\pets\\$PET\\pet.json" ;;
+    installed) printf '%s\n' "%LOCALAPPDATA%\\opet\\pets\\$PET\\pet.json" ;;
+    *) fail "run.bat 的替换表不认识这一档：$1" ;;
+  esac
+}
+# 逐行展开（不用 sed 插多行：正文里有 `\`、`%`、`&` 三种会让替换式转义出问题的字）。
+# ⚠️ CRLF 也在这扇门里：两个档共用同一份正文 ⇒ 换行符必须共用同一个写法。早先只有
+#   zip 那一份在展开后被 `sed -i 's/$/\r/'` 过，装机版摊在 dist/.installer/ 的那一份
+#   没有 ⇒ 安装包里会带一条 LF-only 的 run.bat，正是上面那段注释警告的"文件在 Linux
+#   上看着完全正确、cmd.exe 一行读到一半"。挪进函数 = 少一个"改一处忘一处"的形状。
+expand_runbat() {
+  local dst="$1" variant="$2" line
+  : >"$dst"
+  while IFS= read -r line; do
+    case "$line" in
+      __SET_ROOTS__) runbat_roots "$variant" >>"$dst" ;;
+      *)
+        printf '%s\n' "${line//__MANIFEST__/$(runbat_manifest "$variant")}" >>"$dst" ;;
+    esac
+  done <"$RUNBAT_TPL"
+  sed -i 's/$/\r/' "$dst"
+}
+cat >"$RUNBAT_TPL" <<'BAT'
 @echo off
 REM Windows test slice, second+third batch: pet, menu, dress-up, gacha card,
 REM collection panel. Four runs. Every run ends by itself - no pet is allowed to
 REM linger on your desktop. Report form: README-win32-test.txt
 REM
-REM Point the two asset libraries at THIS folder. Without these two lines the
-REM client looks in %LOCALAPPDATA%\opet\pets, that folder does not exist, and
-REM every collection / dress-up row is a read-only "would do nothing" row
-REM (real-machine round 1, 2026-11-26, reports 1 and 2 - packaging gap).
-set "OPET_PETS=%~dp0assets\pets"
-set "OPET_ACCESSORIES=%~dp0assets\accessories"
+__SET_ROOTS__
 
 echo ==== 1/4  test rect (reads no asset bytes, 20s) ====
 opet-overlay-win32 --test-rect --seconds 20
@@ -318,7 +394,7 @@ echo ==== 2/4  the pet, demo store (nothing is written to disk, 300s) ====
 echo Right-click the silhouette: menu. Try one pull, ten pulls, the collection panel.
 echo Dress-up and body-swap HERE are expected refusals (demo store owns nothing,
 echo and the exemption needs a real store) - the live version is run 3.
-opet-overlay-win32 --manifest assets\pets\__PET__\pet.json --seconds 300 --seed 1
+opet-overlay-win32 --manifest __MANIFEST__ --seconds 300 --seed 1
 
 echo.
 echo ==== 3/4  real archive for one session (writes opet-session.db here, 300s) ====
@@ -326,11 +402,11 @@ echo Same checks, but the DB line, the gacha rows and the panel rows must be liv
 echo The two unowned flags are ON in THIS run only: dress-up and body-swap
 echo must visibly work here (hat page, "put on" / "take off" / "pick another",
 echo and the pet rows on the collection panel).
-opet-overlay-win32 --manifest assets\pets\__PET__\pet.json --seconds 300 --seed 1 --db opet-session.db --allow-unowned-accessories --allow-unowned-pets
+opet-overlay-win32 --manifest __MANIFEST__ --seconds 300 --seed 1 --db opet-session.db --allow-unowned-accessories --allow-unowned-pets
 
 echo.
 echo ==== 4/4  language and motion from the command line (60s) ====
-opet-overlay-win32 --manifest assets\pets\__PET__\pet.json --seconds 60 --lang ja --motion off
+opet-overlay-win32 --manifest __MANIFEST__ --seconds 60 --lang ja --motion off
 
 echo.
 echo One more read-only run worth doing by hand (no window, prints diagnostics):
@@ -339,12 +415,15 @@ echo If a run printed no summary block, it was ended from outside - that run is
 echo not evidence. Please also run  --probe  and attach probe.log.
 pause
 BAT
+expand_runbat "$OUT/run.bat" zip
 cat >"$OUT/help.bat" <<'BAT'
 @echo off
 opet-overlay-win32 --help
 pause
 BAT
-sed -i 's/$/\r/' "$OUT/run.bat" "$OUT/help.bat"
+# run.bat 的 CRLF 已由 expand_runbat 那一扇门负责 ⇒ 这里只补 help.bat（它是现写的正文）。
+# 再 sed 一次 run.bat 会变成 CR CR = 行尾两个换行，所以那条反向判据在下面自检里核。
+sed -i 's/$/\r/' "$OUT/help.bat"
 
 README="$OUT/README-win32-test.txt"
 {
@@ -365,9 +444,13 @@ OPet for Windows —— M5/M6/M7 测试包（宠物 + 菜单 + 换装 + 抽卡�
 
 这一片**有**：最上层会动、能拖、点会反应的宠物；右键菜单；换装（含未拥有豁免旗）；
 抽卡与结果卡面（含动效三档）；收藏面板与收藏册点名；换本体；--db/--lang/--motion/--probe 转真。
-这一片**没有**（第三批）：托盘图标、NSIS 安装包、opet ctl 控制套接字、命中滞回。
+这一片**没有**（第三批剩下的两件）：opet ctl 控制套接字、命中滞回。
 上面那些开关会被**点名拒绝并给理由**（--ipc / --ipc-path / --no-cursor），
 不会出现"接受了但没有任何作用"。
+⚠️ 托盘与 NSIS 安装包**已经在 ㉗ 落地**：这一份是**解压版**（run.bat 头两行 set 库根，
+因为解压位置不在程序自己会找的根上）；`opet-win32-setup.exe` 是**装机版**（素材装进
+%LOCALAPPDATA%\opet\{pets,accessories}，run.bat 一个 set 都没有）。两份正文是同一份，
+差别只在构建脚本那张替换表里。
 ⚠️ 一条**在册限制**（真机第一轮反馈 3 定性，不是本轮回归）：**物品名不随 --lang 切换**。
 菜单、卡片、摘要这些 UI 文案有四套语言，但宠物与配件的名字来自资产数据，
 清单 schema 里每个物品只有一个中文 `display_name` ⇒ 切 en/ja/ko 后物品行照旧是
@@ -381,7 +464,9 @@ OPet for Windows —— M5/M6/M7 测试包（宠物 + 菜单 + 换装 + 抽卡�
        set "OPET_PETS=%CD%\assets\pets" & set "OPET_ACCESSORIES=%CD%\assets\accessories"
        opet-overlay-win32 --manifest assets\pets\__PET__\pet.json --seconds 300 --db opet-session.db --allow-unowned-accessories --allow-unowned-pets
        opet-overlay-win32 --probe > probe.log 2>&1
-     想一直跑：--seconds 0。**没有托盘图标**，结束它 = 任务管理器，或
+     想一直跑：--seconds 0。**托盘里有图标**（当前那只本体的缩图，左键与右键都开菜单，
+     项 = 跳舞 / 收藏册 / 语言 / 动画档 / 退出；**双击故意不办事**，不是缺陷）。
+     结束它 = 托盘菜单「退出」，或任务管理器，或
        taskkill /IM opet-overlay-win32.exe
      不带 --seconds = 3 秒自毁（手工敲错也不许有一只宠物赖在你桌面上）。
      不带 --db = 演示态：屏上右下角有 DRYRUN，盘上一个字节都不写（与 Wayland 同口径）。
@@ -410,7 +495,7 @@ TXT
   cat <<'TXT'
 ──── 报告表（填这一页，别凭印象口述）──────────────────────────────────
 ★ = 这一格 Wine 判不了、只有真 Win11 的回答算数（D5 口径：Wine 的内存口径无量、
-DPI 档位只到返回值、叠帧行为与真合成器不同。本机 Wine 九轮绿的都不是这些格）。
+DPI 档位只到返回值、叠帧行为与真合成器不同。本机 Wine 十轮绿的都不是这些格）。
 
  1. Windows 版本与构建号            ：        （winver 回车，抄那一行）
  2. 分辨率与缩放百分比              ：        （设置 → 显示 → 缩放与布局，两个都抄）
@@ -460,7 +545,22 @@ DPI 档位只到返回值、叠帧行为与真合成器不同。本机 Wine 九�
 35. --lang 切语言后的物品名           ：        （UI 文案与物品名都应随语言变（2026-11-26
                                                 §7-R12 翻向：抽卡卡面/收藏册/还缺/最近四块
                                                 面都走 name_for）；名仍中文 = 病）
-36. 这一版你最想让我先修的           ：
+── 以下七格是 ㉗（托盘 + 安装包）的屏上证人，Wine 一格都判不到 ──
+36. 托盘里有没有图标、是宠物还是通用方块：★      （没有图标 = hIcon 为空但 NIF_ICON 置位；
+                                                进程活着、托盘没东西 = 最坏的那种静默）
+37. 换本体后托盘跟着换了吗             ：★      （菜单点收藏册换一只 ⇒ 缩图应是新那只；
+                                                定格在旧那只 = sync_tray 那两道闸缺一）
+38. 托盘图标在 125%/150% 下发虚吗       ：★      （边长取 SM_CXSMICON，不是 32 写死）
+39. 托盘点击：左键/右键开菜单、开在指针旁：★     （**双击不办事是设计**，别当缺陷报）
+40. 托盘菜单五行各自真办事吗            ：★      （跳舞/收藏册/语言/动画档/退出；
+                                                菜单打开期间画面暂停是原生菜单的固有形状）
+41. 退出后不留鬼图标                    ：★      （托盘菜单「退出」与 taskkill 各试一次；
+                                                鼠标划过那一格不该还弹 "opet <id>"）
+42. 装完与卸载                          ：★      （双击 opet-win32-setup.exe：组件页三档、
+                                                装完 %LOCALAPPDATA%\opet\pets 有东西、开始菜单
+                                                图标点得开且不用设任何环境变量；卸载后
+                                                opet.db 与 config.toml 应**仍在**）
+43. 这一版你最想让我先修的           ：
 
 填不出的格子写"没测"，不要留空 —— 留空我会当成"你测过、没问题"，
 "没测"我才知道下一轮该补哪一格。
@@ -499,9 +599,29 @@ N_PETS=$(ls -d "$OUT"/assets/pets/*/ 2>/dev/null | wc -l)
 N_ACCS=$(ls -d "$OUT"/assets/accessories/*/ 2>/dev/null | wc -l)
 [ "$N_PETS" -ge 2 ] || fail "dist 只有 $N_PETS 只本体 ⇒ 换本体没有测试面"
 [ "$N_ACCS" -ge 1 ] || fail "dist 没有配件库 ⇒ 换装没有测试面"
-echo "   ✅ 库账：本体 $N_PETS 只、配件 $N_ACCS 件（run.bat 的 set 指向它们）"
+echo "   ✅ 库账：本体 $N_PETS 只、配件 $N_ACCS 件（zip 版靠 run.bat 那两行 set 指到它们）"
 grep -q $'\r' "$OUT/run.bat" || fail "run.bat 里没有 CR ⇒ 不是 CRLF，cmd.exe 会读坏"
 grep -q $'\r' "$OUT/help.bat" || fail "help.bat 里没有 CR ⇒ 不是 CRLF，cmd.exe 会读坏"
+# 反向那一格挡的是"两个地方都转了一次换行"（expand_runbat + 手工再 sed = CR CR ⇒ 每条命令
+# 后面多一个空行，cmd 不报错但读起来怪；真机回报表里"第 2 段没跑"这类症状就是这么来的）。
+if grep -q $'\r\r' "$OUT/run.bat" "$OUT/help.bat"; then
+  fail "有 .bat 带连续两个 CR ⇒ 换行被转了两次，只许 expand_runbat / 这一处各转一次"
+fi
+# 库根那张替换表**两条都要判**（㉗ T4）：zip 版带拐杖 = 1 行 set（漏了就是 M8 反馈 1/2
+# 那两条 `打不开（os error 3）` 回来）；装机版一行都不许有（留着 = 把装机版指回解压目录，
+# 而程序自己那档默认是对的 ⇒ 环境变量成了第二个可撒谎源）。
+ZIP_SETS=$(grep -c 'OPET_PETS=' "$OUT/run.bat")
+[ "$ZIP_SETS" = 1 ] ||
+  fail "zip 版 run.bat 的 OPET_PETS= 行数 = $ZIP_SETS（应为 1）⇒ 替换表的 zip 档坏了"
+INST_CHK="$ROOT/dist/.run.bat.installed-check"
+expand_runbat "$INST_CHK" installed
+INST_SETS=$(grep -c 'OPET_PETS=' "$INST_CHK")
+INST_TPL=$(grep -c '__SET_ROOTS__' "$INST_CHK")
+rm -f "$INST_CHK"
+[ "$INST_SETS" = 0 ] ||
+  fail "装机版 run.bat 还带 $INST_SETS 行 OPET_PETS= ⇒ 库根拐杖没撤（㉗ 拍板 4：只修库根）"
+[ "$INST_TPL" = 0 ] || fail "装机版 run.bat 里占位符没展开 ⇒ 替换表漏了一档"
+echo "   ✅ 库根替换表：zip 版 1 行 set，装机版 0 行（占位符已展开）"
 
 if git check-ignore -q "$OUT"; then
   echo "   ✅ $OUT 被 .gitignore 挡住（烘焙产物 + 二进制，不许提交）"
@@ -529,6 +649,104 @@ printf '   zip 内文件数 = %s（目录实测 %s：exe + 本体 %s 只（单�
   "$ZIP_ENTRIES" "$DIR_FILES" "$N_PETS" "$N_ACCS"
 [ "$ZIP_ENTRIES" = "$DIR_FILES" ] || fail "zip 内容物数量与产物目录不一致，别拷这份"
 
+# ── 7/7 NSIS 安装包（㉗）────────────────────────────────────────────────────
+# 工具来源 = 用户 2026-12-02 拍板「Wine 跑官方 makensis（推荐）」⇒ 官方 zip 解在 scratch，
+# **不动系统包**（pacman/AUR 是这个项目的 ask 挡位）。探不到就 SKIP 并打红字：
+# "这一格没跑"永远不许被读成"这一格绿了"（`phase_b_checklist.sh` 同口径）。
+step "7/7 NSIS 安装包"
+NSI="$ROOT/packaging/windows/installer.nsi"
+[ -f "$NSI" ] || fail "缺 $NSI ⇒ 第 7 步没有正文可编"
+# 三条文本门禁（宿主判得住的，编之前先判）：
+grep -qx 'RequestExecutionLevel user' "$NSI" ||
+  fail "installer.nsi 不是 per-user ⇒ 素材根本来就是 per-user（%LOCALAPPDATA%），装到机器级 = 普通用户读不到素材，或者反过来要管理员权限"
+# 只判**注册表写入语句**里的 HKLM；文件头的注释会提到"HKLM"这个词本身，判它就成了假红。
+if grep -qE '^[[:space:]]*(WriteReg|DeleteReg|EnumReg)[A-Za-z]*[[:space:]]+HKLM' "$NSI"; then
+  fail "installer.nsi 往 HKLM 写 ⇒ 本批装机只写 HKCU（不弹 UAC、不动机器级注册表）"
+fi
+LINK_OK=$(grep '^ *CreateShortCut' "$NSI" | grep -c 'EXE_NAME')
+LINK_MAN=$(grep '^ *CreateShortCut' "$NSI" | grep 'EXE_NAME' | grep -c -- '--manifest')
+LINK_SEC=$(grep '^ *CreateShortCut' "$NSI" | grep 'EXE_NAME' | grep -c -- '--seconds 0')
+[ "$LINK_OK" = "$LINK_MAN" ] && [ "$LINK_OK" = "$LINK_SEC" ] ||
+  fail "指向 exe 的快捷方式有 $LINK_OK 条，但带 --manifest 的只有 $LINK_MAN 条、带 --seconds 0 的只有 $LINK_SEC 条 ⇒ 双击要么 REFUSED，要么宠物跑三秒就没"
+
+NSIS_CMD=()
+NSIS_VIA_WINE=0
+if command -v makensis >/dev/null 2>&1; then
+  NSIS_CMD=("$(command -v makensis)")
+elif command -v wine >/dev/null 2>&1; then
+  for cand in "$HOME"/.local/share/opet/scratch/nsis/nsis-*/Bin/makensis.exe; do
+    [ -f "$cand" ] && { NSIS_CMD=(wine "$cand"); NSIS_VIA_WINE=1; break; }
+  done
+fi
+if [ "${#NSIS_CMD[@]}" = 0 ]; then
+  echo "   ⚠️ SKIP（不是通过）：PATH 里没有 makensis，scratch 里也没有 ⇒ 本轮没有安装包产物"
+  echo "      取法 = 官方 zip 解到 ~/.local/share/opet/scratch/nsis/，本步会用 wine 跑 Bin/makensis.exe"
+else
+  # 版本号与构建时间一起进 DisplayVersion（控制面板那一行是它唯一的屏上出口）。
+  VER="$(git -C "$ROOT" describe --tags --always 2>/dev/null || echo dev)"
+  NSIS_LOG="$LOG_DIR/nsis_$(date +%FT%H-%M-%S)_all.log"
+  NSIS_LOG_ENGINE="$LOG_DIR/nsis_$(date +%FT%H-%M-%S)_engine.log"
+  if [ "$NSIS_VIA_WINE" = 1 ]; then
+    os_path() { winepath -w "$1" 2>/dev/null; }
+  else
+    os_path() { printf '%s\n' "$1"; }
+  fi
+  NSIS_VER=$("${NSIS_CMD[@]}" -VERSION 2>/dev/null | tail -1)
+  echo "   makensis = ${NSIS_CMD[*]}（版本读数：$NSIS_VER）"
+  # ⚠️ 内容数这把尺**换过形状**（2026-12-02 实测）：原计划数 makensis 日志里的 `^File:` 行，
+  #   但这份 3.13 在 `/V5` + SOLID lzma 下一条 `File:` 都不打（全勾那遍日志 25 行、
+  #   `grep -c "File:"` = 0）⇒ 那把尺不存在，拿它当门禁就是"永远绿的假门禁"。
+  #   换成两段真尺：**编之前**源目录必须非空（空的 `File /r` 是静默的 = "少拷一个文件不报错、
+  #   到 Windows 才炸"的同族病），**编之后**交付包必须严格大于引擎档判据样本（挡"素材段
+  #   压根没进包"）。"装完到底有几个文件"归 Wine 第 10 轮实测 —— 那才是装机事实。
+  PETS_SRC=$(find "$OUT/assets/pets" -type f 2>/dev/null | wc -l)
+  ACCS_SRC=$(find "$OUT/assets/accessories" -type f 2>/dev/null | wc -l)
+  [ "$PETS_SRC" -gt 0 ] || fail "dist 里 assets/pets 一个文件都没有 ⇒ 安装包那段 File /r 会静默收空目录"
+  [ "$ACCS_SRC" -gt 0 ] || fail "dist 里 assets/accessories 一个文件都没有 ⇒ 安装包那段 File /r 会静默收空目录"
+  printf '   待收素材（源目录实测）= 本体 %s 文件 / 配件 %s 文件\n' "$PETS_SRC" "$ACCS_SRC"
+  # 装机版 run.bat 的那一份正文（替换表档位 = installed）必须先摊出来给 File 用。
+  INSTALL_STAGE="$ROOT/dist/.installer"
+  mkdir -p "$INSTALL_STAGE" || fail "建不出 $INSTALL_STAGE"
+  expand_runbat "$INSTALL_STAGE/run.bat" installed
+  # 装机版那份也要是 CRLF：它进的是安装包，将来在真 cmd.exe 里跑，比 zip 那份更没退路。
+  grep -q $'\r' "$INSTALL_STAGE/run.bat" || fail "装机版 run.bat 不是 CRLF ⇒ 装到 Windows 上 cmd 读坏"
+  SETS_INST=$(grep -c 'OPET_PETS=' "$INSTALL_STAGE/run.bat")
+  [ "$SETS_INST" = 0 ] || fail "摊出来的装机版 run.bat 带 $SETS_INST 行 OPET_PETS= ⇒ 库根拐杖没撤"
+  REL_INST=$(grep -c 'assets\\pets' "$INSTALL_STAGE/run.bat")
+  [ "$REL_INST" = 0 ] || fail "摊出来的装机版 run.bat 还有 $REL_INST 处相对 assets\\pets ⇒ --manifest 指向虚空的解压目录树"
+  SETUP="$ROOT/dist/opet-win32-setup.exe"
+  SETUP_PROBE="$ROOT/dist/opet-win32-engine-probe.exe"
+  rm -f "$SETUP" "$SETUP_PROBE"
+  MK_COMMON=(-DVER="$VER" -DPET_ID="$PET" -DSRC_DIST="$(os_path "$ROOT/$OUT")"
+             -DRUNBAT="$(os_path "$INSTALL_STAGE/run.bat")")
+  "${NSIS_CMD[@]}" "${MK_COMMON[@]}" -DOUTFILE="$(os_path "$SETUP")" "$(os_path "$NSI")" \
+    >"$NSIS_LOG" 2>&1 || { tail -20 "$NSIS_LOG" >&2; fail "makensis 全勾包失败（日志 = $NSIS_LOG）"; }
+  # 引擎档判据样本 = 同一份正文编的第二遍（只把两段素材的 File 挡在外面）。
+  # 它是**仪器**不是交付物：素材在安装包里"不勾"是运行期选择，磁盘上没有"不勾素材的那个包"，
+  # 所以那句 ≤ 8 MB 只能拿这一遍的字节量。两个数并排打印，不许互相冒充。
+  "${NSIS_CMD[@]}" "${MK_COMMON[@]}" -DNO_ASSETS=1 -DOUTFILE="$(os_path "$SETUP_PROBE")" "$(os_path "$NSI")" \
+    >"$NSIS_LOG_ENGINE" 2>&1 || { tail -20 "$NSIS_LOG_ENGINE" >&2; fail "makensis 引擎档判据样本失败（日志 = $NSIS_LOG_ENGINE）"; }
+  [ -f "$SETUP" ] || fail "makensis 退 0 却没产出 $SETUP"
+  [ -f "$SETUP_PROBE" ] || fail "makensis 退 0 却没产出 $SETUP_PROBE（引擎档判据样本）"
+  PAYLOAD_FILES=$(find "$OUT" -type f | wc -l)
+  printf '   产物目录实测 = %s 个文件（安装包收了这些 + staging 那份 run.bat 顶掉 $OUT 那份）\n' "$PAYLOAD_FILES"
+  SIZE_ENG=$(du -b "$SETUP_PROBE" | cut -f1)
+  SIZE_ALL=$(du -b "$SETUP" | cut -f1)
+  # 反向尺：素材真进了包。全勾交付包必须**严格大于**引擎档样本，否则说明那两段 File
+  # 要么被 NO_ASSETS 一起挡了（交付包没素材 = 装机看不到收藏册），要么根本没编进去。
+  [ "$SIZE_ALL" -gt "$SIZE_ENG" ] ||
+    fail "全勾包 $SIZE_ALL B 不比引擎档样本 $SIZE_ENG B 大 ⇒ 素材没进交付包（或两遍编的是同一份载荷）"
+  printf '   引擎档（不勾素材，判据样本）= %s B（%s）  ⇒ 判据 ≤ 8 MiB\n' "$SIZE_ENG" "$(du -h "$SETUP_PROBE" | cut -f1)"
+  printf '   全勾档（交付物）        = %s B（%s）  ⇒ 不与 8 MiB 比对（素材另有口径）\n' "$SIZE_ALL" "$(du -h "$SETUP" | cut -f1)"
+  if [ "$SIZE_ENG" -gt $((8 * 1024 * 1024)) ]; then
+    fail "引擎安装包 $SIZE_ENG B > 8 MiB ⇒ 走 §0.1 第 7 条'破线不默越'流程（判据 = §6.1.26 ㉗），不许默默放宽"
+  fi
+  echo "   ✅ 安装包：$SETUP"
+  echo "   sha256 ：$(sha256sum "$SETUP" | cut -d' ' -f1)"
+  echo "   判据样本 sha256 ：$(sha256sum "$SETUP_PROBE" | cut -d' ' -f1)"
+  echo "   日志   ：$NSIS_LOG"
+fi
+
 echo
 du -sh "$OUT"
 find "$OUT" -type f | sort | sed "s|^$OUT/|   |"
@@ -537,4 +755,4 @@ echo "   单文件包：$ZIP（$(du -h "$ZIP" | cut -f1)）"
 echo "   sha256 ：$(sha256sum "$ZIP" | cut -d' ' -f1)"
 echo "   ⇒ 到 Windows 上先 certutil -hashfile <包名> SHA256 对一眼，再解压、双击 run.bat。"
 echo "   整个目录拷到 Windows 11 x64，双击 run.bat，把 README 末尾那张表填回来。"
-echo "   交叉层只证明\"能编/能链/导入表干净\"；Wine 九轮（scripts/test_windows_wine.sh）只证明逻辑与启动链；屏上对不对要真机。"
+echo "   交叉层只证明\"能编/能链/导入表干净\"；Wine 十轮（scripts/test_windows_wine.sh）只证明逻辑与启动链；屏上对不对要真机。"

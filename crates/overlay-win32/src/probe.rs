@@ -117,6 +117,19 @@ pub struct ProbeReport {
     pub insets: Option<Insets>,
     /// 一句"这次探测本身有没有失败"。有它就不必靠空表猜根因。
     pub session_error: Option<String>,
+    /// 托盘那一枚符号（`shell32.dll!Shell_NotifyIconW`）的可见性。**三档而不是两档**：
+    ///
+    /// * `None` = 连 `shell32.dll` 的模块句柄都没拿到 ⇒ **这一格没有读数**；
+    /// * `Some(false)` = 句柄在而这个名字不在 ⇒ 真读数（Win2000 之前的 shell32 就是这样）；
+    /// * `Some(true)` = 在。
+    ///
+    /// 为什么它不在 [`Symbols`] 里而 `Symbols` 全是 `bool`：那四枚是**运行时解析**的，而这个名字
+    /// 是**静态导入**的（`window.rs` 直接调它，导入表里就写着 `shell32.dll`）⇒ 探针在这里读到的
+    /// 恒为"在"，它证的是「这台机器的 shell32 加载得出、这个名字给得出」，不是「这台机器支持托盘
+    /// 吗」这种要版本判定的问题。把它塞进 `Symbols` 会让那一格的 `false` 语义（"本进程解析不到"）
+    /// 和 `None` 语义（"没句柄"）混成同一个 `false` —— `read_symbols` 那条"两者不能同形"的纪律
+    /// 就是这么写的。
+    pub shell_notify_icon: Option<bool>,
 }
 
 impl ProbeReport {
@@ -130,6 +143,7 @@ impl ProbeReport {
             symbols: Symbols::default(),
             insets: None,
             session_error: Some(msg.to_string()),
+            shell_notify_icon: None,
         }
     }
 
@@ -285,6 +299,37 @@ pub fn format_report(r: &ProbeReport) -> String {
         "  没查：DWM 合成状态（layered window 不依赖合成，而查它要给导入表添 dwmapi.dll ⇒ 白名单整张重拿；这一格答不了这里要答的问题）"
     );
 
+    // ── 5. 托盘 ──
+    let _ = writeln!(s, "== 托盘（shell32）");
+    match r.shell_notify_icon {
+        Some(true) => {
+            let _ = writeln!(
+                s,
+                "  Shell_NotifyIconW 解析得到 ⇒ 这一枚符号挂得上（图标画成什么样、托盘区在不在，探针看不见）"
+            );
+        }
+        Some(false) => {
+            let _ = writeln!(
+                s,
+                "  Shell_NotifyIconW 解析不到 ⇒ 这个 shell32 没有托盘那扇门（宠物照跑，图标挂不上）"
+            );
+        }
+        // 与第 4 节同一条纪律：**没有读数**不许写成"解析不到"。
+        None => {
+            let _ = writeln!(
+                s,
+                "  没查（shell32.dll 在本进程里没有模块句柄）⇒ 这一格没有读数"
+            );
+        }
+    }
+    // 恒真的东西不许当判据（`probe_ok` 里没有它）：这个名字是**静态导入**的，能跑到这一行就说明
+    // shell32 已经加载、名字已经在。这一节的用处 = 那枚"解析不到"真出现时（老 shell32、被劫持的
+    // 加载路径）**当场出声**，以及把"我们开始用 shell32 了"这件事落成一句现场读数。
+    let _ = writeln!(
+        s,
+        "  没查：托盘区此刻存不存在（那要问 explorer ⇒ 引 COM 那一族依赖、白名单整张重拿；而这一格的答案也不改变客户端要做的事）"
+    );
+
     let _ = writeln!(
         s,
         "== 判定：舞台={:?}、分层窗口={}、DPI={} ⇒ {}",
@@ -357,6 +402,7 @@ pub fn collect(
         symbols,
         insets,
         session_error: None,
+        shell_notify_icon: read_shell_symbol(),
     }
 }
 
@@ -415,6 +461,23 @@ fn read_symbols() -> Option<Symbols> {
     })
 }
 
+/// 托盘那一枚符号单独一次读取，**不**并进 [`read_symbols`]：那四枚同属 user32、共用一枚句柄，
+/// 句柄拿不到时整格作废（`collect` 走 `session_error`）。而这里的失败形状必须是**另一档**
+/// —— "shell32 打不开"只让托盘那一格没读数，不该把前面四节的读数一起带走。
+/// 点名的仍是**DLL 名**（同一条陷阱 ④：`null` 拿回来的是 `.exe` 模块，`Shell_NotifyIconW`
+/// 不在它的导出表里 ⇒ 那条"解析不到"会是又一次假阴性）。
+#[cfg(windows)]
+fn read_shell_symbol() -> Option<bool> {
+    let name = crate::windx::wide("shell32.dll");
+    let shell: HMODULE = unsafe { GetModuleHandleW(name.as_ptr()) };
+    if shell.is_null() {
+        return None;
+    }
+    let mut sym = b"Shell_NotifyIconW".to_vec();
+    sym.push(0);
+    Some(unsafe { GetProcAddress(shell, sym.as_ptr()) }.is_some())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -459,17 +522,19 @@ mod tests {
             symbols: all_symbols(),
             insets,
             session_error: None,
+            shell_notify_icon: Some(true),
         }
     }
 
-    /// 四节标题**恒**存在，且顺序固定。存在的理由不是排版偏好：Phase B 脚本与人都按
+    /// 五节标题**恒**存在，且顺序固定。存在的理由不是排版偏好：Phase B 脚本与人都按
     /// `== <节>` 找数，缺节 = 那一格从来没被读。
     ///
-    /// ⚠️ 判定行也以 `== ` 开头（它是这张表的最后一行），所以这里数的是**六**行而不是四行。
-    /// 断言写成"前五行的内容 + 第六行是判定"，而不是把判定行的整句文本钉死 —— 后者会把三个
+    /// ⚠️ 判定行也以 `== ` 开头（它是这张表的最后一行），抬头那行 `== opet-overlay-win32 --probe`
+    /// 也算，所以这里数的是**七**行：抬头 + 五节 + 判定。
+    /// 断言写成"前六行的内容 + 第七行是判定"，而不是把判定行的整句文本钉死 —— 后者会把三个
     /// 读数一起钉住，那正是下面几条测例各自要单独打的东西。
     #[test]
-    fn the_four_sections_are_always_there_in_order() {
+    fn the_five_sections_are_always_there_in_order() {
         let txt = format_report(&report(
             vec![mon(r"\\.\DISPLAY1", 0, 0, 1920, 1080, true)],
             Some(r"\\.\DISPLAY1"),
@@ -478,22 +543,55 @@ mod tests {
         let secs: Vec<&str> = txt.lines().filter_map(|l| l.strip_prefix("== ")).collect();
         assert_eq!(
             secs.len(),
-            6,
+            7,
             "判定行之外多/少了一节，或某节标题不再是行首: {txt}"
         );
         assert_eq!(
-            secs[..5],
+            secs[..6],
             [
                 "opet-overlay-win32 --probe",
                 "显示器（GDI 枚举，物理像素）",
                 "DPI",
                 "留白（舞台那台，逻辑像素）",
                 "分层窗口",
+                "托盘（shell32）",
             ],
             "{txt}"
         );
-        assert!(secs[5].starts_with("判定："), "{txt}");
+        assert!(secs[6].starts_with("判定："), "{txt}");
         assert!(txt.ends_with("⇒ PASS\n"), "{txt}");
+    }
+
+    /// 托盘那一格的**三档**形状，其中两档在这台机器上永远不会自己出现，所以只能注入。
+    /// 判据点：`Some(false)` 要说"解析不到"（真读数），`None` 要说"这一格没有读数"
+    ///（没句柄）—— 两者同形就是 M7 那条仪器假阴性同族的复发。判定行不许被它翻转：
+    /// 静态导入的名字恒真，恒真的东西当判据 = 假门禁。
+    #[test]
+    fn the_tray_cell_has_three_shapes_and_gates_nothing() {
+        let mk = |v: Option<bool>| {
+            let mut r = report(vec![mon("m", 0, 0, 1920, 1080, true)], Some("m"), Some(96));
+            r.shell_notify_icon = v;
+            format_report(&r)
+        };
+        let yes = mk(Some(true));
+        assert!(yes.contains("Shell_NotifyIconW 解析得到"), "{yes}");
+        assert!(!yes.contains("解析不到"), "{yes}");
+
+        let no = mk(Some(false));
+        assert!(no.contains("Shell_NotifyIconW 解析不到"), "{no}");
+
+        let none = mk(None);
+        assert!(none.contains("这一格没有读数"), "{none}");
+        assert!(!none.contains("Shell_NotifyIconW 解析不到"), "{none}");
+
+        // 三档都退 PASS：托盘不在 `probe_ok` 的式子里。
+        for (v, txt) in [(Some(true), yes), (Some(false), no), (None, none.clone())] {
+            assert!(
+                txt.ends_with("⇒ PASS\n"),
+                "托盘档 {v:?} 翻动了判定行 ⇒ `probe_ok` 被写脏了: {txt}"
+            );
+        }
+        assert!(!none.contains("⇒ FAIL"), "没有读数不许变成失败: {none}");
     }
 
     /// 留白那一节必须**复述真跑那一条式子**：现量 40 物理 px、scale 1.0 ⇒ `40（现量）`，
@@ -552,7 +650,7 @@ mod tests {
         assert!(format_report(&no_ulw).ends_with("⇒ FAIL\n"));
     }
 
-    /// 一台都没有 = `session_error` 那一条路径：正文只有**一句**，四节标题一个都不打。
+    /// 一台都没有 = `session_error` 那一条路径：正文只有**一句**，五节标题一个都不打。
     /// 半张长得像读数的表比一句话危险得多（`AGENTS.md` 沉默降级那一族）。
     #[test]
     fn an_unavailable_probe_says_one_sentence() {

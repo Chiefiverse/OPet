@@ -235,7 +235,9 @@ mod win {
     use crate::settings;
     use crate::stage::{Stage, Worn};
     use crate::summary;
-    use crate::window::{Client, DpiPath, Events, SurfaceKind, TimerPath, Wake, set_dpi_awareness};
+    use crate::window::{
+        Client, DpiPath, Events, SurfaceKind, TimerPath, TrayIcon, Wake, set_dpi_awareness,
+    };
     use overlay_report::{
         BodyCandidate, BodyChoice, Gacha, SwapBody, album_rows, db_body_row, discover_pets,
         grids_swappable, pet_root, plan_body_override, plan_swap_body, published_rates_lines,
@@ -724,6 +726,26 @@ mod win {
         pending_menu_toggle: bool,
         /// `Close`/`Quit` 行同款的两面旗：点在 `press` 派发那一刻记下，环外收尾。
         pending_menu_close: bool,
+        /// 托盘图标的"该开菜单了"旗（㉗），与上面两面旗同一条纪律：`TrackPopupMenu` 要
+        /// `&mut Client`，而 `WM_APP+1` 的回调跑在 `pump` 内部。
+        ///
+        /// ⚠️ 与 `pending_panel` 同款的"后一次覆盖前一次"（不是排队）：弹窗本身是模态的，
+        /// 一次只可能有一个在被点，排队那两份的语义反而是"关掉之后又自动弹一次"。
+        pending_tray_menu: bool,
+        /// 托盘此刻在不在托盘区里（`tray_add` 成功才置真）。**注册失败不重试、不报错退出**：
+        /// 那一格的形状是"宠物照跑，托盘没有"，与硬约束 3 同向；它唯一的后果是让
+        /// [`App::sync_tray`] 知道下一次该走 add 而不是 modify。
+        tray_on: bool,
+        /// 该重新从像素派生一次托盘图标了（启动后第一帧、换本体、换 DPI 三处写它）。
+        ///
+        /// 为什么是旗而不是在三个地方各调一次 `sync_tray(client)`：图标读的是
+        /// `stage_buf` 里**已经交出去的那份像素**，而那三个时刻各自后面都紧跟一次
+        /// `present`（`swap_body` 之后是下一格重绘、DPI 之后是 `apply_dpi` 的 resize+present）
+        /// ⇒ 当场取像素会拿到"新清单 + 旧像素"那一格。旗落在 `round` 末尾 = 永远是画完之后的事。
+        ///
+        /// ⚠️ 消费它还要再过一道 `force_draw` 闸（见 [`App::sync_tray`]）：`round` 末尾不等于
+        /// "本轮画过"，那一格重绘可能落在**下一轮**的第一个 tick。
+        tray_pending: bool,
         /// 退出请求（菜单"退出"行 = `--seconds` 之外的第二个退出路径，照 Wayland `quit_pet`）。
         /// `round` 读到它 ⇒ 关面、返回"该停了"，`drive` 走 `request_quit`，**摘要照打**。
         exit_requested: bool,
@@ -1060,6 +1082,10 @@ mod win {
                     pending_panel: None,
                     pending_menu_toggle: false,
                     pending_menu_close: false,
+                    pending_tray_menu: false,
+                    // 托盘第一航：等第一次 `present` 之后由 `sync_tray` 注册（旗的理由见字段）。
+                    tray_on: false,
+                    tray_pending: true,
                     exit_requested: false,
                     audio: audio_dir
                         .and_then(|dir| crate::audio::AudioPlayer::new(dir, audio_volume)),
@@ -1102,6 +1128,9 @@ mod win {
             }
             if std::mem::take(&mut self.pending_menu_close) {
                 self.close_menu(client);
+            }
+            if std::mem::take(&mut self.pending_tray_menu) {
+                self.open_tray_menu(client)?;
             }
             if self.pending_panel.is_some() {
                 // 面板的建窗/关窗，以及"开面板必先关菜单"那一句，都落在这一格（回调里办不了，
@@ -1159,6 +1188,9 @@ mod win {
             // 顺序在菜单之后而不是之前 —— 两块面互斥（`apply_panel` 已经把菜单关掉了），
             // 所以这一轮实际只有一块面有活干，谁先谁后不影响读数，只影响日志里两行的先后。
             self.update_panel(client);
+            // 托盘图标排在**所有出图之后**：它读的就是这一轮真正交出去的那份像素（字段注释里
+            // 那条"新清单 + 旧像素"的形状）。没有旗时这一句就是一次 `is_false` 检查。
+            self.sync_tray(client);
             Ok(true)
         }
 
@@ -1341,6 +1373,11 @@ mod win {
                 (_, true) => self.rect_frame(client),
             }
             self.source = Source::Replay;
+            // 托盘图标跟着换一次：`SM_CXSMICON` 是**按 DPI 的**（同一块屏换缩放，系统要的
+            // 图标边长就变），拿旧档烘的那一张在新档上是糊的 —— 而"糊不糊"只有眼睛判得了
+            // （㉗ 的 Win11 屏上证人那一格）。旗排在上面那次重画之后 ⇒ `round` 末尾的
+            // `sync_tray` 读到的是新几何的像素，不是 `resize` 刚清过的那一块全透明。
+            self.tray_pending = true;
             Ok(())
         }
 
@@ -2685,6 +2722,10 @@ mod win {
             // 的合法领地 = 签名与 `drawn_cell` 都看不见的那些像素"。
             self.drawn_cell = None;
             self.force_draw = true;
+            // 托盘跟着换一只：`szTip` 里写的是本体 `id`，图标是从这一份像素派生的 ⇒ 不换 =
+            // 屏上是新宠物、托盘悬停写着旧那只（两个事实源）。旗不在这里直接调 `sync_tray`：
+            // 上面那两行只保证"**下一格**出图"，而本轮可能一个 tick 都没有 ⇒ 见字段注释那条闸。
+            self.tray_pending = true;
 
             // —— 第 8 步：**账排最后**（先像素后账，[`Self::persist_worn`] 同一条口径）。
             self.persist_body(&name);
@@ -2877,6 +2918,73 @@ mod win {
             }
         }
 
+        // ───────────────────────── 托盘（㉗） ─────────────────────────
+
+        /// 托盘菜单：把现有标签摆出去，点中的那一行交回**同一个** `dispatch_menu`。
+        ///
+        /// 三件事写在这里的理由：
+        /// * 先 `close_menu`：屏上那张自绘菜单与这张原生菜单是两套绘制、同一批行 ⇒ 同屏两份
+        ///   就是"点的是上面那块的行、改的是下面那块的内容"（`apply_panel` 那条互斥纪律的同族）。
+        /// * 标签只来自 [`crate::tray::menu_rows`]（内部走 `MenuItem::label`）⇒ **零新字形**，
+        ///   这一格不动字体账（`AGENTS` 现场事实第 8 条那个触发条件问的是"屏上出现子集之外的字"）。
+        /// * 派发只有 [`App::dispatch_menu`] 一条门：同一行在托盘与屏上菜单上必须逐字同效。
+        ///
+        /// ⚠️ 返回前这里已经**阻塞**过一次原生消息环（`Client::tray_menu` 是模态的），所以
+        /// `round` 开头那句 `Instant::now()` 到这里的间隔可能是一整段人思考的时间。这不是 bug
+        /// 而是这条路的固有形状：`dt` 在步进那一格被夹进 0.25 s，菜单开一分钟也只补那一截。
+        fn open_tray_menu(&mut self, client: &mut Client) -> Result<(), String> {
+            self.close_menu(client);
+            let rows = crate::tray::menu_rows(self.ui.lang);
+            match client.tray_menu(&rows)? {
+                Some(item) => {
+                    eprintln!("ui: 托盘菜单 ⇒ {item:?}");
+                    self.dispatch_menu(item);
+                }
+                // 按 Esc / 点了别处 = 一次正常交互，不是失败：只出声，不置旗、不派发。
+                None => eprintln!("ui: 托盘菜单 ⇒ 没选"),
+            }
+            Ok(())
+        }
+
+        /// 从**这一轮真正交出去的那份像素**派生托盘图标：首次 = 注册，之后 = 换。
+        ///
+        /// 三条设计线，每条对一个"看不见的症状"：
+        /// * 像素源是 `stage_buf`（已含配件与舞层）而不是图集原始格 ⇒ 托盘上就是屏上那只，
+        ///   而"屏上换了帽子、托盘还是光头像"这类分叉结构上不可能出现。
+        /// * `from_cell` 失败 ⇒ 换系统通用图标并**出声**（[`TrayIcon::fallback`]）。挂一个空
+        ///   `hIcon` 的形状是"进程活着、托盘里什么也没有"，那是 `window.rs` 里"面没开 = 错误
+        ///   而不是静默"的同族。
+        /// * `tray_add` 失败 ⇒ `tray_on` 留在 `false` 且**此后不再试**：托盘起不来不许带走宠物
+        ///   （硬约束 3 的反向用法），也不许变成每轮一次的重试风暴。
+        fn sync_tray(&mut self, client: &mut Client) {
+            if !self.tray_pending {
+                return;
+            }
+            // 第二道闸 = 本轮的出图需求已经了结。`round` 末尾**不等于**"这一轮换完像素了"：
+            // `swap_body` 只写 `drawn_cell = None` + `force_draw = true`，真正重绘在**下一轮**
+            // 的第一个 tick。少了这一句，换本体后图标会定格在旧那只身上（而旗已经吃掉 ⇒ 不再来）。
+            // Present 失败时 `force_draw` 留在真，图标跟着下一格一起追平，不会永久搁下。
+            if self.force_draw {
+                return;
+            }
+            self.tray_pending = false;
+            let tip = crate::tray::tip(&self.body_id);
+            let (w, h) = self.stage_buf.frame().surface_phys();
+            let icon = match TrayIcon::from_cell(self.stage_buf.bytes(), w as u32, h as u32) {
+                Ok(ic) => ic,
+                Err(e) => TrayIcon::fallback(&e),
+            };
+            let r = if self.tray_on {
+                client.tray_modify(icon, &tip)
+            } else {
+                client.tray_add(icon, &tip)
+            };
+            match r {
+                Ok(()) => self.tray_on = true,
+                Err(e) => eprintln!("ui: {e} ⇒ 托盘图标没挂上（宠物照跑，本轮之后不重试）"),
+            }
+        }
+
         // ───────────────────────── 菜单点击分派 ─────────────────────────
 
         /// 菜单行分派（Wayland `on_menu_press` 的 Windows 版）。
@@ -2896,6 +3004,10 @@ mod win {
         ///
         /// 曾经挂在这一臂上的那句"欠的行**只出声 stderr，不在屏上发明新字**"仍然成立，
         /// 只是 M7b 之后它没有使用者了 —— 屏上每一个格子背后都有一件真会办的事。
+        ///
+        /// ⚠️ ㉗ 起**两个调用方**共用这一条门（屏上自绘菜单的 `Events::press` 臂 + 托盘原生菜单
+        /// [`App::open_tray_menu`]）⇒ 同一行在两面上必须逐字同效，任何"托盘那一行少做一件事"
+        /// 的形状都要另开一条门，不许在这里按来源分叉。
         fn dispatch_menu(&mut self, item: MenuItem) {
             match item {
                 MenuItem::Close => self.pending_menu_close = true,
@@ -3153,6 +3265,13 @@ mod win {
             if kind.is_pet() {
                 self.pending_scale = Some(scale);
             }
+        }
+
+        fn tray_tapped(&mut self) {
+            // 左键与右键都只置这一面旗（哪一路该开菜单在 `tray::decode_hit` 里已经判完）。
+            // 双击/中键根本走不到这里 —— 它们在 `decode_hit` 就是 `Ignore`，而那条裁决
+            // 不带墙钟，所以"要不要把双击当第二条路"这个问题在这里不存在（㉗ 拍板③）。
+            self.pending_tray_menu = true;
         }
     }
 

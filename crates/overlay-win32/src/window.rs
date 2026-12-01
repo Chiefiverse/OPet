@@ -52,7 +52,7 @@
 use std::ffi::c_void;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, SIZE, WAIT_FAILED,
+    CloseHandle, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, SIZE, TRUE, WAIT_FAILED,
     WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
@@ -69,20 +69,27 @@ use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows_sys::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    Shell_NotifyIconW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
-    GetWindowLongPtrW, HTCLIENT, HTTRANSPARENT, IDC_ARROW, IsWindowVisible, LoadCursorW,
-    MA_NOACTIVATE, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW,
-    PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SW_SHOWNA, SetProcessDPIAware,
-    SetWindowLongPtrW, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow,
-    WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_QUIT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOPMOST,
-    WS_POPUP,
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyMenu, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetSystemMetrics,
+    GetWindowLongPtrW, HICON, HTCLIENT, HTTRANSPARENT, ICONINFO, IDC_ARROW, IDI_APPLICATION,
+    IsWindowVisible, LoadCursorW, LoadIconW, MA_NOACTIVATE, MF_SEPARATOR, MF_STRING, MSG,
+    MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW,
+    PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SM_CXSMICON, SW_SHOWNA, SetForegroundWindow,
+    SetProcessDPIAware, SetWindowLongPtrW, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenu, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_CAPTURECHANGED, WM_CLOSE,
+    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_NULL, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::layout::scale_from_dpi;
 use crate::windx::{lparam_x, lparam_y, wide};
+use overlay_common::ui::menu::MenuItem;
 
 /// 窗口类名。
 ///
@@ -298,6 +305,16 @@ pub trait Events {
     /// 缩放换了（只有 [`DpiPath::PerMonitorV2`] 那一档会走到这里）。
     /// 业务侧要按新 scale 重算那一面的 `Frame` 尺寸、请求一次 [`Client::resize`] 并重画。
     fn dpi_changed(&mut self, kind: SurfaceKind, scale: f32);
+    /// 托盘图标上发生了一次**该开菜单**的点击（`WM_APP+1` 经 [`crate::tray::decode_hit`] 放行）。
+    ///
+    /// 这一格**只报"该开菜单了"，不开菜单、也不派发任何动作**，理由与 `app.rs` 里那条
+    /// `pending_menu_toggle` 的"延迟一拍"纪律逐字同条：`TrackPopupMenu` 要 `&mut Client`，
+    /// 而回调跑在 [`Client::pump`] 内部、那时 `Client` 与 `App` 都被借用着。晚一拍没有手感代价：
+    /// `pump` 正是被这条消息叫醒的，返回后的第一件事就是它。
+    ///
+    /// 为什么带默认实现 = **不理**：托盘只挂在本体面那扇窗上（`NOTIFYICONDATAW.hWnd`），
+    /// 而 `examples/two_windows.rs` 那类只关心几何的实现者不该被迫回答一个它没有的面。
+    fn tray_tapped(&mut self) {}
 }
 
 /// 一次唤醒的原因。
@@ -865,6 +882,233 @@ impl Drop for Clock {
     }
 }
 
+// ─────────────────────────── 托盘图标 ───────────────────────────
+
+/// ⚠️ **抄错的数字在这里变成"编不过"，而不是"托盘点了没反应"**。
+///
+/// [`crate::tray`] 要在 Linux 宿主上跑测例，而 `windows-sys` 是本 crate 的 **windows-only**
+/// 依赖（`Cargo.toml` 的 `[target.'cfg(windows)'.dependencies]`）⇒ 那边那几个消息号是
+/// **手抄的字面量**，宿主构建对不了表。这一组编译期断言在 Windows 构建上逐个对：抄错的后果
+/// 从"最难复现的那类症状"（点不动 / 每条消息都被当托盘回调）降级成一条构建错误。
+/// 同一个理由见 `probe.rs` 对四枚 user32 符号的处理。
+const _: () = assert!(crate::tray::WM_APP == windows_sys::Win32::UI::WindowsAndMessaging::WM_APP);
+const _: () = assert!(crate::tray::WM_USER == windows_sys::Win32::UI::WindowsAndMessaging::WM_USER);
+const _: () = assert!(
+    crate::tray::TRAY_MESSAGE == crate::tray::WM_APP + 1 && crate::tray::TRAY_MESSAGE < 0xC000
+);
+const _: () = assert!(crate::tray::WM_LBUTTONUP == WM_LBUTTONUP);
+const _: () = assert!(crate::tray::WM_LBUTTONDBLCLK == WM_LBUTTONDBLCLK);
+const _: () = assert!(crate::tray::WM_RBUTTONUP == WM_RBUTTONUP);
+const _: () =
+    assert!(crate::tray::WM_MBUTTONUP == windows_sys::Win32::UI::WindowsAndMessaging::WM_MBUTTONUP);
+const _: () = assert!(
+    crate::tray::WM_CONTEXTMENU == windows_sys::Win32::UI::WindowsAndMessaging::WM_CONTEXTMENU
+);
+
+/// 托盘上那枚图标，连同它背后那两张位图：**一个所有权单元，不是一个句柄加三个字段**。
+///
+/// 写成 `Client` 上的三个裸字段就能出现"位图先没了而图标还挂在 shell 上"，它的症状不是崩，
+/// 是"托盘里那个图案不再更新"—— 那种东西没人会回来查这一行，所以 `Drop` 把顺序钉在这里。
+///
+/// 像素**来自当前本体的图集格**（[`crate::tray::downsample_bgra`]），不是资产文件：全仓零
+/// 图标资产（`.ico` 一个都没有），而"托盘上就是屏上那只"只有派生能免费保证。手工放一张
+/// `.ico` 的下一种症状是"换成本体后托盘还是老虎"，而那格只有人眼看得见（= D5 那一族）。
+///
+/// ⚠️ 两张位图都用 **top-down**（`biHeight` 取负）：与 [`Window::make_dib`] 那条同族纪律
+/// —— 正高度 = bottom-up，届时"行 0 在顶部"这条约定会让图案上下颠倒，而**字节数、尺寸、
+/// 每一条宿主断言全绿**。颜色与掩码两张贴的是同一趟行序，所以就算系统对掩码另有解释，
+/// 两者也不会互相错位（错位 = 头顶透明、脚底不透明那种一眼假）。
+pub struct TrayIcon {
+    icon: HICON,
+    /// 兜底那枚是 `LoadIconW(IDI_APPLICATION)` 交回的**系统共享句柄**，文档明令不许
+    /// `DestroyIcon`（错的形状不是崩，是把别人也在用的句柄释放掉，症状落在别的进程里）
+    /// ⇒ "这颗归不归我删"必须是一个字段，而不是靠记住构造函数是哪一个。
+    shared: bool,
+    color: HBITMAP,
+    mask: HBITMAP,
+}
+
+impl TrayIcon {
+    /// 从**预乘 BGRA8** 的一格图集像素造图标。
+    ///
+    /// 入参口径 = `Stage` 手里那一份（`overlay_common::atlas` 解码后就是预乘，两种客户端
+    /// 都要它），所以这一步**不做**"先反预乘再降采样"—— [`crate::tray::downsample_bgra`]
+    /// 在预乘域里等权求平均，等价于按 alpha 加权，且输出的直通像素正是图标格式要的。
+    ///
+    /// 尺寸只问 `SM_CXSMICON` 一个：图标是方的，而 `SM_CYSMICON` 在这条路上只会多一个
+    /// 能不一致的事实源（拿宽度造正方形是 shell 自己的做法）。
+    pub fn from_cell(px: &[u8], w: u32, h: u32) -> Result<Self, String> {
+        // 度量拿不到时返回 **0**（那是合法值，不是错误码）⇒ 钳位交给 `icon_edge`。
+        let edge = crate::tray::icon_edge(unsafe { GetSystemMetrics(SM_CXSMICON) }.max(0) as u32);
+        let straight = crate::tray::downsample_bgra(px, w, h, edge, edge)?;
+        let side = edge as i32;
+
+        let dc = unsafe { GetDC(core::ptr::null_mut()) };
+        if dc.is_null() {
+            return Err("GetDC(null) 拿不到屏幕 DC ⇒ 造不出图标用的位图".to_string());
+        }
+        let (color, cbits) = match make_icon_dib(dc, side, 32) {
+            Ok(b) => b,
+            Err(e) => {
+                unsafe { ReleaseDC(core::ptr::null_mut(), dc) };
+                return Err(e);
+            }
+        };
+        let (mask, mbits) = match make_icon_dib(dc, side, 1) {
+            Ok(b) => b,
+            Err(e) => {
+                unsafe {
+                    DeleteObject(color);
+                    ReleaseDC(core::ptr::null_mut(), dc);
+                }
+                return Err(e);
+            }
+        };
+        // DC 在这里就归还：`CreateDIBSection` 交回的像素映射寿命归**位图**，不归 DC。
+        // 留着它的形状 = 一个进程级 DC 泄漏（症状要跑几小时才现形，而那时没人看这里）。
+        unsafe { ReleaseDC(core::ptr::null_mut(), dc) };
+
+        // 颜色：直通 BGRA 逐行照抄（两侧字节数由构造相等 = `edge × edge × 4`）。
+        // SAFETY: `straight.len()` 由 `downsample_bgra` 保证等于 `edge*edge*4`；`cbits` 由
+        // `make_icon_dib` 交回、寿命归 `color`；两段内存不同源（一是我们自己的 `Vec`，
+        // 一是系统给的映射）。
+        unsafe { core::ptr::copy_nonoverlapping(straight.as_ptr(), cbits, straight.len()) };
+
+        // 掩码（AND 那一半）：位 = 1 表示"这颗让背景透过来"。阈值 **128 = 半程取整**，与
+        // `atlas::ALPHA_HIT_THRESHOLD`（点击命中那把尺）**不是同一个问题** ⇒ 故意不共用常数；
+        // 共用之后的形状是"改了点击容差，顺带把图标边缘抠豁了"。
+        // 1bpp DIB 的行按 4 字节对齐，且**最高位是最左边的像素**（DIB 那套位序）。
+        let stride = edge.div_ceil(32) * 4;
+        let mut mask_bytes = vec![0u8; (stride * edge) as usize];
+        for y in 0..edge {
+            for x in 0..edge {
+                let a = straight[((y * edge + x) * 4 + 3) as usize];
+                if a < 128 {
+                    mask_bytes[(y * stride + x / 8) as usize] |= 0x80 >> (x % 8);
+                }
+            }
+        }
+        // SAFETY: `mask_bytes.len() == stride × edge`（上面刚按同一个式子分配）；`mbits`
+        // 寿命归 `mask`。两张贴的是同一趟 `y`（都 top-down）⇒ 图案与掩码不会互相错位。
+        unsafe { core::ptr::copy_nonoverlapping(mask_bytes.as_ptr(), mbits, mask_bytes.len()) };
+
+        let info = ICONINFO {
+            fIcon: TRUE,
+            // 热点只属于**光标**：`fIcon = TRUE` 时系统不读这两格，写 0 而不是留脏值。
+            // （本处一度按老资料写了 `fCutout: FALSE` —— 交叉编译当场把它否证了：
+            // `windows-sys 0.61.2` 的 `ICONINFO` 没有那个字段。**"照抄旧写法"在本项目
+            // 的口径是交叉 `check` 绿了才算数**，同一条先例见 `probe.rs` 的 DLL 名。）
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmColor: color,
+            hbmMask: mask,
+        };
+        let icon = unsafe { CreateIconIndirect(&raw const info) };
+        if icon.is_null() {
+            // 两张位图此刻仍无人拥有（`TrayIcon` 还没构造出来 ⇒ 它的 `Drop` 不会跑）⇒ 这一支
+            // 自己删。漏掉的形状是"每次建窗失败漏两张位图"，与上面 `Client::open` 那条注释同族。
+            unsafe {
+                DeleteObject(color);
+                DeleteObject(mask);
+            }
+            return Err(format!(
+                "CreateIconIndirect {edge}×{edge} 失败（GetLastError={:#X}）⇒ 托盘没有图案",
+                unsafe { GetLastError() }
+            ));
+        }
+        Ok(TrayIcon {
+            icon,
+            shared: false,
+            color,
+            mask,
+        })
+    }
+
+    /// 兜底：系统那枚通用图标。**必须出声**（`NIF_ICON` 置位而图案是通用方块 = 用户看得见的
+    /// 降级，但"进程活着、托盘里是个方块"与"造图标失败"在屏上是一样的）。
+    pub fn fallback(why: &str) -> Self {
+        eprintln!("托盘图标降级为系统通用图案：{why}");
+        TrayIcon {
+            // `hWnd = NULL` 在这一调用里是合法的（`LoadIconW` 不需要窗口，与
+            // `probe.rs` 那条"必须点名 DLL"的陷阱不同源 —— 这里读的是系统资源不是符号表）。
+            icon: unsafe { LoadIconW(core::ptr::null_mut(), IDI_APPLICATION) },
+            shared: true,
+            color: core::ptr::null_mut(),
+            mask: core::ptr::null_mut(),
+        }
+    }
+
+    /// 交给 `NOTIFYICONDATAW.hIcon` 的那枚句柄。
+    pub fn handle(&self) -> HICON {
+        self.icon
+    }
+}
+
+impl Drop for TrayIcon {
+    /// 先 `DestroyIcon`（shell 那侧的引用由 `NIM_DELETE` 断，本函数只放我们自己的副本），
+    /// 再删两张位图 —— 顺序写反就是"位图先没了而图标还引用它"。
+    ///
+    /// ⚠️ 本批只有一条路径会走到这里：图标只在注册托盘时造一次，换本体后重造（`NIM_MODIFY`）
+    /// 时旧的那枚随字段被赋值而析构 ⇒ **"每换一次本体漏一枚图标"** 的形状由这个 `Drop` 挡。
+    fn drop(&mut self) {
+        unsafe {
+            if !self.icon.is_null() && !self.shared {
+                DestroyIcon(self.icon);
+            }
+            if !self.color.is_null() {
+                DeleteObject(self.color);
+            }
+            if !self.mask.is_null() {
+                DeleteObject(self.mask);
+            }
+        }
+    }
+}
+
+/// 造一张 **top-down** 的图标位图（32bpp 颜色，或 1bpp 掩码）。
+///
+/// 与 [`Window::make_dib`] 同一条负高度纪律，但**故意不复用它**：那一只是选进 `mem_dc`
+/// 长期驻留的（`UpdateLayeredWindow` 每次都要它），这一张只活到 `CreateIconIndirect` 返回，
+/// 而且选不选进 DC 都对结果没有影响 —— 合并成一只函数 = 给托盘图标带上"还占着一个 DC 槽"
+/// 这条它并不需要的性质。
+fn make_icon_dib(dc: HDC, side: i32, bpp: u32) -> Result<(HBITMAP, *mut u8), String> {
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: side,
+            biHeight: -side,
+            biPlanes: 1,
+            biBitCount: bpp as u16,
+            biCompression: BI_RGB,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        },
+        bmiColors: [Default::default(); 1],
+    };
+    let mut bits: *mut c_void = core::ptr::null_mut();
+    let dib = unsafe {
+        CreateDIBSection(
+            dc,
+            &raw const bmi,
+            DIB_RGB_COLORS,
+            &raw mut bits,
+            core::ptr::null_mut(),
+            0,
+        )
+    };
+    if dib.is_null() || bits.is_null() {
+        return Err(format!(
+            "CreateDIBSection {side}x{side} bpp={bpp} 失败（GetLastError={:#X}）⇒ \
+             托盘图标没有像素缓冲",
+            unsafe { GetLastError() }
+        ));
+    }
+    Ok((dib, bits as *mut u8))
+}
+
 /// 注册表 + 共享派发槽 + 定时线的组合体：这一层的唯一公共入口，也是 [`Window`] 与
 /// [`Slot`] **唯一的拥有者**。
 ///
@@ -879,6 +1123,14 @@ pub struct Client {
     wins: Vec<Box<Window>>,
     slot: Box<Slot>,
     clock: Clock,
+    /// 当前挂在托盘上的那个图标。**由本结构拥有**，不是"借给 shell 看一眼"：
+    /// `NIM_MODIFY` 之后才能析构旧的（`tray_modify` 那一格的次序注释），而 `NIM_DELETE`
+    /// 之后这一块才跟着走。放在 `Client` 里而不是 `App` 里，是因为这三条 `Shell_NotifyIconW`
+    /// 与它成对出现的时刻只有 `Client::drop`。
+    tray_icon: Option<TrayIcon>,
+    /// 有没有向 shell 要过那条记录。`tray_add` 与 `tray_delete` 是它唯一的两个写者
+    /// （第二次 `NIM_ADD` 的真实症状 = 托盘里两个图标，而它不会报错）。
+    tray_registered: bool,
 }
 
 impl Client {
@@ -915,6 +1167,8 @@ impl Client {
             wins: vec![win],
             slot,
             clock,
+            tray_icon: None,
+            tray_registered: false,
         })
     }
 
@@ -1088,6 +1342,220 @@ impl Client {
     pub fn request_quit(&mut self) {
         self.slot.quit = true;
     }
+
+    // ── 托盘（㉗）：三条 op 走同一扇门，菜单只在这里碰 `HWND` ────────────────────
+
+    /// `NIM_ADD` / `NIM_MODIFY` / `NIM_DELETE` **唯一**的 `Shell_NotifyIconW` 调用点。
+    ///
+    /// 为什么是一扇门而不是三个各写一遍的调用（这条与 `AGENTS` 里"像素与账各只有一处"同族）：
+    /// 那三个形状真正不同的只有 `dwMessage` 与 `uFlags`，而 `cbSize` / `hWnd` / `uID` /
+    /// `uCallbackMessage` 必须逐字相同 —— `uID` 漂了的形状是"改图标改不到那只"（不报错），
+    /// `cbSize` 漂了的形状是"整调用退 0"。共用一块结构 = 让类型系统说这句话，不让纪律说。
+    ///
+    /// `icon`/`tip` 为 `None` ⇒ 对应的 `NIF_*` 位**不置**。这一条不是省略号式的防御：
+    /// 置了位而不给值，shell 会拿结构里那个残留的 `hIcon`/`szTip` 去更新，而 `default()` 给的
+    /// 是 `null` 与空串 ⇒ 症状是"图标变白块"，与 [`TrayIcon::fallback`] 那句"面没开 = 错误
+    /// 而不是静默"同族。
+    ///
+    /// # Safety
+    /// 与整个文件同条：只在有窗口站的那台机器上调（本模块 `#[cfg(windows)]`）。
+    unsafe fn notify(
+        &mut self,
+        op: windows_sys::Win32::UI::Shell::NOTIFY_ICON_MESSAGE,
+        icon: Option<&TrayIcon>,
+        tip: Option<&str>,
+    ) -> Result<(), String> {
+        let hwnd = self
+            .window(SurfaceKind::Pet)
+            .ok_or("托盘拒绝：本体面没开 ⇒ `NOTIFYICONDATAW.hWnd` 无处可挂")?
+            .hwnd;
+        // `default()` = 全零（`windows-sys` 对这块结构写的正是 `mem::zeroed`），所以
+        // `Anonymous.uVersion` 停在 0 = **不设 `NOTIFYICON_VERSION_4`**：v4 换来的
+        // `NIN_SELECT` 我们没有使用者（不办双击），而它会把 `WM_LBUTTONDBLCLK` 换掉 ——
+        // 拿一个用不到的通知换一个已经在 `decode_hit` 里明确 Ignore 的码，是净亏。
+        // 四枚**逐字相同**的字段走初始化列表（一扇门的意义就在这四行：`uID` 漂了的形状是
+        // "改图标改不到那只"，`cbSize` 漂了的形状是"整调用退 0"）；条件性的 `hIcon`/`szTip`/
+        // `uFlags` 留在下面，它们本来就是三档差异的所在。
+        let mut d = NOTIFYICONDATAW {
+            cbSize: core::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: crate::tray::TRAY_ICON_ID,
+            uCallbackMessage: crate::tray::TRAY_MESSAGE,
+            ..Default::default()
+        };
+        let mut flags = NIF_MESSAGE;
+        if let Some(ic) = icon {
+            d.hIcon = ic.handle();
+            flags |= NIF_ICON;
+        }
+        if let Some(t) = tip {
+            // `szTip` 是定长 `[u16; 128]`（含尾 NUL），而 explorer 只画前 63 个字符 ——
+            // 装得下是因为 [`crate::tray::tip`] 只产 ASCII，但截断这一行仍然要写：
+            // 传超长串的那一天不该由内存布局来回答。
+            let w = wide(t);
+            let take = (w.len() - 1).min(d.szTip.len() - 1);
+            d.szTip[..take].copy_from_slice(&w[..take]);
+            flags |= NIF_TIP;
+        }
+        d.uFlags = flags;
+        if unsafe { Shell_NotifyIconW(op, &raw const d) } == 0 {
+            return Err(format!(
+                "Shell_NotifyIconW(op={op:#X}) 退 0（GetLastError={:#X}）",
+                unsafe { GetLastError() }
+            ));
+        }
+        Ok(())
+    }
+
+    /// 挂上托盘图标（进程内一次）。失败往上送，**由调用方决定"没有托盘继续跑"**：
+    /// 硬约束 3 是"宠物崩溃不能影响桌面"，反过来"托盘起不来"也不该带走宠物。
+    pub fn tray_add(&mut self, icon: TrayIcon, tip: &str) -> Result<(), String> {
+        if self.tray_registered {
+            return Err(
+                "托盘已注册 ⇒ 换图标走 `tray_modify`。第二次 `NIM_ADD` 不报错，它叠出**两个图标**。"
+                    .to_string(),
+            );
+        }
+        unsafe { self.notify(NIM_ADD, Some(&icon), Some(tip)) }?;
+        self.tray_icon = Some(icon);
+        self.tray_registered = true;
+        Ok(())
+    }
+
+    /// 换图标 + 换 tooltip（换本体、换 DPI 之后走这条）。
+    ///
+    /// ⚠️ **成功之后**才让旧 `TrayIcon` 析构（就是下面那一行赋值）：`NIM_MODIFY` 之前先
+    /// `DestroyIcon` 的形状是"shell 手里那个句柄已经失效"，而它的症状是一块白方块，
+    /// 调用返回 1（成功）。失败时新图标随参数析构、旧的那个继续在岗。
+    pub fn tray_modify(&mut self, icon: TrayIcon, tip: &str) -> Result<(), String> {
+        if !self.tray_registered {
+            return Err("托盘没注册 ⇒ 无从 modify（先 `tray_add`）".to_string());
+        }
+        unsafe { self.notify(NIM_MODIFY, Some(&icon), Some(tip)) }
+            .inspect_err(|_| eprintln!("托盘：`NIM_MODIFY` 失败 ⇒ 继续显示上一只本体的图标"))?;
+        self.tray_icon = Some(icon);
+        Ok(())
+    }
+
+    /// 摘掉图标。**幂等**（没注册过 = 成功），因为唯一的调用点在 [`Client::drop`]，
+    /// 而那条路也覆盖了"托盘从来没起来过"的失败轮。
+    ///
+    /// 注册旗无论成败都清：留着的下一步没有意义 —— 这里没有重试的机会（进程正在收尾），
+    /// 而"我们再删一次"的第二次 `NIM_DELETE` 只会得到一条 `false`。
+    pub fn tray_delete(&mut self) -> Result<(), String> {
+        if !self.tray_registered {
+            return Ok(());
+        }
+        let r = unsafe { self.notify(NIM_DELETE, None, None) };
+        self.tray_registered = false;
+        // 放在删除**之后**：`r` 失败时这块 `HICON` 也照样析构（我们要退出了，留着它没有
+        // 下一个读者），而成功时它已经不再被 shell 引用。两种次序都合法，写成一行是为了
+        // 让"没有第二处销毁图标"可被 grep 数出来。
+        self.tray_icon = None;
+        r
+    }
+
+    /// 在指针处弹出托盘菜单，返回点中的那一项（`None` = 按 Esc / 点别处关掉）。
+    ///
+    /// 菜单项与标签全由业务侧递进来（[`crate::tray::menu_rows`]）⇒ 这一格只懂 Win32 的
+    /// `HMENU`，不懂"跳舞是第几行"。分隔线的位置读 [`crate::tray::SEPARATOR_AT`]，
+    /// 命令号读 [`crate::tray::menu_id`]，回来再经 [`crate::tray::menu_item_from_id`] 反查
+    /// ⇒ 两侧共用同一张表，这里不复制任何一条语义。
+    ///
+    /// ⚠️ **这一句是模态的**：`TrackPopupMenu` 自己跑一个消息环，返回之前 [`Self::pump`]
+    /// 那一轮没有进展 ⇒ 宠物在菜单打开期间暂停（可等待计时器不被消费）。这是原生菜单的
+    /// 固有形状，登记在 §6.1.26 ㉗ 代价 1；不为它加第二条唤醒源。
+    /// 弹窗期间到达的消息会落进那个嵌套环，而回调里 [`events`] 拿到的是 `None`
+    /// （`pump` 返回时把 `Slot::ev` 清回了）⇒ 嵌套期间**不可能**派发业务，这是结构而不是运气。
+    pub fn tray_menu(&mut self, rows: &[(MenuItem, String)]) -> Result<Option<MenuItem>, String> {
+        let hwnd = self
+            .window(SurfaceKind::Pet)
+            .ok_or("tray_menu 拒绝：本体面没开 ⇒ 菜单无处可锚（`SetForegroundWindow` 要 hwnd）")?
+            .hwnd;
+        let menu = unsafe { CreatePopupMenu() };
+        if menu.is_null() {
+            return Err(format!(
+                "CreatePopupMenu 失败（GetLastError={:#X}）",
+                unsafe { GetLastError() }
+            ));
+        }
+        for (i, (_, label)) in rows.iter().enumerate() {
+            // 分隔线排在这一行的**前面**：`SEPARATOR_AT` 的语义就是"第 n 项之前画一条线"
+            // （`tray.rs` 那条 `the_separator_row_belongs_to_quit_and_has_no_command_id` 钉着它）。
+            if i == crate::tray::SEPARATOR_AT {
+                unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, core::ptr::null()) };
+            }
+            let text = wide(label);
+            // `MF_STRING` = 0u32，写成名字而不是数字：`AppendMenuW` 的 `uFlags` 那一格
+            // 同时装样式与位标志，拿 0 当"没样式"读会漏掉以后换成 `MF_OWNERDRAW` 的可能。
+            if unsafe {
+                AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    crate::tray::menu_id(i) as usize,
+                    text.as_ptr(),
+                )
+            } == 0
+            {
+                unsafe { DestroyMenu(menu) };
+                return Err(format!(
+                    "AppendMenuW 第 {i} 行（{label}）失败（GetLastError={:#X}）",
+                    unsafe { GetLastError() }
+                ));
+            }
+        }
+        // 指针位置**在这里**取，不由调用方传：从 `WM_APP+1` 到 `round` 落地隔了一拍，
+        // 传进来的那份是"上一拍的位置"。菜单该开在手现在在的地方。
+        let mut pt = POINT { x: 0, y: 0 };
+        if unsafe { GetCursorPos(&raw mut pt) } == 0 {
+            unsafe { DestroyMenu(menu) };
+            return Err(format!(
+                "GetCursorPos 失败（GetLastError={:#X}）⇒ 不知道往哪弹，不猜一个位置",
+                unsafe { GetLastError() }
+            ));
+        }
+        // 文档明写：`TrackPopupMenu` 之前把 owning 窗口设到前台，否则菜单点别处**不消失**
+        // （我们的窗口带 `WS_EX_NOACTIVATE`，正常路径永远拿不到前台 ⇒ 这一句是必须的）。
+        // 返回值不判：它失败的常见原因就是"别的进程刚拿了前台"，而那样的话下面的弹窗本身
+        // 仍然工作，为这个退一次菜单不值得，也不值得为它发明第二个事实源。
+        unsafe { SetForegroundWindow(hwnd) };
+        // `TPM_RETURNCMD` ⇒ 返回**命令号**而不是 BOOL（0 = 关掉没选 / 失败，两者靠
+        // `GetLastError` 分）。`TPM_RIGHTBUTTON` = 右键弹起时也能用高亮选择：托盘的右键
+        // 与左键开同一张菜单（`decode_hit` 两臂同判），不带它右键菜单就是选不动。
+        let cmd = unsafe {
+            TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                pt.x,
+                pt.y,
+                0,
+                hwnd,
+                core::ptr::null(),
+            )
+        };
+        let last = unsafe { GetLastError() };
+        // 先拆菜单再补那条 `WM_NULL`：`DestroyMenu` 失败 = 漏一个 GDI 对象（上限一万），
+        // 而它的失败没有可见症状 ⇒ 出声，不静默。
+        if unsafe { DestroyMenu(menu) } == 0 {
+            eprintln!(
+                "托盘菜单：DestroyMenu 失败（GetLastError={:#X}）⇒ 漏一个 GDI 对象",
+                unsafe { GetLastError() }
+            );
+        }
+        // 文档那条"弹窗属主必须收到一条消息才会及时收起菜单"：不给的话，用户点桌面时
+        // 菜单要等下一次输入才消失（看起来像"卡住的菜单"）。`WM_NULL` 落进
+        // `wnd_proc` 的 `_` 臂 ⇒ 交给 `DefWindowProcW`，不新增任何语义。
+        unsafe { PostMessageW(hwnd, WM_NULL, 0, 0) };
+        if cmd == 0 {
+            if last != 0 {
+                return Err(format!(
+                    "TrackPopupMenu 返回 0 且 GetLastError={last:#X} ⇒ 这是失败，不是\"没选\""
+                ));
+            }
+            return Ok(None);
+        }
+        Ok(crate::tray::menu_item_from_id(cmd as u32))
+    }
 }
 
 impl Drop for Client {
@@ -1100,6 +1568,14 @@ impl Drop for Client {
     /// 那时各窗的 `Window::slot` 还活着。次序写反（先放掉 slot）的症状不是崩在这一行，
     /// 是崩在窗口回调里（use-after-free 的教科书形状，与第一批那条是同一条）。
     fn drop(&mut self) {
+        // 托盘摘在**任何窗被销毁之前**：`NIM_DELETE` 认的是 `hWnd` + `uID`，而窗口一没，
+        // 那条记录就变成 shell 自己的一条孤儿（explorer 要等刷新才清 ⇒ "卸载了宠物，
+        // 托盘里还留着一只"）。这也是"进程退出后不留鬼图标"那格屏上证人的唯一收口点 ——
+        // 两条出口（`request_quit` 与菜单 `exit_requested`）最后都回到这里，
+        // `WM_DESTROY` 那一臂不是（它只在本体面在场时落旗，管不到图标）。
+        if let Err(e) = self.tray_delete() {
+            eprintln!("退出收尾：托盘摘除失败（{e}）⇒ 图标可能留在托盘里直到 explorer 刷新");
+        }
         for win in &mut self.wins {
             win.clear_userdata();
             unsafe { DestroyWindow(win.hwnd) };
@@ -1293,6 +1769,29 @@ unsafe extern "system" fn wnd_proc(
             // 给出一个错的尺寸。新尺寸的落地由 `dpi_changed` 的业务侧走 `resize` + `present`。
             // 顺带：这里不按 `wparam` 高位判"哪一边变了"，因为跨屏拖动会连发多条，
             // 而 `Window::resize` 是幂等的。
+            0
+        }
+        crate::tray::TRAY_MESSAGE => {
+            // 托盘回调（`NOTIFYICONDATAW.uCallbackMessage` 指到这里）。
+            // **这里不办事**，只转达"该开菜单了"：弹出要 `&mut Client`，而回调跑在 `pump`
+            // 内部（同 `WM_RBUTTONDOWN` 那一臂交 `pending_menu_toggle` 的理由）。
+            // `wParam` = 注册时那个 `uID`，`lParam` 的**低字**才是鼠标消息号 —— 高低字各是什么
+            // 由 [`crate::tray::decode_hit`] 裁决（宿主测例钉着），这里只判空。
+            //
+            // 判空不是装饰：`Client::drop` 里 `NIM_DELETE` 之前可能已经有一条托盘消息排在队里，
+            // 而那条消息的目标 hwnd 的 userdata 此刻还在（删除在前）—— 反过来若将来有人把次序
+            // 调了，这里得到的是空槽而不是崩（`events` 会顺着 `slot` 读野指针）。
+            if win.is_null() {
+                return 0;
+            }
+            if matches!(
+                crate::tray::decode_hit(wparam, lparam),
+                crate::tray::TrayHit::Menu
+            ) {
+                if let Some(ev) = unsafe { events(win) } {
+                    ev.tray_tapped();
+                }
+            }
             0
         }
         WM_CLOSE => {
