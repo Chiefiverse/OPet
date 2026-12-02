@@ -341,6 +341,36 @@ pub fn is_unlocked(conn: &Connection, pack_id: &str) -> Result<bool, String> {
         > 0)
 }
 
+// ---- ㉙ D17 版本判定（抽卡落盘开关的机制位；文案与名单 = 批2） ----
+
+/// 伪包 id：**完整版权益的载体**（D17 拍板 = 账本 entitlement 行）。它不是真的资产包，
+/// 不出现在 `packs/`、不进目录对表 ⇒ 只借 `--redeem`/`is_unlocked` 这条现成通道。
+pub const FULL_EDITION_PACK: &str = "opet_full";
+/// `license_state` 预留表的**首个用户**：版本标记键。
+pub const EDITION_KEY: &str = "edition";
+/// 唯一会锁落盘的标记值。谁写它（出厂 SQL / 首启写标）= 批2 拍板，本批只建机制。
+pub const EDITION_FREE: &str = "free";
+
+/// `opet_full` 当前有效吗（只有 `active` 算数；revoked/expired 回落锁）。
+pub fn full_edition_active(conn: &Connection) -> Result<bool, String> {
+    is_unlocked(conn, FULL_EDITION_PACK)
+}
+
+/// **这台存档禁禁止抽卡落盘？** 判定 = D17 拍板的极性：**fail-open、标记驱动**。
+///
+/// 只有「显式打了 `edition=free` 标记」**且**「`opet_full` 无 active 权益」才锁 ⇒
+/// 现存开发库 / Wine 十轮 / CI 都没有标记 = 全放行、零税（反向的 fail-closed 会把每台
+/// 开发机锁红，当场否决）。权益后到（装了完整版）自动解锁，标记不用回改。
+///
+/// ⚠ 本函数**只回答**，不改任何东西；翻转点在消费侧（`overlay_report::Gacha::connect`
+/// 与 `opet pull`），且只有那两处——形状测 `the_dry_run_flip_lives_only_in_ensure_gacha` 钉着。
+pub fn pull_persist_locked(conn: &Connection) -> Result<bool, String> {
+    if license_state_get(conn, EDITION_KEY)?.as_deref() != Some(EDITION_FREE) {
+        return Ok(false);
+    }
+    Ok(!full_edition_active(conn)?)
+}
+
 pub fn list(conn: &Connection) -> Result<Vec<Entitlement>, String> {
     let mut stmt = conn
         .prepare(
@@ -488,6 +518,50 @@ mod tests {
         )
         .unwrap();
         c
+    }
+
+    /// ㉙ D17 真值表：**fail-open、标记驱动**，五态各一条——
+    /// ① 无标记（开发库/Wine/CI 的形状 = 零税的那半）；② 显式 free 无权益（锁）；
+    /// ③ **别包权益 ≠ 完整版**（starter 不受染 = 防"随便一行权益就解锁"）；
+    /// ④ free + active `opet_full` ⇒ 解锁（权益后到自动生效，标记不回改）；
+    /// ⑤ 退款 revoked ⇒ 回落再锁；⑥ 标记非 free 值（"paid"）不触发锁。
+    #[test]
+    fn d17_pull_persist_locked_truth_table() {
+        let c = db();
+        c.execute(
+            "INSERT INTO content_packs(id, title, kind, store, pack_path) VALUES
+             ('opet_full','完整版','pets','free','license/opet_full'),
+             ('starter_01','入门包','pets','itch','packs/starter_01.petpack')",
+            [],
+        )
+        .unwrap();
+        assert!(
+            !pull_persist_locked(&c).unwrap(),
+            "无标记必须放行 = fail-open 极性"
+        );
+        license_state_set(&c, EDITION_KEY, EDITION_FREE).unwrap();
+        assert!(pull_persist_locked(&c).unwrap(), "free 且无 opet_full ⇒ 锁");
+        record_entitlement(&c, "starter_01", "free", None, 1).unwrap();
+        assert!(
+            pull_persist_locked(&c).unwrap(),
+            "别包权益解不开完整版 ⇒ 解锁源必须点名 opet_full"
+        );
+        let e =
+            record_entitlement(&c, FULL_EDITION_PACK, "redeem:code", Some("d17-e2e-1"), 2).unwrap();
+        assert!(
+            !pull_persist_locked(&c).unwrap(),
+            "权益到货即解锁，标记一个字不用动"
+        );
+        revoke(&c, e.id, 3).unwrap();
+        assert!(
+            pull_persist_locked(&c).unwrap(),
+            "退款 revoked 必须回落再锁"
+        );
+        license_state_set(&c, EDITION_KEY, "paid").unwrap();
+        assert!(
+            !pull_persist_locked(&c).unwrap(),
+            "只有 EDITION_FREE 这一个值触发锁"
+        );
     }
 
     fn pack_json(extra: &str) -> String {

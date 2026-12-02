@@ -34,7 +34,9 @@ use petcore::assets::{
 use petcore::gacha::{Catalog, ItemKind};
 
 use crate::db::{PackGrant, Store};
+use crate::keys::{self, Key};
 use crate::licenses::{ContentPack, Entitlement, record_entitlement, register_pack};
+use crate::pack_sig::{self, Verdict};
 use crate::paths::{AssetRoot, Env};
 
 /// 单包体积上限（§3.11.1）。判的是**解出来的字节总和**，不是 zip 文件本身的大小 ——
@@ -360,6 +362,12 @@ pub struct InstallOpts {
     pub force: bool,
     /// `--redeem CODE` ⇒ 权益来源记成 `redeem:CODE`；`None` 时按 `store` 推。
     pub redeem: Option<String>,
+    /// ㉙ 严格档（`--verify-signature`）：**缺附署也拒**。非严格档缺附署 = warn 后继续
+    /// （§3.11.2"第三方未验证"是特性）；坏签/表外钥/回执不符**两档都拒**，见 [`install`] 的门禁零。
+    pub verify_signature: bool,
+    /// 测试注入口：None = [`keys::OFFICIAL_KEYS`]。测例用临时钥匙签包，**不许**为了让测试
+    /// 过而动生产表（那会把"信任根"变成测试的私有财产）。
+    pub sig_keys: Option<&'static [Key]>,
 }
 
 /// [`install`] 的回执。字段全是**给人打的一行**，不是内部状态。
@@ -374,7 +382,12 @@ pub struct InstallOutcome {
     pub grant: PackGrant,
     /// `entitlements.source` 实际写了什么（一句话，含权益 id）。
     pub source: String,
+    /// ㉙ 附署判定的一行回执：`"ok keyid=<16位HEX> prehashed|legacy"` 或 `"absent"`。
+    /// 非 Ok 的四种失败到不了这里（[`install`] 门禁零在写盘之前就返 Err）。
+    pub sig: String,
     /// 第 4 步：`signature` 缺席 ⇒ 屏上要打"第三方未验证"（§3.11.2：这是特性不是漏洞）。
+    /// ⚠️ **㉙ 起主语换了**：判的是**附署文件缺席**（[`pack_sig::Verdict::Absent`]），不再是
+    /// manifest 里那枚回执 —— 回执可以是抄错的字符串，附署缺席才是"没经过验证"这个事实本身。
     pub unsigned: bool,
     /// 被 `--force` 从别人手里接管的项（`"kind/id"`）。
     pub took_over: Vec<String>,
@@ -421,7 +434,52 @@ pub fn install(
     // 写入点，两处不是冗余。
     petcore::assets::zip::check_safe_name(pack_id).map_err(|e| e.message())?;
 
-    // ---- 门禁一：内容预检 + 付费包撞池。放在最前面 ⇒ 坏包连暂存目录都不会建。----
+    // ---- 门禁零（㉙）：detached 附署验签。放在**所有内容门禁之前** ⇒ 坏签的包连内容预检
+    // 都不配走，tempdir 零写入。失败四档各自点名（bad / malformed / unknown-key /
+    // receipt-mismatch）；缺附署默认 warn 后继续（§3.11.2），`verify_signature` 严格档才拒。----
+    let keys = opts.sig_keys.unwrap_or(keys::OFFICIAL_KEYS);
+    let sidecar = pack_sig::sidecar_path(&pack.path);
+    let verdict = pack_sig::verify_file(
+        &pack.path,
+        &sidecar,
+        keys,
+        pack.manifest.signature.as_deref(),
+    );
+    let (unsigned, sig_line) = match &verdict {
+        Verdict::Ok { keyid, prehashed } => (
+            false,
+            format!(
+                "ok keyid={keyid:016X} {}",
+                if *prehashed { "prehashed" } else { "legacy" }
+            ),
+        ),
+        Verdict::Absent => {
+            if opts.verify_signature {
+                return Err(format!(
+                    "签名门禁（absent）: 附署 {} 不存在，而 --verify-signature 是严格档 ⇒ \
+                     整包拒绝，文件系统与账本都没动。",
+                    sidecar.display()
+                ));
+            }
+            (true, "absent".to_string())
+        }
+        other => {
+            // UnknownKey 单独措辞：keyid 按全仓唯一显示口径 `{:016X}` 打（Debug 的十进制
+            // 与台账/屏上对不上号 = 第二个事实源）。其余档 Debug 已带原值，点名够用。
+            if let Verdict::UnknownKey { keyid } = other {
+                return Err(format!(
+                    "签名门禁（unknown-key）: keyid={keyid:016X} 不在登记表 ⇒ 整包拒绝，\
+                     文件系统与账本都没动。"
+                ));
+            }
+            return Err(format!(
+                "签名门禁（{}）: {other:?} ⇒ 整包拒绝，文件系统与账本都没动。",
+                other.gate_name()
+            ));
+        }
+    };
+
+    // ---- 门禁一：内容预检 + 付费包撞池。----
     let check = pack.check(catalog);
     if !check.forbidden.is_empty() {
         return Err(format!(
@@ -510,7 +568,8 @@ pub fn install(
         title: pack.manifest.title.clone(),
         took_over,
         pixels_only,
-        unsigned: pack.manifest.signature.is_none(),
+        sig: sig_line,
+        unsigned,
         ..Default::default()
     };
     for t in targets.iter() {

@@ -111,6 +111,30 @@ windows-sys = { version = "=0.61.2", features = [
     "Win32_Security",
 ] }
 
+# 本项目**第五次**真加依赖（D17 实现面批1 ㉙ = .petpack 的 minisign 验签 + 签名 CLI）。
+# ⚠️ 下面的名单是**实测增量**（`cargo tree -p petstore` 前后 diff = 18 包进锁），不是照名字推算；
+# 许可证逐个读了盘上原文（`~/.cargo/registry/src/**/LICENSE*` + 目录 ls 核过 NOTICE/EXCEPTION 全无）：
+#   MIT-only：minisign 0.10.0 · ct-codecs 1.1.8 · generic-array 0.14.7
+#   Apache-2.0-only：rpassword 7.5.5 · rtoolbox 0.0.6（正文前 175 行与 windows-sys 那份已核实的
+#     标准 Apache-2.0 **逐字节同**（cmp 实测），只是省了 Appendix 用法指南 ⇒ 条款无改动；
+#     目录 ls 无 NOTICE ⇒ §4(d) 义务为空）
+#   BSD-3-Clause：subtle 2.6.1
+#   MIT OR Apache-2.0：scrypt 0.11.0 · pbkdf2 0.12.2 · digest 0.10.7 · block-buffer 0.10.4
+#     crypto-common 0.1.7 · hmac 0.12.1 · salsa20 0.10.2 · cipher 0.4.4 · inout 0.1.4
+#     sha2 0.10.9 · cpufeatures 0.2.17 · version_check 0.9.5 · getrandom 0.4.3（原 dev 线，升 normal）
+# **GPL-2-only 排除项零命中；零 C 依赖**（无 ring ⇒ 交叉链不动 DLL 白名单，实测仍归门禁第 5 步）。
+# **plan 预测被现场否证的一条**：侦察时按旧版记忆写「拖入 ed25519-dalek/blake2 族」——
+# 实测 0.10.0 把 Ed25519/Blake2b/SHA-512 **vendor 在 `src/crypto/` 里**（作者 = jedisct1 本人），
+# 外部依赖只剩 scrypt（读口令保护私钥用）+ rpassword + ct-codecs ⇒ dalek 族零进锁。
+# ⚠️ **老代 RustCrypto 双版本共存为真**（plan 预警兑现，登记不慌）：sha2 0.10.9 与钉死的
+# `sha2 = "=0.11.0"` 并存在同一张锁里（digest 0.10.7 vs 0.11.3 同）——scrypt 链停在老代，
+# 两条链互不可见 ⇒ 只要没人把 petstore 的 sha2 换成 0.10 就无一致性风险。
+# MSRV 逐个 `grep rust-version` 实测：声明的最高 = 1.85（rpassword/getrandom），其余未声明
+# ⇒ 都不高于本仓库 1.86，**不需要抬 MSRV**。
+# **钉死版本**的理由同 image-webp/rodio 那两条：这 crate 的**格式解析与签名实现就是判据的宾语**
+# （官方 minisign 文件格式的互操作），换版 = 换解析 = 官方向量三档测要全部重跑。
+minisign = "=0.10.0"
+
 petcore = { path = "crates/petcore" }
 petstore = { path = "crates/petstore" }
 overlay-common = { path = "crates/overlay-common" }

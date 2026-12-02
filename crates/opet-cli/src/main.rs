@@ -59,12 +59,15 @@ M4 可用（完整参数：`opet overlay --help`）：
 P1 可用（内容包，完整参数：`opet pack --usage`）：
   opet pack show|verify FILE
       只读预览与逐件预检（不解压、不开库）；verify 末行 GATE … result=PASS/FAIL
-  opet pack install FILE [--force] [--max-mb N]
+  opet pack install FILE [--force] [--max-mb N] [--verify-signature]
       装包并落盘到资产根 + 写库存（obtained_from='pack:<id>'）；被拒绝的包一个字都不留
+      附署 = 门禁零：坏签/表外钥/回执不符必拒；缺附署 warn 后照装，--verify-signature 翻成也拒
   opet pack list
       账本侧与磁盘侧并排 + 点名两侧差异（§9.2 第 20 条那条「互不相认」）
   opet pack uninstall PACK_ID
       按归属清单删，别人手工放的一律保留
+  opet pack sign FILE.petpack [--key PATH]
+      产官方形 detached 附署 .minisign + 打 keyid + 立刻自验；私钥未被 gitignore 命中 ⇒ 拒绝
 
 §3.12 控制套接字（完整参数：`opet ctl --usage`）：
   opet ctl [--socket PATH] [--timeout MS] <method> [json-params]

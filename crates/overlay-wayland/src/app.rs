@@ -3329,6 +3329,8 @@ impl App {
                     "gacha: 库已就绪（{}）",
                     self.opts.db.as_deref().unwrap_or("内存库：不写盘")
                 );
+                // ㉙ D17 唯一翻转点在 Gacha::connect 里；这里只把结果**并进来**（形状测钉死）。
+                self.dry_run = self.dry_run || g.dry_run;
                 self.gacha = Some(g);
                 self.ui_error = None;
                 true
@@ -4782,7 +4784,12 @@ mod tests {
         catalog.validate().expect("构造目录该合法");
         let mut store = Store::in_memory().expect("内存库该建得起来");
         store.install_catalog(&catalog).expect("构造目录该装得进库");
-        let mut g = Gacha { store, catalog };
+        // 直构绕开 connect（构造目录测的老形状）⇒ dry_run 手动与 `Store::in_memory` 对齐。
+        let mut g = Gacha {
+            store,
+            catalog,
+            dry_run: true,
+        };
         let (lines, _best, _b) = g.pull(12, true, Lang::En, 1.0).expect("构造目录十连该成功");
         // 卡面只摊前几条明细（其余并成 "+N more"），且截断行（尾巴是 `…`）会被
         // [`item_name_field`] 判 None ⇒ 判据形状 = "**显示的每一条**名字段逐字等于 name_en"，
@@ -5286,6 +5293,28 @@ mod tests {
             1,
             "台账口在 tick 环里恰好一次调用（实际 {} 处）；成 0 = 缝被拆了，成 2 = 有第二条台账",
             code.matches("note_frame").count()
+        );
+    }
+
+    /// ㉙ D17：`self.dry_run =` 在本文件恰一处 = `ensure_gacha` 的 Ok 臂合并行。
+    /// 判定在 `petstore::licenses`、翻点在 `overlay_report::Gacha::connect` ⇒ 客户端两处都
+    /// 不许摸：第二个赋值点 = "免费版谁说了算"多了个可撒谎源；把判定函数抄进客户端 = 第二翻点。
+    #[test]
+    fn the_dry_run_flip_lives_only_in_ensure_gacha() {
+        let src = include_str!("app.rs");
+        let code = src
+            .split("\nmod tests {")
+            .next()
+            .expect("本文件有 `mod tests`，切不出来说明结构变了");
+        assert_eq!(
+            code.matches("self.dry_run =").count(),
+            1,
+            "dry_run 旗出现第二个赋值点 ⇒ 翻转形状变了（正解只有一行 |= 合并）"
+        );
+        assert_eq!(
+            code.matches("pull_persist_locked").count(),
+            0,
+            "客户端不许自己调版本判定（那是 connect 的职责）"
         );
     }
 

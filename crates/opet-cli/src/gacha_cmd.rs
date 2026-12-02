@@ -659,6 +659,19 @@ fn pull(args: &[String]) -> Cmd {
     }
 
     let mut store = open_store(&f)?;
+    // ㉙ D17：与 GUI **同一判定、同一退化**（`licenses::pull_persist_locked`，fail-open 标记驱动）
+    // ——「同名不同物」的防线：CLI 与宠物两条路对"免费版不落盘"必须说同一句话。
+    // 锁 ⇒ 弃真库换内存库、照抽、stderr 点名（这是产品行为不是错误，退 0 不变）。
+    match store.pull_persist_locked() {
+        Ok(true) => {
+            eprintln!(
+                "pull: 免费版（edition=free 且无 opet_full 权益）⇒ 抽卡只体验、不落盘（D17）"
+            );
+            store = Store::in_memory().map_err(store_fail)?;
+        }
+        Ok(false) => {}
+        Err(e) => eprintln!("pull: 版本判定失败（{e}）⇒ 按未锁处理（fail-open 同极），照常落盘"),
+    }
     store
         .install_catalog(&catalog)
         .map_err(|e| fail(&format!("装目录失败: {e}")))?;
@@ -989,5 +1002,31 @@ mod tests {
             parse_flags(&sv(&["--expect-head"])).is_err(),
             "缺值的 --expect-head 要报错，不能当成'没给锚点'而退回到查不出截尾的那条路"
         );
+    }
+
+    /// ㉙ D17 CLI 侧：锁住的库 ⇒ `opet pull` 与宠物**同退化**（弃真库换内存库、退 0 不变，
+    /// stderr 点名是产品行为）。取证同 overlay-report 那条：另开连接数 `gacha_pull` 行 = 0。
+    /// 这条测例的价值 = 「两条路一把尺」——GUI 与 CLI 对"免费版不落盘"不许分叉成两个事实。
+    #[test]
+    fn cli_pull_degrades_like_the_gui_on_a_locked_db() {
+        let p = std::env::temp_dir().join(format!("opet-d17-cli-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        {
+            let s = Store::open(&p).unwrap();
+            petstore::licenses::license_state_set(s.conn(), "edition", "free").unwrap();
+        }
+        assert_eq!(
+            pull(&sv(&["--db", p.to_str().unwrap(), "--count", "2"])),
+            Ok(()),
+            "锁 = 产品行为不是错误 ⇒ 退出码照 0"
+        );
+        let s2 = Store::open(&p).unwrap();
+        let n: i64 = s2
+            .conn()
+            .query_row("SELECT COUNT(*) FROM gacha_pull", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0, "CLI 锁住时仍写了真库 ⇒ 两条路已分叉成两把尺");
+        drop(s2);
+        let _ = std::fs::remove_file(&p);
     }
 }

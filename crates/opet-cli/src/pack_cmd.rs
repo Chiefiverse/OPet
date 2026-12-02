@@ -5,8 +5,8 @@
 //! 1. **命令面薄，判断面厚**。本文件只管参数、打印、退出码；"这个包能不能装、装坏了怎么退"
 //!    全在 [`petstore::pack`]，那里有 16 条测试逐条钉着（`opet-cli` 没有 dev-dependencies，
 //!    把文件系统断言写进来就等于给仓库添一条新依赖）。
-//! 2. **拒绝放在最便宜的一侧**。`--max-mb` 调小、`--verify-signature` 这种"本版本没有的开关"
-//!    都在**开库、开包之前**判掉 ⇒ 它们既不建目录也不读包（同 `pull --currency` 那条的形状）。
+//! 2. **拒绝放在最便宜的一侧**。`--max-mb` 调小、`--verify-signature` 给到不吃它的子命令
+//!    这种拒绝都在**开库、开包之前**判掉 ⇒ 它们既不建目录也不读包（同 `pull --currency` 那条的形状）。
 //! 3. **`show` / `verify` 完全只读**：不开数据库。这是 §7 那张表里 `PackArchive` 那一行的
 //!    唯一时机（"装之前"的预览与完整性检查），也是这台机器还没装过包时唯一能跑的两条。
 //!
@@ -28,27 +28,35 @@ pub const USAGE: &str = "\
 P1 可用（内容包；判断逻辑与它的 16 条测试在 `petstore::pack`）：
   opet pack show FILE [--item ID] [--max-mb N]
       只读：打印包内 manifest.toml 的全部字段与每项的成员名。不建库、不写盘
-  opet pack verify FILE [--catalog FILE] [--max-mb N]
+  opet pack verify FILE [--catalog FILE] [--max-mb N] [--verify-signature]
       只读门禁：逐件预检\"包里的清单能不能解析、sheet 成员在不在、有没有撞随机池\"（§3.11.5）。
       全程不解压 ⇒ 缺哪件说得出名字。末行 GATE … result=PASS/FAIL
       ⚠ 撞池分两种：**付费包**撞池 = 违反 §3.11.5 ⇒ 判红整包拒；**免费包**撞池 = 官方像素包的形状 ⇒
         只提示，装的时候那几件**只落像素、不给所有权**（所有权只能来自抽/兑换）
-  opet pack install FILE [--db PATH] [--catalog FILE] [--force] [--redeem CODE] [--max-mb N]
+  opet pack install FILE [--db PATH] [--catalog FILE] [--force] [--redeem CODE] [--max-mb N] [--verify-signature]
       装包：门禁全过才碰磁盘 ⇒ 被拒绝的包**一个字都不留**（先解进 <根>/.tmp.<id>/，再逐目录 rename）。
       库存写 obtained_from='pack:<id>'（与抽卡那条所有权路径分开记，J4）。
       --force 只在\"目标目录属于别人\"时接管，接管的项逐条打印；自己的目录重装不需要它。
       --max-mb 只许调**大**（默认 64）：调小不是\"关掉体积门禁\"，而是一台机器上永远装不了包
+      附署判定 = 签名门禁（门禁零）：坏签/表外钥/回执不符 ⇒ 拒绝；**缺附署照装 + warn 行**
+      （§3.11.2 第三方未验证是渠道特性）；--verify-signature = 严格档，缺附署也拒
   opet pack list [--db PATH]
       账本侧（content_packs + 库存）与磁盘侧（两个资产根）并排打印，并把两侧的差异点名 ——
       §9.2 第 20 条那句\"两条路互不相认\"就靠这一条命令对上线
   opet pack uninstall PACK_ID [--db PATH]
       只删 <根>/.installed_by/<id> 里列的文件，目录按\"最深先、只删空目录\"剪；
       别人手工放进去的东西一律保留。卸载删的是文件与库存行，**不动** content_packs/entitlements（退款是另一条路）
+  opet pack sign FILE.petpack [--key PATH]
+      产 detached 附署 FILE.petpack.minisign（官方四行格式，minisign -Vm 可读），打 keyid；
+      签完立刻自验一遍（端到端冒烟；防假绿的判卷人是 tests/pack_sig.rs 的官方向量）。
+      私钥默认 license/keys/opet.key.minisign；**该路径未被 gitignore 命中 ⇒ 拒绝执行**（防 -f 强推）。
+      v1 只吃**未加密**私钥：加密钥（有口令）点名拒绝——口令不进 argv 回显，也不做 TTY 交互
 
-三条都不写默认存档：写 $XDG_DATA_HOME/opet/opet.db 需要 --db PATH 或 --allow-default-archive
+四条都不写默认存档：写 $XDG_DATA_HOME/opet/opet.db 需要 --db PATH 或 --allow-default-archive
 （或 OPET_ALLOW_DEFAULT_ARCHIVE=1），否则报 DefaultArchiveNotAllowed ⇒ 随手一条命令写脏真存档。
-⚠ v1 **没有** minisign 验签实现 ⇒ 没有 --verify-signature 这个开关（给了就报错，不静默当没看见）。
-未签名的第三方包照装，但会打\"没有 signature\"那一行（§3.11.2：这是渠道特性，不是漏洞）。
+--verify-signature 只在 install/verify 有意义（严格档：缺附署从 warn 翻成拒绝/FAIL）；
+给到 show/list/uninstall/sign 会被点名拒绝——一个\"接了但什么都不做\"的开关比没有它更坏。
+未签名的第三方包照装，但附署行会打 absent（§3.11.2：这是渠道特性，不是漏洞）。
 ";
 
 /// 一条命令的走向：`Ok(())` = 0，`Err(code)` = 已自行打印原因并定好退出码。
@@ -76,8 +84,9 @@ fn dispatch_inner(cmd: &str, args: &[String]) -> Cmd {
         "install" => pack_install(args),
         "list" => pack_list(args),
         "uninstall" => pack_uninstall(args),
+        "sign" => pack_sign(args),
         other => Err(fail(&format!(
-            "未知的 pack 子命令: {other}（可用：show, verify, install, list, uninstall；完整参数 `opet pack --usage`）"
+            "未知的 pack 子命令: {other}（可用：show, verify, install, list, uninstall, sign；完整参数 `opet pack --usage`）"
         ))),
     }
 }
@@ -93,8 +102,10 @@ struct Flags {
     max_mb: u64,
     force: bool,
     allow_default: bool,
-    /// 只用来**点名拒绝**（v1 没有验签实现）。给它任何语义就是假开关。
+    /// 严格档附署门：**只有 install/verify 吃**；给到别的子命令点名拒绝（假开关纪律）。
     verify_signature: bool,
+    /// `sign` 的私钥路径覆盖；别的子命令给它就拒绝（同一纪律）。
+    key: Option<String>,
 }
 
 impl Flags {
@@ -119,6 +130,7 @@ fn parse_flags(args: &[String]) -> Result<Flags, String> {
             "--force" => f.force = true,
             "--allow-default-archive" => f.allow_default = true,
             "--verify-signature" => f.verify_signature = true,
+            "--key" => f.key = Some(word(args, &mut i, "--key")?),
             other if other.starts_with("--") => return Err(format!("未知选项: {other}")),
             other => {
                 if f.target.is_some() {
@@ -135,14 +147,19 @@ fn parse_flags(args: &[String]) -> Result<Flags, String> {
 }
 
 /// 只花字符串比较的那几条拒绝，**必须在开库与开包之前**跑完（口径 2）。
-fn check_flags(f: &Flags) -> Result<(), String> {
-    if f.verify_signature {
-        // 一个"接了但什么都不做"的开关比没有这个开关更坏（`--cell` 那次假开关的直接教训）。
-        return Err(
-            "--verify-signature 不存在：v1 没有 minisign 验签实现（§3.11.2）。未签名的包照装，\
-             `install` 会打\"没有 signature\"那一行；要真验签，得先单独一轮把验签实现与公钥管理做出来。"
-                .to_string(),
-        );
+/// `sub` 参与判断：`--verify-signature` 只在**它真改变行为的两处**（install/verify）被接受——
+/// 同一个开关给到 show/list/uninstall/sign 就是"接了但什么都不做"，必须点名拒绝。
+fn check_flags(f: &Flags, sub: &str) -> Result<(), String> {
+    if f.verify_signature && !matches!(sub, "install" | "verify") {
+        return Err(format!(
+            "--verify-signature 是 install/verify 的严格档开关，给 {sub} 它什么都不做 ⇒ 拒绝。\
+             （假开关比没开关更坏：用户会以为验过了。判据 = pack_sig::verify_* 与 install 门禁零。）"
+        ));
+    }
+    if f.key.is_some() && sub != "sign" {
+        return Err(format!(
+            "--key 只属于 pack sign（私钥路径）；{sub} 不碰私钥 ⇒ 拒绝。"
+        ));
     }
     if f.max_mb < MAX_PACK_MB {
         return Err(format!(
@@ -180,9 +197,40 @@ fn mb(max_mb: u64) -> String {
 
 // ---- show ----
 
+/// ㉙ 附署判定的公共形状：**show 与 verify 用同一把尺**（两处各写一遍 match 就是两条事实源）。
+/// 只读——它从不拒绝任何东西；"拒"的门在 `install` 的门禁零与 `verify` 的 GATE 判定里。
+fn sig_verdict(file: &str, receipt: Option<&str>) -> petstore::pack_sig::Verdict {
+    let p = Path::new(file);
+    petstore::pack_sig::verify_file(
+        p,
+        &petstore::pack_sig::sidecar_path(p),
+        petstore::keys::OFFICIAL_KEYS,
+        receipt,
+    )
+}
+
+/// 判定的一行说明（keyid / 失败原因 / 回执两边原值）。屏上可见、不混同。
+fn sig_detail(v: &petstore::pack_sig::Verdict) -> String {
+    use petstore::pack_sig::Verdict;
+    match v {
+        Verdict::Ok { keyid, prehashed } => format!(
+            "keyid={keyid:016X} {}",
+            if *prehashed { "prehashed" } else { "legacy" }
+        ),
+        Verdict::Bad(r) | Verdict::Malformed(r) => r.clone(),
+        Verdict::Absent => "没有附署文件（§3.11.2：未签照装是特性，不是漏洞）".to_string(),
+        Verdict::UnknownKey { keyid } => {
+            format!("keyid={keyid:016X} 不在 keys.rs 登记表 ⇒ 表外钥匙，点名不静默")
+        }
+        Verdict::ReceiptMismatch { expected, got } => {
+            format!("清单回执与附署签名行不一致: expected={expected} got={got}")
+        }
+    }
+}
+
 fn pack_show(args: &[String]) -> Cmd {
     let f = parse_flags(args).map_err(|e| fail(&e))?;
-    check_flags(&f).map_err(|e| fail(&e))?;
+    check_flags(&f, "show").map_err(|e| fail(&e))?;
     let file = target(&f, "opet pack show FILE")?;
     let pack = pack::Pack::open(Path::new(&file), f.max_mb).map_err(|e| fail(&e))?;
     let m = &pack.manifest;
@@ -223,8 +271,10 @@ fn pack_show(args: &[String]) -> Cmd {
         }
     }
     if m.signature.is_none() {
-        println!("  ⚠ 没有 signature ⇒ 未经第三方验证（§3.11.2：未签照装是特性，不是漏洞）");
+        println!("  ℹ 清单没有 signature 回执（㉙ 起该字段只是回执 ⇒ 验不验看下面那行附署判定）");
     }
+    let verdict = sig_verdict(&file, m.signature.as_deref());
+    println!("  sig[{}] {}", verdict.gate_name(), sig_detail(&verdict));
     Ok(())
 }
 
@@ -232,7 +282,7 @@ fn pack_show(args: &[String]) -> Cmd {
 
 fn pack_verify(args: &[String]) -> Cmd {
     let f = parse_flags(args).map_err(|e| fail(&e))?;
-    check_flags(&f).map_err(|e| fail(&e))?;
+    check_flags(&f, "verify").map_err(|e| fail(&e))?;
     let file = target(&f, "opet pack verify FILE")?;
     let catalog = load_catalog(f.catalog.as_deref()).map_err(|e| fail(&e))?;
     let pack = pack::Pack::open(Path::new(&file), f.max_mb).map_err(|e| fail(&e))?;
@@ -267,12 +317,26 @@ fn pack_verify(args: &[String]) -> Cmd {
             check.in_pool
         );
     }
-    let pass = check.bad_items() == 0 && check.forbidden.is_empty();
+    // ㉙ 附署判定进 GATE：**坏签/表外钥/回执不符 = FAIL**（这是完整性事实，不需要开关）；
+    // 缺附署默认不 FAIL（§3.11.2 特性），`--verify-signature` 严格档才把它翻成 FAIL（Step 4 接线）。
+    let verdict = sig_verdict(&file, pack.manifest.signature.as_deref());
+    println!("  sig[{}] {}", verdict.gate_name(), sig_detail(&verdict));
+    let sig_fail = matches!(
+        verdict,
+        petstore::pack_sig::Verdict::Bad(_)
+            | petstore::pack_sig::Verdict::Malformed(_)
+            | petstore::pack_sig::Verdict::UnknownKey { .. }
+            | petstore::pack_sig::Verdict::ReceiptMismatch { .. }
+    );
+    // 严格档 = absent 翻成 FAIL。开关必须真改变行为，不然它就是那条纪律要拒的假开关。
+    let strict_absent = f.verify_signature && verdict == petstore::pack_sig::Verdict::Absent;
+    let pass = check.bad_items() == 0 && check.forbidden.is_empty() && !sig_fail && !strict_absent;
     println!(
-        "GATE pack_verify bad={} in_pool={} forbidden={} result={}",
+        "GATE pack_verify bad={} in_pool={} forbidden={} sig={} result={}",
         check.bad_items(),
         check.in_pool.len(),
         check.forbidden.len(),
+        verdict.gate_name(),
         if pass { "PASS" } else { "FAIL" },
     );
     if pass { Ok(()) } else { Err(ExitCode::FAILURE) }
@@ -282,7 +346,7 @@ fn pack_verify(args: &[String]) -> Cmd {
 
 fn pack_install(args: &[String]) -> Cmd {
     let f = parse_flags(args).map_err(|e| fail(&e))?;
-    check_flags(&f).map_err(|e| fail(&e))?;
+    check_flags(&f, "install").map_err(|e| fail(&e))?;
     let file = target(&f, "opet pack install FILE")?;
     // 库先开：默认存档门禁没过 ⇒ 连包都不该开（口径 2）。
     let mut store = open_store(&f)?;
@@ -292,6 +356,8 @@ fn pack_install(args: &[String]) -> Cmd {
     let opts = InstallOpts {
         force: f.force,
         redeem: f.redeem.clone(),
+        verify_signature: f.verify_signature,
+        ..Default::default()
     };
     let out = pack::install(&pack, &env, &mut store, &catalog, &opts).map_err(|e| fail(&e))?;
     println!(
@@ -311,6 +377,7 @@ fn pack_install(args: &[String]) -> Cmd {
         println!("    {key}");
     }
     println!("  权益 {}", out.source);
+    println!("  附署 {}", out.sig);
     if !out.pixels_only.is_empty() {
         // 与 `verify` 那行同一个说法：像素落了盘，所有权一行都没写。
         println!(
@@ -326,7 +393,7 @@ fn pack_install(args: &[String]) -> Cmd {
         );
     }
     if out.unsigned {
-        println!("  ⚠ 这个包没有 signature ⇒ 第三方未验证（§3.11.2）。装是照装，屏上要标出来。");
+        println!("  ⚠ 无附署签名 ⇒ 第三方未验证（§3.11.2）。装是照装，屏上要标出来。");
     }
     Ok(())
 }
@@ -335,7 +402,7 @@ fn pack_install(args: &[String]) -> Cmd {
 
 fn pack_uninstall(args: &[String]) -> Cmd {
     let f = parse_flags(args).map_err(|e| fail(&e))?;
-    check_flags(&f).map_err(|e| fail(&e))?;
+    check_flags(&f, "uninstall").map_err(|e| fail(&e))?;
     let id = target(&f, "opet pack uninstall PACK_ID")?;
     let mut store = open_store(&f)?;
     let env = Env::from_process();
@@ -360,7 +427,7 @@ fn pack_uninstall(args: &[String]) -> Cmd {
 
 fn pack_list(args: &[String]) -> Cmd {
     let f = parse_flags(args).map_err(|e| fail(&e))?;
-    check_flags(&f).map_err(|e| fail(&e))?;
+    check_flags(&f, "list").map_err(|e| fail(&e))?;
     if f.target.is_some() {
         return Err(fail(
             "opet pack list 不吃位置参数（它列的是这台机器上的全部包）",
@@ -436,6 +503,89 @@ fn pack_list(args: &[String]) -> Cmd {
     Ok(())
 }
 
+// ---- sign ----
+
+/// 私钥安全门（判据在 CLI 侧、数学在 petstore 侧——这条只管"能不能碰这把钥"）：
+/// 仓库内未被 gitignore 命中的私钥路径 ⇒ 拒绝（防 `git add -f` 把私钥推上远端）。
+/// **查不了 = 关**：git 缺失或调用失败一律拒绝；唯一放行例外 = 确定不在任何 git 仓库里
+/// （tempdir / 出包机产物区，没有提交风险，warn 后继续）。
+fn gitignore_gate(key: &Path) -> Result<(), String> {
+    use std::process::Command;
+    let dir = key
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let probe = Command::new("git")
+        .args(["-C"])
+        .arg(dir)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output()
+        .map_err(|e| format!("私钥安全门需要 git，但执行失败: {e}"))?;
+    if !probe.status.success() {
+        println!(
+            "⚠ 私钥 {} 不在 git 仓库内 ⇒ 无提交风险，跳过 gitignore 核验",
+            key.display()
+        );
+        return Ok(());
+    }
+    let m = Command::new("git")
+        .args(["-C"])
+        .arg(dir)
+        .args(["check-ignore", "-q"])
+        .arg(key)
+        .status()
+        .map_err(|e| format!("git check-ignore 失败: {e}"))?;
+    if m.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "私钥 {} 位于 git 仓库内且**未**被 gitignore 命中 ⇒ 拒绝执行（防强推入库）。\
+             要么把它挪进 license/keys/（.gitignore 有 /license/keys/*.key.minisign），要么换 --key。",
+            key.display()
+        ))
+    }
+}
+
+/// `opet pack sign`：产官方形（第四行带 `global: ` 前缀）的 detached 附署 + 立刻自验。
+/// 端到端冒烟判卷人仍是 `tests/pack_sig.rs` 的官方向量——自验只防"写坏文件"，不防格式误解。
+fn pack_sign(args: &[String]) -> Cmd {
+    let f = parse_flags(args).map_err(|e| fail(&e))?;
+    check_flags(&f, "sign").map_err(|e| fail(&e))?;
+    let file = target(&f, "opet pack sign FILE.petpack [--key PATH]")?;
+    let pack = Path::new(&file);
+    if !pack.exists() {
+        return Err(fail(&format!(
+            "包文件不存在: {file}（sign 只签已有产物，不建文件）"
+        )));
+    }
+    let key_path = f
+        .key
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("license/keys/opet.key.minisign"));
+    gitignore_gate(&key_path).map_err(|e| fail(&e))?;
+    let key_text = std::fs::read_to_string(&key_path)
+        .map_err(|e| fail(&format!("读私钥 {} 失败: {e}", key_path.display())))?;
+    // 数学 + 落盘 + 回读自验全在 petstore（口径 1：命令面只管参数、打印、退出码）。
+    match petstore::pack_sig::sign_file(pack, &key_text) {
+        Ok((keyid, prehashed)) => {
+            let side = petstore::pack_sig::sidecar_path(pack);
+            println!(
+                "pack sign file={file} keyid={keyid:016X} sidecar={} {}",
+                side.display(),
+                if prehashed { "prehashed" } else { "legacy" },
+            );
+            println!("GATE pack_sign keyid={keyid:016X} selfverify=ok result=PASS");
+            Ok(())
+        }
+        Err(e) => {
+            eprintln!("错误: {e}");
+            println!("GATE pack_sign selfverify=failed result=FAIL");
+            Err(ExitCode::FAILURE)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -460,26 +610,50 @@ mod tests {
         // 调大是合法选择（打包的人也许就超了 64），但要过 `ints` 那道非负判定。
         let big = parse_flags(&sv(&["--max-mb", "128"])).unwrap();
         assert_eq!(big.max_mb, 128);
-        assert!(check_flags(&big).is_ok());
+        assert!(check_flags(&big, "install").is_ok());
         assert!(parse_flags(&sv(&["--max-mb", "-1"])).is_err());
         assert!(parse_flags(&sv(&["--max-mb"])).is_err(), "缺值不许当成默认");
     }
 
-    /// 这一版没有验签实现 ⇒ `--verify-signature` 必须**点名拒绝**，而不是"接受并什么都不做"。
-    /// 后者就是假开关：用户以为验了。
+    /// ㉙ 翻向：`--verify-signature` 从"全拒"改写为**双向判卷**——只在它真改变行为的两处
+    /// （install/verify）被接受；给到不吃它的子命令仍点名拒绝（"接了但什么都不做"= 假开关，
+    /// 这条纪律一个字没松，松的是实现落地后 install/verify 那半边）。`--key` 同族：只属于 sign。
     #[test]
-    fn a_flag_that_would_silently_do_nothing_is_refused_by_name() {
-        for sub in ["install", "verify", "show", "list", "uninstall"] {
-            let args = sv(&["--verify-signature", "/definitely/absent.petpack"]);
-            let got = dispatch_inner(sub, &args);
-            assert_eq!(
-                got,
-                Err(ExitCode::FAILURE),
-                "{sub} 必须拒绝 --verify-signature"
+    fn the_signature_flag_is_accepted_only_where_it_bites() {
+        let f = parse_flags(&sv(&["--verify-signature"])).unwrap();
+        assert!(f.verify_signature, "解析要记得它，否则接受分支永远走不到");
+        for sub in ["install", "verify"] {
+            assert!(
+                check_flags(&f, sub).is_ok(),
+                "{sub} 必须收下严格档（它真的把缺附署翻成拒绝/FAIL）"
             );
         }
-        let f = parse_flags(&sv(&["--verify-signature"])).unwrap();
-        assert!(f.verify_signature, "解析要记得它，否则拒绝分支永远走不到");
+        for sub in ["show", "list", "uninstall", "sign"] {
+            assert!(
+                check_flags(&f, sub).is_err(),
+                "{sub} 上 --verify-signature 什么都不做 ⇒ 必须红"
+            );
+        }
+        let k = parse_flags(&sv(&["--key", "/tmp/x.key.minisign"])).unwrap();
+        assert!(check_flags(&k, "sign").is_ok());
+        for sub in ["show", "verify", "install", "list", "uninstall"] {
+            assert!(
+                check_flags(&k, sub).is_err(),
+                "{sub} 不碰私钥 ⇒ --key 必须红"
+            );
+        }
+    }
+
+    /// 私钥安全门（gitignore 核验）：仓库内、未被 gitignore 命着的文件当私钥 ⇒ 拒。
+    /// 用 `Cargo.toml` 自身作 --key：cwd = 包根 ⇒ 路径必然存在且在库内、必然不被忽略。
+    #[test]
+    fn a_repo_key_not_covered_by_gitignore_is_refused_by_name() {
+        let args = sv(&["--key", "Cargo.toml", "Cargo.toml"]);
+        assert_eq!(
+            dispatch_inner("sign", &args),
+            Err(ExitCode::FAILURE),
+            "仓库内未忽略的 --key 必须被 gitignore 门挡下（防 add -f 推私钥）"
+        );
     }
 
     /// 每条子命令只吃一个位置参数，缺了要报错而不是拿空字符串去拼路径。
@@ -502,10 +676,12 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_subcommand_names_the_five_it_knows() {
-        for bad in ["make", "Pack", ""] {
+    fn an_unknown_subcommand_names_the_six_it_knows() {
+        for bad in ["make", "Pack", "", "sig"] {
             assert_eq!(dispatch_inner(bad, &[]), Err(ExitCode::FAILURE));
         }
+        // "sign" 自此在册：曾经它也是被点名拒绝的未知项（㉙ 翻向的另一半）。
+        assert_ne!(dispatch_inner("sign", &[]), Ok(()), "不给包文件仍该红");
     }
 
     /// `verify` / `show` 只读 ⇒ 它们**不该**要求 `--allow-default-archive`：在一台还没建过库的

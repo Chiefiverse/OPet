@@ -18,8 +18,10 @@ use std::path::{Path, PathBuf};
 use petcore::assets::zip::write_store_zip;
 use petcore::gacha::{Catalog, ItemKind};
 use petstore::Store;
+use petstore::keys::Key;
 use petstore::licenses::ContentPack;
 use petstore::pack::{self, InstallOpts, MAX_PACK_MB};
+use petstore::pack_sig;
 use petstore::paths::Env;
 
 /// 一件配件的最小可解析清单（`sheet` 故意叫 `sheet.webp`，与夹具里那个成员名一致）。
@@ -1049,4 +1051,227 @@ fn inv_gate_can_take_a_dev_builtin_root_as_a_second_source() {
         "两类各两条源（内置 + 装机）⇒ 4 条，一条都不能少: {:?}",
         rep.sources
     );
+}
+
+// ============================================================================
+// ㉙ 门禁零：detached 附署验签（plan Step 3）。
+//
+// 夹具签名走**临时钥匙**（`InstallOpts::sig_keys` 注入）——生产表 `OFFICIAL_KEYS` 不许为了
+// 让测试过而动它（信任根不是测试的私有财产）；表外钥被拒这件事另有点名测。签名的数学本身
+// 已由 `tests/pack_sig.rs` 的官方向量脱环验证，这里的"半自指"只发生在夹具造签那一步。
+// ============================================================================
+
+struct FixtureKey {
+    kp: minisign::KeyPair,
+    keys: &'static [Key],
+    keyid: u64,
+}
+
+fn fixture_key() -> FixtureKey {
+    let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    let mut raw = [0u8; 8];
+    raw.copy_from_slice(kp.pk.keynum());
+    let keyid = u64::from_le_bytes(raw);
+    let keys = Box::leak(Box::new([Key {
+        keyid,
+        public_key_b64: Box::leak(kp.pk.to_base64().into_boxed_str()),
+    }]));
+    FixtureKey { kp, keys, keyid }
+}
+
+/// 用临时钥匙把**整只 zip** 签下来，附署落在 `<file>.petpack.minisign`；返回签名行原值。
+fn sign_pack(fk: &FixtureKey, pack_path: &Path) -> String {
+    let data = std::fs::read(pack_path).unwrap();
+    let sb = minisign::sign(
+        Some(&fk.kp.pk),
+        &fk.kp.sk,
+        std::io::Cursor::new(data),
+        Some("timestamp:1700000000"),
+        Some("opet ㉙ 夹具"),
+    )
+    .unwrap();
+    let text = sb.to_string();
+    std::fs::write(pack_sig::sidecar_path(pack_path), &text).unwrap();
+    pack_sig::signature_line(&text).unwrap().to_string()
+}
+
+/// "坏签 ⇒ 任何写入之前拒绝"的**盘上证人**：两个资产根都还是空的，库里一行没有。
+fn assert_nothing_written(h: &Harness, store: &Store) {
+    assert!(
+        h.top(&h.acc).is_empty() && h.top(&h.pets).is_empty(),
+        "拒绝的那次写了资产根"
+    );
+    assert_eq!(
+        store.item_count("pack_hat_red").unwrap(),
+        0,
+        "拒绝的那次写了库存行"
+    );
+}
+
+#[test]
+fn install_refuses_a_bad_signature_before_writing_anything() {
+    let h = Harness::new();
+    let path = h.clean_pack();
+    let fk = fixture_key();
+    sign_pack(&fk, &path);
+    // 签完之后改包：store-only zip 里 SHEET 原样在，翻它最后一个字节 ⇒ zip 仍可解析、
+    // 清单仍合法，唯独**签名对象**变了。这正是"改 zip 一字节红"接进安装链的形状。
+    let mut bytes = std::fs::read(&path).unwrap();
+    let at = bytes
+        .windows(SHEET.len())
+        .position(|w| w == SHEET)
+        .expect("SHEET 应原样在 zip 里");
+    bytes[at + SHEET.len() - 1] ^= 0x01;
+    std::fs::write(&path, &bytes).unwrap();
+
+    let pack = pack::Pack::open(&path, MAX_PACK_MB).unwrap();
+    let mut store = Store::in_memory().unwrap();
+    let err = pack::install(
+        &pack,
+        &h.env,
+        &mut store,
+        &empty_catalog(),
+        &InstallOpts {
+            sig_keys: Some(fk.keys),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(err.contains("签名门禁（bad）"), "{err}");
+    assert_nothing_written(&h, &store);
+}
+
+#[test]
+fn install_refuses_a_signature_from_a_key_not_in_the_table() {
+    let h = Harness::new();
+    let path = h.clean_pack();
+    let fk = fixture_key();
+    sign_pack(&fk, &path);
+    let pack = pack::Pack::open(&path, MAX_PACK_MB).unwrap();
+    let mut store = Store::in_memory().unwrap();
+    // sig_keys: None ⇒ 生产表。表外钥匙必须**点名 keyid**，不许降级成"没签"继续装。
+    let err = pack::install(
+        &pack,
+        &h.env,
+        &mut store,
+        &empty_catalog(),
+        &InstallOpts::default(),
+    )
+    .unwrap_err();
+    assert!(err.contains("签名门禁（unknown-key）"), "{err}");
+    assert!(
+        err.contains(&format!("{:016X}", fk.keyid)),
+        "未知 keyid 没被点名: {err}"
+    );
+    assert_nothing_written(&h, &store);
+}
+
+#[test]
+fn install_warns_but_proceeds_on_an_unsigned_pack() {
+    // §3.11.2 的宽松档：缺附署 = "第三方未验证"，是特性。装要真装，回执要真回执。
+    let h = Harness::new();
+    let path = h.clean_pack();
+    let pack = pack::Pack::open(&path, MAX_PACK_MB).unwrap();
+    let mut store = Store::in_memory().unwrap();
+    let out = pack::install(
+        &pack,
+        &h.env,
+        &mut store,
+        &empty_catalog(),
+        &InstallOpts::default(),
+    )
+    .unwrap();
+    assert_eq!(out.sig, "absent");
+    assert!(out.unsigned, "缺附署必须能从回执里读出来");
+    assert_eq!(store.item_count("pack_hat_red").unwrap(), 1, "warn 后照装");
+}
+
+#[test]
+fn install_names_a_receipt_that_disagrees_with_the_sidecar() {
+    // manifest.signature 自㉙ 起只是**回执**：附署验过之后才对表，不一致 ⇒ 两边原值点名。
+    let h = Harness::new();
+    let manifest = format!("{}signature = \"抄错的旧回执\"\n", h.clean_manifest());
+    let path = h.zip(
+        "receipt.petpack",
+        &[
+            (pack::MANIFEST_MEMBER, manifest.as_bytes()),
+            (
+                "accessories/pack_hat_red/accessory.json",
+                ACC_JSON.as_bytes(),
+            ),
+            ("accessories/pack_hat_red/sheet.webp", SHEET),
+        ],
+    );
+    let fk = fixture_key();
+    let sig_line = sign_pack(&fk, &path);
+    let pack = pack::Pack::open(&path, MAX_PACK_MB).unwrap();
+    let mut store = Store::in_memory().unwrap();
+    let err = pack::install(
+        &pack,
+        &h.env,
+        &mut store,
+        &empty_catalog(),
+        &InstallOpts {
+            sig_keys: Some(fk.keys),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(err.contains("签名门禁（receipt-mismatch）"), "{err}");
+    assert!(err.contains("抄错的旧回执"), "expected 没点名: {err}");
+    assert!(err.contains(&sig_line), "got（附署原值）没点名: {err}");
+    assert_nothing_written(&h, &store);
+}
+
+#[test]
+fn strict_mode_refuses_an_unsigned_pack() {
+    // 计划钉的两侧之一：严格档把 absent 也翻成拒绝（Step 4 会把旗接到 --verify-signature）。
+    let h = Harness::new();
+    let path = h.clean_pack();
+    let pack = pack::Pack::open(&path, MAX_PACK_MB).unwrap();
+    let mut store = Store::in_memory().unwrap();
+    let err = pack::install(
+        &pack,
+        &h.env,
+        &mut store,
+        &empty_catalog(),
+        &InstallOpts {
+            verify_signature: true,
+            sig_keys: Some(fixture_key().keys),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("absent") && err.contains("--verify-signature"),
+        "{err}"
+    );
+    assert_nothing_written(&h, &store);
+}
+
+#[test]
+fn strict_mode_accepts_a_signed_pack() {
+    // 另一侧：严格档 + 表内钥匙 + 附署在位 ⇒ 正常装，sig 回执带 keyid 与档位。
+    let h = Harness::new();
+    let path = h.clean_pack();
+    let fk = fixture_key();
+    sign_pack(&fk, &path);
+    let pack = pack::Pack::open(&path, MAX_PACK_MB).unwrap();
+    let mut store = Store::in_memory().unwrap();
+    let out = pack::install(
+        &pack,
+        &h.env,
+        &mut store,
+        &empty_catalog(),
+        &InstallOpts {
+            verify_signature: true,
+            sig_keys: Some(fk.keys),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // crate 的 sign() 恒产 prehashed `"ED"` 档 ⇒ 严格档通过的形状可以写死。
+    assert_eq!(out.sig, format!("ok keyid={:016X} prehashed", fk.keyid));
+    assert!(!out.unsigned);
+    assert_eq!(store.item_count("pack_hat_red").unwrap(), 1);
 }

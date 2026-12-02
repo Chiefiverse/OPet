@@ -2083,6 +2083,8 @@ mod win {
                         "gacha: 库已就绪（{}）",
                         self.opts.db.as_deref().unwrap_or("内存库：不写盘")
                     );
+                    // ㉙ D17 唯一翻转点在 Gacha::connect 里；这里只把结果**并进来**（形状测钉死）。
+                    self.dry_run = self.dry_run || g.dry_run;
                     self.gacha = Some(g);
                     self.ui_error = None;
                     true

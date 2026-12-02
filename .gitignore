@@ -10,6 +10,11 @@
 
 # 内容包构建产物，与代码仓库分开发布
 /packs/*.petpack
+# 附署文件随包走分发渠道，不进 AGPL 仓库（㉙：载体 = detached <file>.petpack.minisign）
+/packs/*.minisign
+
+# 私钥永不入库（㉙：opet pack sign 另有一道「未被本行命中即拒绝执行」的运行期闸）
+/license/keys/*.key.minisign
 
 # M2 烘焙产物：可由 tools/bake.py + tools/pack.py 完整重现，且官方美术走专有 EULA
 # 的 .petpack 分发渠道，不进这个 AGPL 公开仓库（D8/D9）

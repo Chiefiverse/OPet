@@ -1384,7 +1384,12 @@ mod tests {
         catalog.validate().expect("构造目录该合法");
         let mut store = Store::in_memory().expect("内存库该建得起来");
         store.install_catalog(&catalog).expect("构造目录该装得进库");
-        let mut g = Gacha { store, catalog };
+        // 直构绕开 connect（构造目录测的老形状）⇒ dry_run 手动与 `Store::in_memory` 对齐。
+        let mut g = Gacha {
+            store,
+            catalog,
+            dry_run: true,
+        };
         let (lines, _best, _b) = g.pull(12, true, Lang::En, 1.0).expect("构造目录十连该成功");
         // 卡面只摊前几条明细（其余并成 "+N more"），且截断行（尾巴是 `…`）会被
         // [`item_name_field`] 判 None ⇒ 判据形状 = "**显示的每一条**名字段逐字等于 name_en"，
@@ -1480,6 +1485,24 @@ mod tests {
         assert!(
             !std::path::Path::new("opet_m5_relative.db").exists(),
             "拒绝就该一个字都没写"
+        );
+    }
+
+    /// ㉙ D17 win32 侧同族测（现场事实 #16：win32 的 App 宿主构造不起来 ⇒ 这一族的判卷
+    /// 就是源形状 + 交叉 check）。needle 不带左括号 = 批1 教训（`app_code` 砍 `mod tests`
+    /// 之前，注释同张纸被数进去 ⇒ 本文件与 app.rs 的注释都不许出现这两个 needle）。
+    #[test]
+    fn the_dry_run_flip_lives_only_in_ensure_gacha() {
+        let code = app_code();
+        assert_eq!(
+            code.matches("self.dry_run =").count(),
+            1,
+            "dry_run 旗出现第二个赋值点 ⇒ 免费版谁说了算多了个可撒谎源"
+        );
+        assert_eq!(
+            code.matches("pull_persist_locked").count(),
+            0,
+            "判定属于 Gacha::connect；客户端再调一次 = 第二个翻点"
         );
     }
 }

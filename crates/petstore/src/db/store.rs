@@ -282,6 +282,13 @@ impl Store {
         Ok(this)
     }
 
+    /// ㉙ D17 版本判定的薄封装（判定本体在 [`crate::licenses::pull_persist_locked`]，
+    /// 这里只把自家连接递过去 ⇒ 消费侧（Gacha::connect / opet pull）不需要摸 conn）。
+    /// 极性 = fail-open、标记驱动：没打 `edition=free` 一律 false，现存存档零税。
+    pub fn pull_persist_locked(&self) -> Result<bool, String> {
+        crate::licenses::pull_persist_locked(&self.conn)
+    }
+
     /// 建默认档案、播种 seed、开碎片账户。
     fn bootstrap(&mut self) -> Result<(), StoreError> {
         let now = clock::now_secs();

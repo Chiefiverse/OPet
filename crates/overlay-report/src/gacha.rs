@@ -28,6 +28,10 @@ use overlay_common::panel::CollectionTab;
 pub struct Gacha {
     pub store: Store,
     pub catalog: Catalog,
+    /// ㉙ D17：true = 这一条连接**什么都不会落盘**（无 `--db` 的内存库，或 free 标记 +
+    /// 无完整版权益被翻成内存库）。翻转点只在本层 `connect` 一处；两家客户端的
+    /// `ensure_gacha` 只做 `self.dry_run |= g.dry_run`（D14 全家原样复用）。
+    pub dry_run: bool,
 }
 
 impl Gacha {
@@ -36,18 +40,45 @@ impl Gacha {
     /// 不做 canonicalize：它要求文件已存在，第一次运行必然失败，反而把"能建库"这条正路
     /// 堵死。绝对路径的要求由 `Store::open` 自己把关（相对路径取决于 cwd，而宠物可能被
     /// systemd user service 起），口径与 CLI 一致。
+    ///
+    /// ㉙ D17：带 `--db` 时开库后先跑**版本判定**（`licenses::pull_persist_locked`，
+    /// fail-open 标记驱动）。锁 ⇒ 弃真库、原地换内存库 + 一行 stderr（这是产品行为不是错误），
+    /// 置 `dry_run = true` ⇒ 抽卡照玩、账本一行不写。判定自己失败 = 仪器红，不是用户的错
+    /// ⇒ 按未锁走（fail-open 的极性一致），但**必须出声**。
     pub fn connect(db: Option<&str>) -> Result<Self, String> {
+        let mut dry_run = db.is_none();
         let mut store = match db {
             None => Store::in_memory().map_err(|e| format!("内存库建不起来: {e}"))?,
             Some(p) => {
-                Store::open(std::path::Path::new(p)).map_err(|e| format!("打不开存档 {p}: {e}"))?
+                let s = Store::open(std::path::Path::new(p))
+                    .map_err(|e| format!("打不开存档 {p}: {e}"))?;
+                match s.pull_persist_locked() {
+                    Ok(true) => {
+                        eprintln!(
+                            "gacha: 免费版（edition=free 且无 opet_full 权益）⇒ 抽卡只体验、不落盘（D17）"
+                        );
+                        dry_run = true;
+                        Store::in_memory().map_err(|e| format!("内存库建不起来: {e}"))?
+                    }
+                    Ok(false) => s,
+                    Err(e) => {
+                        eprintln!(
+                            "gacha: 版本判定失败（{e}）⇒ 按未锁处理（fail-open 同极），照常落库"
+                        );
+                        s
+                    }
+                }
             }
         };
         let catalog = Catalog::default_v1().map_err(|e| format!("公示目录读不出来: {e}"))?;
         store
             .install_catalog(&catalog)
             .map_err(|e| format!("装目录失败: {e}"))?;
-        Ok(Self { store, catalog })
+        Ok(Self {
+            store,
+            catalog,
+            dry_run,
+        })
     }
 
     /// 碎片余额。`u64 → i64` 只在天文数字上饱和 —— 宁可显示封顶，也不许把余额读成负数。
@@ -413,5 +444,81 @@ impl Gacha {
             CollectionTab::Missing => self.missing_lines(lang, scale),
             CollectionTab::Recent => self.recent_lines(lang, panel::MAX_ROWS - 1),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch_db(tag: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("opet-d17-{tag}-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        p
+    }
+
+    fn pull_rows(store: &Store) -> i64 {
+        store
+            .conn()
+            .query_row("SELECT COUNT(*) FROM gacha_pull", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// ㉙ D17：锁住的文件库 ⇒ `connect` 必须**弃真库换内存库** + `dry_run=true`。
+    /// 取证 = 同路径**另开一条连接**数 `gacha_pull` 行 = 0（直接取证，不是断言转述）；
+    /// 对照组（无标记）必须照写 3 行 ⇒ 否则这条测例两侧同为假绿（fail-open 的保护对象
+    /// 正是所有开发库/Wine 十轮/CI）。
+    #[test]
+    fn a_locked_db_degrades_to_in_memory_and_zero_rows() {
+        let db = scratch_db("locked");
+        {
+            let s = Store::open(&db).unwrap();
+            petstore::licenses::license_state_set(
+                s.conn(),
+                petstore::licenses::EDITION_KEY,
+                petstore::licenses::EDITION_FREE,
+            )
+            .unwrap();
+        }
+        let mut g = Gacha::connect(db.to_str()).unwrap();
+        assert!(g.dry_run, "free 标记且无 opet_full 的库必须报 dry_run");
+        g.store
+            .pull_for(
+                &GachaParams::V1,
+                &g.catalog,
+                petstore::DEFAULT_BANNER,
+                petstore::DEFAULT_PROFILE,
+                3,
+            )
+            .unwrap();
+        drop(g);
+        let s2 = Store::open(&db).unwrap();
+        assert_eq!(pull_rows(&s2), 0, "锁住了还往真库写 ⇒ connect 的翻转没生效");
+        drop(s2);
+        std::fs::remove_file(&db).unwrap();
+        let mut h = Gacha::connect(db.to_str()).unwrap();
+        assert!(!h.dry_run, "无标记 = 未锁（fail-open 极性）");
+        h.store
+            .pull_for(
+                &GachaParams::V1,
+                &h.catalog,
+                petstore::DEFAULT_BANNER,
+                petstore::DEFAULT_PROFILE,
+                3,
+            )
+            .unwrap();
+        drop(h);
+        let s3 = Store::open(&db).unwrap();
+        assert_eq!(pull_rows(&s3), 3, "对照组没落盘 ⇒ 这条测例两头都是假绿");
+        drop(s3);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    /// `None`（无 `--db`）从未受过 D17 影响：内存库一直是 dry_run 全家的老家，判定**不该跑**。
+    #[test]
+    fn no_db_means_dry_run_and_never_touches_the_judgment() {
+        let g = Gacha::connect(None).unwrap();
+        assert!(g.dry_run);
+        assert!(g.store.path().is_none(), "无 --db 时判定不得把真库拽回来");
     }
 }

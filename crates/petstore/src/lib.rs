@@ -28,9 +28,11 @@
 pub mod clock;
 pub mod config;
 pub mod db;
+pub mod keys;
 pub mod ledger;
 pub mod licenses;
 pub mod pack;
+pub mod pack_sig;
 pub mod paths;
 
 pub use db::{PackGrant, STARTER_ITEMS, StarterGrant, Store, StoreError};

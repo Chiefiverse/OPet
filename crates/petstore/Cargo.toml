@@ -15,6 +15,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 # 只给 `config.rs` 的 writer 用（读仍是自写的那只平坦 reader）。分层同 rusqlite：不进 petcore。
 toml_edit = { workspace = true }
+# ㉙：.petpack 的 minisign 附署验签 + 签名 CLI 的库面（pack_sig.rs / keys.rs）。
+# 分层同 rusqlite：只进 petstore（IO 外门），不进 petcore（硬约束 #8/D13）。
+minisign = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"
