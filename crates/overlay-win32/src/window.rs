@@ -52,7 +52,7 @@
 use std::ffi::c_void;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, SIZE, TRUE, WAIT_FAILED,
+    CloseHandle, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, SIZE, WAIT_FAILED,
     WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
@@ -74,17 +74,18 @@ use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetSystemMetrics,
-    GetWindowLongPtrW, HICON, HTCLIENT, HTTRANSPARENT, ICONINFO, IDC_ARROW, IDI_APPLICATION,
-    IsWindowVisible, LoadCursorW, LoadIconW, MA_NOACTIVATE, MF_SEPARATOR, MF_STRING, MSG,
-    MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW,
-    PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SM_CXSMICON, SW_SHOWNA, SetForegroundWindow,
-    SetProcessDPIAware, SetWindowLongPtrW, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenu, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_CAPTURECHANGED, WM_CLOSE,
-    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_NULL, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOPMOST, WS_POPUP,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
+    DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetSystemMetrics,
+    GetWindowLongPtrW, HICON, HTCLIENT, HTTRANSPARENT, IDC_ARROW, IDI_APPLICATION, IMAGE_ICON,
+    IsWindowVisible, LR_DEFAULTCOLOR, LoadCursorW, LoadIconW, LoadImageW, MA_NOACTIVATE,
+    MF_SEPARATOR, MF_STRING, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
+    PeekMessageW, PostMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SM_CXSMICON,
+    SW_SHOWNA, SetForegroundWindow, SetProcessDPIAware, SetWindowLongPtrW, ShowWindow,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, ULW_ALPHA,
+    UpdateLayeredWindow, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST,
+    WM_NULL, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::layout::scale_from_dpi;
@@ -905,122 +906,65 @@ const _: () = assert!(
     crate::tray::WM_CONTEXTMENU == windows_sys::Win32::UI::WindowsAndMessaging::WM_CONTEXTMENU
 );
 
-/// 托盘上那枚图标，连同它背后那两张位图：**一个所有权单元，不是一个句柄加三个字段**。
+/// 托盘上那枚图标。**㉘ 起源是本 exe 内嵌的品牌 .ico**（`packaging/windows/opet.rc`，
+/// build.rs 用 windres 编进 `.rsrc`），不再是屏上像素的派生。
 ///
-/// 写成 `Client` 上的三个裸字段就能出现"位图先没了而图标还挂在 shell 上"，它的症状不是崩，
-/// 是"托盘里那个图案不再更新"—— 那种东西没人会回来查这一行，所以 `Drop` 把顺序钉在这里。
+/// 换线判词（2026-12-02 Win11 真机轮 = 批 ㉗ 交付包）：派生图标读的是"这一轮真交出去的
+/// `stage_buf`"，而 shell 要 `HICON` 的时点在 `NIM_ADD` 那一刻 —— 注册、换 DPI、换本体每一格
+/// 都踩在"像素到位了没有"这条时序线上，真机症状是**托盘没有 logo**。品牌图标与屏上像素
+/// **零依赖** ⇒ 整条时序线连根拔掉，且托盘与 exe / 快捷方式 / 资源管理器从此是同一张图
+/// （用户拍板原话「直接用品牌 logo」）。派生那套（`downsample_bgra` + 双 DIB +
+/// `CreateIconIndirect`）随本批删净 —— 留一支"备用派生路"= 第二个图标事实源。
 ///
-/// 像素**来自当前本体的图集格**（[`crate::tray::downsample_bgra`]），不是资产文件：全仓零
-/// 图标资产（`.ico` 一个都没有），而"托盘上就是屏上那只"只有派生能免费保证。手工放一张
-/// `.ico` 的下一种症状是"换成本体后托盘还是老虎"，而那格只有人眼看得见（= D5 那一族）。
-///
-/// ⚠️ 两张位图都用 **top-down**（`biHeight` 取负）：与 [`Window::make_dib`] 那条同族纪律
-/// —— 正高度 = bottom-up，届时"行 0 在顶部"这条约定会让图案上下颠倒，而**字节数、尺寸、
-/// 每一条宿主断言全绿**。颜色与掩码两张贴的是同一趟行序，所以就算系统对掩码另有解释，
-/// 两者也不会互相错位（错位 = 头顶透明、脚底不透明那种一眼假）。
+/// 写成 `Client` 上的一个裸字段就能出现"句柄没了而图标还挂在 shell 上"，症状不是崩，
+/// 是"托盘里那个图案不再更新"—— 所以所有权仍然收在一个 `Drop` 里。
 pub struct TrayIcon {
     icon: HICON,
     /// 兜底那枚是 `LoadIconW(IDI_APPLICATION)` 交回的**系统共享句柄**，文档明令不许
-    /// `DestroyIcon`（错的形状不是崩，是把别人也在用的句柄释放掉，症状落在别的进程里）
-    /// ⇒ "这颗归不归我删"必须是一个字段，而不是靠记住构造函数是哪一个。
+    /// `DestroyIcon`（错的形状不是崩，是把别人也在用的句柄释放掉，症状落在别的进程里）；
+    /// 品牌那枚由 `LoadImageW`（无 `LR_SHARED`）造出，**归我们** ⇒ 必须销毁。
+    /// "这颗归不归我删"必须是一个字段，而不是靠记住构造函数是哪一个。
     shared: bool,
-    color: HBITMAP,
-    mask: HBITMAP,
 }
 
 impl TrayIcon {
-    /// 从**预乘 BGRA8** 的一格图集像素造图标。
+    /// 从本 exe 的资源表取品牌图标，尺寸问 `SM_CXSMICON` 一个。
     ///
-    /// 入参口径 = `Stage` 手里那一份（`overlay_common::atlas` 解码后就是预乘，两种客户端
-    /// 都要它），所以这一步**不做**"先反预乘再降采样"—— [`crate::tray::downsample_bgra`]
-    /// 在预乘域里等权求平均，等价于按 alpha 加权，且输出的直通像素正是图标格式要的。
+    /// 度量拿不到时返回 **0**（那是合法值，不是错误码）⇒ 钳位交给 [`crate::tray::icon_edge`]。
+    /// 图标层里 16/24/32/48 四档由 .ico 自带，`LoadImageW` 自己挑最近的再缩放 ⇒
+    /// 125%/150% 下要 20/24 px 那一格不需要我们做任何事（派生那套要自己降采样的病随本函数消失）。
     ///
-    /// 尺寸只问 `SM_CXSMICON` 一个：图标是方的，而 `SM_CYSMICON` 在这条路上只会多一个
-    /// 能不一致的事实源（拿宽度造正方形是 shell 自己的做法）。
-    pub fn from_cell(px: &[u8], w: u32, h: u32) -> Result<Self, String> {
-        // 度量拿不到时返回 **0**（那是合法值，不是错误码）⇒ 钳位交给 `icon_edge`。
+    /// `GetModuleHandleW(null)` 在这里要的正是"**本模块**"：品牌 .ico 就编在本 exe 的
+    /// `.rsrc` 里。它与 `probe.rs` 那条"读导入符号表不许拿本模块句柄"的陷阱**同函数不同事**，
+    /// 那条否证的是"在 exe 导出表里找 user32 符号"，不是这一调用本身。
+    pub fn from_resource(id: u16) -> Result<Self, String> {
         let edge = crate::tray::icon_edge(unsafe { GetSystemMetrics(SM_CXSMICON) }.max(0) as u32);
-        let straight = crate::tray::downsample_bgra(px, w, h, edge, edge)?;
-        let side = edge as i32;
-
-        let dc = unsafe { GetDC(core::ptr::null_mut()) };
-        if dc.is_null() {
-            return Err("GetDC(null) 拿不到屏幕 DC ⇒ 造不出图标用的位图".to_string());
-        }
-        let (color, cbits) = match make_icon_dib(dc, side, 32) {
-            Ok(b) => b,
-            Err(e) => {
-                unsafe { ReleaseDC(core::ptr::null_mut(), dc) };
-                return Err(e);
-            }
+        // `MAKEINTRESOURCEW` 在 windows-sys 0.61 里**没有**（实测：registry 源里只有
+        // `LoadImageW` 本体）—— 它本来就是"把整数当指针"的宏，而 `PCWSTR` 在这一版就是
+        // `*const u16` 的类型别名（实测 `core/mod.rs:11`）⇒ 直接把 id 的量值转成该指针，
+        // 高位为 0、低 16 位是编号，正是 `MAKEINTRESOURCE` 的字节形状。
+        let name = id as usize as *const u16;
+        let icon = unsafe {
+            LoadImageW(
+                GetModuleHandleW(core::ptr::null()),
+                name,
+                IMAGE_ICON,
+                edge as i32,
+                edge as i32,
+                LR_DEFAULTCOLOR,
+            )
         };
-        let (mask, mbits) = match make_icon_dib(dc, side, 1) {
-            Ok(b) => b,
-            Err(e) => {
-                unsafe {
-                    DeleteObject(color);
-                    ReleaseDC(core::ptr::null_mut(), dc);
-                }
-                return Err(e);
-            }
-        };
-        // DC 在这里就归还：`CreateDIBSection` 交回的像素映射寿命归**位图**，不归 DC。
-        // 留着它的形状 = 一个进程级 DC 泄漏（症状要跑几小时才现形，而那时没人看这里）。
-        unsafe { ReleaseDC(core::ptr::null_mut(), dc) };
-
-        // 颜色：直通 BGRA 逐行照抄（两侧字节数由构造相等 = `edge × edge × 4`）。
-        // SAFETY: `straight.len()` 由 `downsample_bgra` 保证等于 `edge*edge*4`；`cbits` 由
-        // `make_icon_dib` 交回、寿命归 `color`；两段内存不同源（一是我们自己的 `Vec`，
-        // 一是系统给的映射）。
-        unsafe { core::ptr::copy_nonoverlapping(straight.as_ptr(), cbits, straight.len()) };
-
-        // 掩码（AND 那一半）：位 = 1 表示"这颗让背景透过来"。阈值 **128 = 半程取整**，与
-        // `atlas::ALPHA_HIT_THRESHOLD`（点击命中那把尺）**不是同一个问题** ⇒ 故意不共用常数；
-        // 共用之后的形状是"改了点击容差，顺带把图标边缘抠豁了"。
-        // 1bpp DIB 的行按 4 字节对齐，且**最高位是最左边的像素**（DIB 那套位序）。
-        let stride = edge.div_ceil(32) * 4;
-        let mut mask_bytes = vec![0u8; (stride * edge) as usize];
-        for y in 0..edge {
-            for x in 0..edge {
-                let a = straight[((y * edge + x) * 4 + 3) as usize];
-                if a < 128 {
-                    mask_bytes[(y * stride + x / 8) as usize] |= 0x80 >> (x % 8);
-                }
-            }
-        }
-        // SAFETY: `mask_bytes.len() == stride × edge`（上面刚按同一个式子分配）；`mbits`
-        // 寿命归 `mask`。两张贴的是同一趟 `y`（都 top-down）⇒ 图案与掩码不会互相错位。
-        unsafe { core::ptr::copy_nonoverlapping(mask_bytes.as_ptr(), mbits, mask_bytes.len()) };
-
-        let info = ICONINFO {
-            fIcon: TRUE,
-            // 热点只属于**光标**：`fIcon = TRUE` 时系统不读这两格，写 0 而不是留脏值。
-            // （本处一度按老资料写了 `fCutout: FALSE` —— 交叉编译当场把它否证了：
-            // `windows-sys 0.61.2` 的 `ICONINFO` 没有那个字段。**"照抄旧写法"在本项目
-            // 的口径是交叉 `check` 绿了才算数**，同一条先例见 `probe.rs` 的 DLL 名。）
-            xHotspot: 0,
-            yHotspot: 0,
-            hbmColor: color,
-            hbmMask: mask,
-        };
-        let icon = unsafe { CreateIconIndirect(&raw const info) };
         if icon.is_null() {
-            // 两张位图此刻仍无人拥有（`TrayIcon` 还没构造出来 ⇒ 它的 `Drop` 不会跑）⇒ 这一支
-            // 自己删。漏掉的形状是"每次建窗失败漏两张位图"，与上面 `Client::open` 那条注释同族。
-            unsafe {
-                DeleteObject(color);
-                DeleteObject(mask);
-            }
             return Err(format!(
-                "CreateIconIndirect {edge}×{edge} 失败（GetLastError={:#X}）⇒ 托盘没有图案",
+                "LoadImageW(#{id}, IMAGE_ICON, {edge}) 失败（GetLastError={:#X}）⇒ \
+                 .rsrc 里没有这枚图标（build.rs 没跑？.rc 与常量对不上？）",
                 unsafe { GetLastError() }
             ));
         }
-        Ok(TrayIcon {
-            icon,
+        Ok(Self {
+            // 返回值声明是 HANDLE，`hIcon` 要的是 HICON —— 同一裸指针，windows-sys 只是不合并类型。
+            icon: icon as HICON,
             shared: false,
-            color,
-            mask,
         })
     }
 
@@ -1033,8 +977,6 @@ impl TrayIcon {
             // `probe.rs` 那条"必须点名 DLL"的陷阱不同源 —— 这里读的是系统资源不是符号表）。
             icon: unsafe { LoadIconW(core::ptr::null_mut(), IDI_APPLICATION) },
             shared: true,
-            color: core::ptr::null_mut(),
-            mask: core::ptr::null_mut(),
         }
     }
 
@@ -1045,68 +987,18 @@ impl TrayIcon {
 }
 
 impl Drop for TrayIcon {
-    /// 先 `DestroyIcon`（shell 那侧的引用由 `NIM_DELETE` 断，本函数只放我们自己的副本），
-    /// 再删两张位图 —— 顺序写反就是"位图先没了而图标还引用它"。
+    /// 只放**自己那枚**：shell 那侧的引用由 `NIM_DELETE` 断，这里放的是我们的副本。
+    /// 品牌那枚（`shared = false`）归我们 ⇒ `DestroyIcon`；系统兜底那枚不许删（字段注释）。
     ///
-    /// ⚠️ 本批只有一条路径会走到这里：图标只在注册托盘时造一次，换本体后重造（`NIM_MODIFY`）
-    /// 时旧的那枚随字段被赋值而析构 ⇒ **"每换一次本体漏一枚图标"** 的形状由这个 `Drop` 挡。
+    /// 换本体/换 DPI 的 `NIM_MODIFY` 之后旧的那枚随字段被赋值而析构 ⇒
+    /// **"每改一次漏一枚图标"** 的形状由这个 `Drop` 挡（次序注释在 `Client::tray_modify`）。
     fn drop(&mut self) {
         unsafe {
             if !self.icon.is_null() && !self.shared {
                 DestroyIcon(self.icon);
             }
-            if !self.color.is_null() {
-                DeleteObject(self.color);
-            }
-            if !self.mask.is_null() {
-                DeleteObject(self.mask);
-            }
         }
     }
-}
-
-/// 造一张 **top-down** 的图标位图（32bpp 颜色，或 1bpp 掩码）。
-///
-/// 与 [`Window::make_dib`] 同一条负高度纪律，但**故意不复用它**：那一只是选进 `mem_dc`
-/// 长期驻留的（`UpdateLayeredWindow` 每次都要它），这一张只活到 `CreateIconIndirect` 返回，
-/// 而且选不选进 DC 都对结果没有影响 —— 合并成一只函数 = 给托盘图标带上"还占着一个 DC 槽"
-/// 这条它并不需要的性质。
-fn make_icon_dib(dc: HDC, side: i32, bpp: u32) -> Result<(HBITMAP, *mut u8), String> {
-    let bmi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: side,
-            biHeight: -side,
-            biPlanes: 1,
-            biBitCount: bpp as u16,
-            biCompression: BI_RGB,
-            biSizeImage: 0,
-            biXPelsPerMeter: 0,
-            biYPelsPerMeter: 0,
-            biClrUsed: 0,
-            biClrImportant: 0,
-        },
-        bmiColors: [Default::default(); 1],
-    };
-    let mut bits: *mut c_void = core::ptr::null_mut();
-    let dib = unsafe {
-        CreateDIBSection(
-            dc,
-            &raw const bmi,
-            DIB_RGB_COLORS,
-            &raw mut bits,
-            core::ptr::null_mut(),
-            0,
-        )
-    };
-    if dib.is_null() || bits.is_null() {
-        return Err(format!(
-            "CreateDIBSection {side}x{side} bpp={bpp} 失败（GetLastError={:#X}）⇒ \
-             托盘图标没有像素缓冲",
-            unsafe { GetLastError() }
-        ));
-    }
-    Ok((dib, bits as *mut u8))
 }
 
 /// 注册表 + 共享派发槽 + 定时线的组合体：这一层的唯一公共入口，也是 [`Window`] 与

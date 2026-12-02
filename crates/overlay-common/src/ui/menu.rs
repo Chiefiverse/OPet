@@ -68,6 +68,12 @@ pub enum MenuItem {
     // ── 不属于任何一页的控件 ──
     /// 标题条：点一下换到下一页。它画的字来自 [`MenuPage::header_text`]，不来自 [`Self::label`]。
     Page,
+    /// Windows 托盘菜单第 4 行（2026-12-02 真机轮用户拍板「只改托盘第4行」）：点它 = 直接开
+    /// 设置面板。它**不进任何屏上页**（屏上那条仍是 `MotionTier`「抽卡动画」—— 2026-11-04
+    /// 判词口径），因为托盘没有翻页、一行就该说清"打开的是整个设置面"而不是其中一格。
+    /// 标签复用 [`Key::PageSettings`] ⇒ 字体净 0；与页名同字不违
+    /// `no_two_menu_names_are_the_same_word_in_any_locale`（那条只扫页行，这一项不在页行里）。
+    Settings,
     /// 点一下循环 zh→en→ja→ko，**并且当场写回 `config.toml`**（拍板④「设置功能……并实现
     /// 功能」）。旧文档那句"只改本进程、不写回（§7-R15）"已作废：它说的是"只有自写的平坦
     /// reader"那个年代 —— 读改写会把用户注释刷平。`petstore::config::write_ui_key` 换掉了
@@ -103,6 +109,7 @@ impl MenuItem {
             Self::Rates => lang.t(Key::Rates).to_string(),
             Self::Verify => lang.t(Key::Verify).to_string(),
             Self::Lang => l10n::lang_row(lang),
+            Self::Settings => lang.t(Key::PageSettings).to_string(),
             // **空串是故意的，不是一个待填的洞**：标题条上画的是"页名 + 页码"，那是**当前页**
             // 的函数而不是**这一项**的函数 ⇒ 正解在 [`MenuPage::header_text`]。这里随便返回
             // 一个页名就是在给一个并不存在的状态写字。行带循环只吃 [`layout`]，所以

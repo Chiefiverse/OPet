@@ -2366,10 +2366,13 @@ impl App {
             // 第六格是 `Close`，多一条就得靠截断补「+N 更多」，那是保险而不是主路径。
             menu::MenuItem::Recent => self.collection_panel(CollectionTab::Recent, 0),
             // ── 设置页：菜单那三行是**入口**，功能在面板上办 ──
-            // `MenuItem::Settings` 不存在（也不该有 —— 加一个变体要动 `rows()`、命中表、
-            // l10n 四个 locale、字体重裁），所以"动画"那一行的循环职责交给面板里的
-            // `Motion` 行，菜单这行改成把那一面开出来。
+            // 「动画」那一行的循环职责交给面板里的 `Motion` 行，菜单这行改成把那一面开出来。
+            // ⚠️ 2026-12-02 订正：这句原稿还写着「`MenuItem::Settings` 不存在（也不该有）」——
+            // 真机轮推翻（用户拍板「只改托盘第4行」）⇒ `Settings` 变体已存在，但**它只挂在
+            // Windows 托盘菜单**，屏上页行照旧是 `MotionTier`。这一臂在本平台结构上到不了
+            // （没有托盘），按穷尽性要求与 win32 同形（开同一面），不另造第二套语义。
             menu::MenuItem::MotionTier => self.open_panel(PanelKind::Settings),
+            menu::MenuItem::Settings => self.open_panel(PanelKind::Settings),
             menu::MenuItem::Rates => {
                 let lines = self.rates_lines();
                 self.show_panel_lines("rates", PanelKind::Settings, lines);

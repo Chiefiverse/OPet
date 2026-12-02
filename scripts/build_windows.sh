@@ -71,6 +71,12 @@ DO_CLEAN=0
 # 位图与图标在已开的 `gdi32`。`test_windows_wine.sh` 第 4 轮的 `--probe` 第五节把那枚符号的
 # 可见性打成现场读数（⚠️ 点名 `"shell32.dll"`，不许 `GetModuleHandleW(null)` —— 陷阱 ④ 同族）。
 #
+# ⚠️ **2026-12-02 批 ㉘**（托盘图标换品牌 .ico）重拿：**名字数不变 = 22**。`LoadImageW` 落在
+# 已开的 `user32.dll`（windows-sys 0.61.2 的 `link!("user32.dll")`），`GetModuleHandleW` 本来
+# 就在表（`--probe` 读符号那节在用）⇒ 图标内嵌这条路零新 DLL 名字；降采样那族删不删都不摘
+# 名字（`gdi32` 因显示器几何照留）。`build.rs` 调的 `windres` 是**构建期**资源编译器，产 .o
+# 喂链接器 ⇒ 不进导入表。名字与 `.rsrc` 在场与否都归第 5 步实测，本注释只是出处。
+#
 # 为什么这张表必须存在：交叉链最容易带进来的私货是 `libwinpthread-1.dll` 与
 # `libgcc_s_seh-1.dll`。用户机器上没有这两个名字，缺 DLL 的 PE 在 `main` 之前就被加载器拒掉，
 # 症状是一句"找不到 xxx.dll"而没有任何一行我们的输出 —— 那一轮会 entirely 丢掉证据。
@@ -275,7 +281,14 @@ done
 # "托盘没了"—— 宿主一条测例都写不出（`App` 要真窗口），而导入表**当场**就红。
 printf '%s\n' "$DLLS" | grep -qxF shell32.dll ||
   fail "导入表里没有 shell32.dll ⇒ 托盘那条路没被链进这个 exe（`Client::notify` 还有调用方吗？）"
-echo "   ✅ $(printf '%s\n' "$DLLS" | wc -l) 个名字全在白名单内，且窗口四件套 + 托盘（shell32）齐全"
+# ㉘ 起托盘图标 = exe 内嵌品牌 .ico（`LoadImageW(GetModuleHandleW(NULL), …)`）⇒ `.rsrc` 不在场
+# 的症状与上面同族而更隐蔽："进程活着、托盘是通用方块、快捷方式也是方块"，宿主与 Wine 都判不出
+# （Wine 的托盘无 explorer 通知区 = D5）。build.rs 是硬失败设计（探不到 windres 直接 panic），
+# 但"构建说成功而资源没进 PE"这一格只有对成品 PE 验段表才拦得住，所以判据立在这里不是 build.rs 里。
+if ! "$OBJDUMP" -h "$EXE" 2>/dev/null | grep -q '\.rsrc'; then
+  fail "exe 段表里没有 .rsrc ⇒ build.rs 的资源没链进来（托盘/快捷方式/安装包会同时没品牌图标）"
+fi
+echo "   ✅ $(printf '%s\n' "$DLLS" | wc -l) 个名字全在白名单内，窗口四件套 + 托盘（shell32）齐全，且 .rsrc（品牌图标）在场"
 
 # ── 6/7 摊开产物目录 ───────────────────────────────────────────────────
 step "6/7 摊开 $OUT"
@@ -464,8 +477,8 @@ OPet for Windows —— M5/M6/M7 测试包（宠物 + 菜单 + 换装 + 抽卡�
        set "OPET_PETS=%CD%\assets\pets" & set "OPET_ACCESSORIES=%CD%\assets\accessories"
        opet-overlay-win32 --manifest assets\pets\__PET__\pet.json --seconds 300 --db opet-session.db --allow-unowned-accessories --allow-unowned-pets
        opet-overlay-win32 --probe > probe.log 2>&1
-     想一直跑：--seconds 0。**托盘里有图标**（当前那只本体的缩图，左键与右键都开菜单，
-     项 = 跳舞 / 收藏册 / 语言 / 动画档 / 退出；**双击故意不办事**，不是缺陷）。
+     想一直跑：--seconds 0。**托盘里有图标**（品牌图，与 exe/快捷方式同源；左键与右键都开菜单，
+     项 = 跳舞 / 收藏册 / 语言 / 设置 / 退出；**双击故意不办事**，不是缺陷）。
      结束它 = 托盘菜单「退出」，或任务管理器，或
        taskkill /IM opet-overlay-win32.exe
      不带 --seconds = 3 秒自毁（手工敲错也不许有一只宠物赖在你桌面上）。
@@ -545,15 +558,20 @@ DPI 档位只到返回值、叠帧行为与真合成器不同。本机 Wine 十�
 35. --lang 切语言后的物品名           ：        （UI 文案与物品名都应随语言变（2026-11-26
                                                 §7-R12 翻向：抽卡卡面/收藏册/还缺/最近四块
                                                 面都走 name_for）；名仍中文 = 病）
-── 以下七格是 ㉗（托盘 + 安装包）的屏上证人，Wine 一格都判不到 ──
-36. 托盘里有没有图标、是宠物还是通用方块：★      （没有图标 = hIcon 为空但 NIF_ICON 置位；
-                                                进程活着、托盘没东西 = 最坏的那种静默）
-37. 换本体后托盘跟着换了吗             ：★      （菜单点收藏册换一只 ⇒ 缩图应是新那只；
-                                                定格在旧那只 = sync_tray 那两道闸缺一）
-38. 托盘图标在 125%/150% 下发虚吗       ：★      （边长取 SM_CXSMICON，不是 32 写死）
-39. 托盘点击：左键/右键开菜单、开在指针旁：★     （**双击不办事是设计**，别当缺陷报）
-40. 托盘菜单五行各自真办事吗            ：★      （跳舞/收藏册/语言/动画档/退出；
-                                                菜单打开期间画面暂停是原生菜单的固有形状）
+── 以下七格是 ㉗ 托盘 + 安装包的屏上证人（㉘ 换线：图标 = exe 内嵌品牌 .ico，第 36–38 格口径已随
+   拍板「直接用品牌 logo」订正；Wine 一格都判不到）──
+36. 托盘里有没有图标、是不是品牌猫头      ：★      （通用方块 = exe 的 .rsrc 没链上或 LoadImageW
+                                                失败；那一轮 exe 会先打一行 audio 同族的 stderr
+                                                证人；进程活着、托盘没东西 = 最坏的那种静默）
+37. 换本体后托盘鼠标提示跟不跟            ：★      （划过 = "opet <新本体id>"；**图标恒为品牌图，
+                                                不随本体变** = ㉘ 拍板「直接用品牌 logo」，
+                                                定格在旧本体的是 tooltip，那才是 sync_tray 漏闸）
+38. 托盘图标在 125%/150% 下发虚吗         ：★      （边长取 SM_CXSMICON，.ico 带 16/24/32/48 四层；
+                                                发虚 = 只剩一层被放大）
+39. 托盘点击：左键/右键开菜单、开在指针旁 ：★     （**双击不办事是设计**，别当缺陷报）
+40. 托盘菜单五行各自真办事吗              ：★      （跳舞/收藏册/语言/设置/退出；"设置"打开的
+                                                应与屏上菜单同一个面板；菜单打开期间画面暂停是
+                                                原生菜单的固有形状）
 41. 退出后不留鬼图标                    ：★      （托盘菜单「退出」与 taskkill 各试一次；
                                                 鼠标划过那一格不该还弹 "opet <id>"）
 42. 装完与卸载                          ：★      （双击 opet-win32-setup.exe：组件页三档、
@@ -656,6 +674,11 @@ printf '   zip 内文件数 = %s（目录实测 %s：exe + 本体 %s 只（单�
 step "7/7 NSIS 安装包"
 NSI="$ROOT/packaging/windows/installer.nsi"
 [ -f "$NSI" ] || fail "缺 $NSI ⇒ 第 7 步没有正文可编"
+# ㉘：安装包/卸载程序的 shell 图标 = 同目录那份品牌 .ico（MUI_ICON/MUI_UNICON 用相对路径，
+# makensis 按 .nsi 所在目录解析）。文件不在 = makensis 当场红，但红在一半不如红在开头；
+# 而"存在但是 0 字节"makensis **不报**（编出一个没图标的包 = 静默），所以要核非空。
+ICO="$ROOT/packaging/windows/opet.ico"
+[ -s "$ICO" ] || fail "缺 $ICO（或为空）⇒ 安装包没有品牌图标，exe 的 .rsrc 判据也指同一份文件"
 # 三条文本门禁（宿主判得住的，编之前先判）：
 grep -qx 'RequestExecutionLevel user' "$NSI" ||
   fail "installer.nsi 不是 per-user ⇒ 素材根本来就是 per-user（%LOCALAPPDATA%），装到机器级 = 普通用户读不到素材，或者反过来要管理员权限"

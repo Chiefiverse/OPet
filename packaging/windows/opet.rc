@@ -1,0 +1,6 @@
+// OPet Windows 可执行文件的资源脚本（批 ㉘，2026-12-02）。
+// 唯一一条 = 应用图标：快捷方式 / 资源管理器 / 托盘（LoadImageW 从本 exe 取）共用这一份。
+// 那个 `1` 与 `crates/overlay-win32/src/tray.rs::ICON_RESOURCE_ID` 是同一个数，
+// 由宿主测例 `the_rc_file_and_the_rust_constant_agree` 对表（两处各写各的 = 两个可撒谎源）。
+// .ico 与 .rc 同目录：windres 按 .rc 所在目录解析相对路径。
+1 ICON "opet.ico"

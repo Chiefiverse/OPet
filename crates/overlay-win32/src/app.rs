@@ -736,15 +736,14 @@ mod win {
         /// 那一格的形状是"宠物照跑，托盘没有"，与硬约束 3 同向；它唯一的后果是让
         /// [`App::sync_tray`] 知道下一次该走 add 而不是 modify。
         tray_on: bool,
-        /// 该重新从像素派生一次托盘图标了（启动后第一帧、换本体、换 DPI 三处写它）。
+        /// 该重新问一次托盘了（启动后第一帧、换本体、换 DPI 三处写它）。
         ///
-        /// 为什么是旗而不是在三个地方各调一次 `sync_tray(client)`：图标读的是
-        /// `stage_buf` 里**已经交出去的那份像素**，而那三个时刻各自后面都紧跟一次
-        /// `present`（`swap_body` 之后是下一格重绘、DPI 之后是 `apply_dpi` 的 resize+present）
-        /// ⇒ 当场取像素会拿到"新清单 + 旧像素"那一格。旗落在 `round` 末尾 = 永远是画完之后的事。
-        ///
-        /// ⚠️ 消费它还要再过一道 `force_draw` 闸（见 [`App::sync_tray`]）：`round` 末尾不等于
-        /// "本轮画过"，那一格重绘可能落在**下一轮**的第一个 tick。
+        /// ㉘ 起这一旗**不再挂在像素上**：图标改读 exe 内嵌的品牌 .ico，与 `stage_buf` 无关，
+        /// 也没有"新清单 + 旧像素"那一格要防（那条病连同 `force_draw` 第二道闸一起删了）。
+        /// 旗留着办另外两件都是**延迟敏感**的事：DPI 变了要按新的 `SM_CXSMICON` 重取尺寸，
+        /// 换本体要换 tooltip（`opet <body_id>`）。为什么是旗而不是在三处各调一次
+        /// `sync_tray(client)`：回调手里没有 `&mut Client`（同 [`Self::pending_tray_menu`] 那条），
+        /// 而旗落在 `round` 末尾 = 注册/修改永远发生在消息环之外那一个安全点。
         tray_pending: bool,
         /// 退出请求（菜单"退出"行 = `--seconds` 之外的第二个退出路径，照 Wayland `quit_pet`）。
         /// `round` 读到它 ⇒ 关面、返回"该停了"，`drive` 走 `request_quit`，**摘要照打**。
@@ -1083,7 +1082,7 @@ mod win {
                     pending_menu_toggle: false,
                     pending_menu_close: false,
                     pending_tray_menu: false,
-                    // 托盘第一航：等第一次 `present` 之后由 `sync_tray` 注册（旗的理由见字段）。
+                    // 托盘第一航：`round` 末尾由 `sync_tray` 注册（旗只在安全点消费，见字段注释）。
                     tray_on: false,
                     tray_pending: true,
                     exit_requested: false,
@@ -1373,10 +1372,10 @@ mod win {
                 (_, true) => self.rect_frame(client),
             }
             self.source = Source::Replay;
-            // 托盘图标跟着换一次：`SM_CXSMICON` 是**按 DPI 的**（同一块屏换缩放，系统要的
-            // 图标边长就变），拿旧档烘的那一张在新档上是糊的 —— 而"糊不糊"只有眼睛判得了
-            // （㉗ 的 Win11 屏上证人那一格）。旗排在上面那次重画之后 ⇒ `round` 末尾的
-            // `sync_tray` 读到的是新几何的像素，不是 `resize` 刚清过的那一块全透明。
+            // 托盘重问一次：`SM_CXSMICON` 是**按 DPI 的**（同一块屏换缩放，系统要的图标
+            // 边长就变），`sync_tray` 按新度量重走 `LoadImageW` ⇒ .ico 的 16/24/32/48 四档
+            // 里挑最近的，125%/150% 不发糊（㉘：图标已不读屏上像素，这里没有任何时序要求，
+            // 旗排在重画之后只是历史形状）。
             self.tray_pending = true;
             Ok(())
         }
@@ -2722,9 +2721,9 @@ mod win {
             // 的合法领地 = 签名与 `drawn_cell` 都看不见的那些像素"。
             self.drawn_cell = None;
             self.force_draw = true;
-            // 托盘跟着换一只：`szTip` 里写的是本体 `id`，图标是从这一份像素派生的 ⇒ 不换 =
-            // 屏上是新宠物、托盘悬停写着旧那只（两个事实源）。旗不在这里直接调 `sync_tray`：
-            // 上面那两行只保证"**下一格**出图"，而本轮可能一个 tick 都没有 ⇒ 见字段注释那条闸。
+            // 托盘跟着换一次：`szTip` 里写的是本体 `id`（品牌图标本身不随本体变，变的是悬停
+            // 那行字）⇒ 不换 = 屏上是新宠物、托盘悬停写着旧那只（两个事实源）。旗不在这里
+            // 直接调 `sync_tray`：回调手里没有 `&mut Client`，办事统一落在 `round` 末尾。
             self.tray_pending = true;
 
             // —— 第 8 步：**账排最后**（先像素后账，[`Self::persist_worn`] 同一条口径）。
@@ -2946,31 +2945,27 @@ mod win {
             Ok(())
         }
 
-        /// 从**这一轮真正交出去的那份像素**派生托盘图标：首次 = 注册，之后 = 换。
+        /// 重问一次托盘：首次 = 注册，之后 = 换。图标源是 **exe 内嵌的品牌 .ico**（㉘），
+        /// 屏上像素那条派生路连同它的 `force_draw` 第二道闸一起删了 —— 真机轮的病
+        /// （"托盘没有 logo"）正是挂在"注册/换旗时像素到位了没有"这条时序线上，
+        /// 换资源图标 = 时序线连根拔掉，托盘与 exe / 快捷方式同一张图（用户拍板）。
         ///
         /// 三条设计线，每条对一个"看不见的症状"：
-        /// * 像素源是 `stage_buf`（已含配件与舞层）而不是图集原始格 ⇒ 托盘上就是屏上那只，
-        ///   而"屏上换了帽子、托盘还是光头像"这类分叉结构上不可能出现。
-        /// * `from_cell` 失败 ⇒ 换系统通用图标并**出声**（[`TrayIcon::fallback`]）。挂一个空
+        /// * `from_resource` 失败 ⇒ 换系统通用图标并**出声**（[`TrayIcon::fallback`]）。挂一个空
         ///   `hIcon` 的形状是"进程活着、托盘里什么也没有"，那是 `window.rs` 里"面没开 = 错误
-        ///   而不是静默"的同族。
+        ///   而不是静默"的同族；红法也是这条线唯一的盘上证人（.rc/build.rs 断在哪一步，
+        ///   `GetLastError` 与出声各说一半）。
         /// * `tray_add` 失败 ⇒ `tray_on` 留在 `false` 且**此后不再试**：托盘起不来不许带走宠物
         ///   （硬约束 3 的反向用法），也不许变成每轮一次的重试风暴。
+        /// * 旗仍然只有三个写入者（启动 / 换本体 / 换 DPI）：换本体要换 tooltip，
+        ///   换 DPI 要按新的 `SM_CXSMICON` 重取图标尺寸。
         fn sync_tray(&mut self, client: &mut Client) {
             if !self.tray_pending {
                 return;
             }
-            // 第二道闸 = 本轮的出图需求已经了结。`round` 末尾**不等于**"这一轮换完像素了"：
-            // `swap_body` 只写 `drawn_cell = None` + `force_draw = true`，真正重绘在**下一轮**
-            // 的第一个 tick。少了这一句，换本体后图标会定格在旧那只身上（而旗已经吃掉 ⇒ 不再来）。
-            // Present 失败时 `force_draw` 留在真，图标跟着下一格一起追平，不会永久搁下。
-            if self.force_draw {
-                return;
-            }
             self.tray_pending = false;
             let tip = crate::tray::tip(&self.body_id);
-            let (w, h) = self.stage_buf.frame().surface_phys();
-            let icon = match TrayIcon::from_cell(self.stage_buf.bytes(), w as u32, h as u32) {
+            let icon = match TrayIcon::from_resource(crate::tray::ICON_RESOURCE_ID) {
                 Ok(ic) => ic,
                 Err(e) => TrayIcon::fallback(&e),
             };
@@ -3001,6 +2996,8 @@ mod win {
         /// * `Owned`/`Missing`/`Recent`/`MotionTier`/`Rates`/`Verify` = M7b 面板入口。
         ///   ⚠️ 这六行**只是入口**：功能本体在 [`App::dispatch_panel`]，而菜单这侧不复制任何
         ///   一条报表逻辑（收藏册三屏的字由 [`App::gacha_panel`] 一次算完、同时进 stderr 与像素）。
+        /// * `Settings`（2026-12-02 起）= **只从托盘来**：托盘第 4 行，与 `MotionTier` 开同一面；
+        ///   屏上页行没有它（`MenuPage::rows()` 不含），所以它不出现在任何命中表里。
         ///
         /// 曾经挂在这一臂上的那句"欠的行**只出声 stderr，不在屏上发明新字**"仍然成立，
         /// 只是 M7b 之后它没有使用者了 —— 屏上每一个格子背后都有一件真会办的事。
@@ -3036,10 +3033,13 @@ mod win {
                 // `overlay_report::Gacha::tab_lines`，两家同一个数）。
                 MenuItem::Recent => self.collection_panel(CollectionTab::Recent, 0),
                 // ── 设置页：菜单那三行是**入口**，功能在面板上办 ──
-                // `MenuItem::Settings` 不存在（也不该有 —— 加一个变体要动 `rows()`、命中表、
-                // 四个 locale 的文案与字体子集），所以"动画"那一档的循环职责交给面板里的
-                // `PanelItem::Motion` 行，菜单这一行只负责把那一面开出来。
+                // 「动画」那一档的循环职责交给面板里的 `PanelItem::Motion` 行，菜单这一行只
+                // 负责把那一面开出来。⚠️ 2026-12-02 订正：这句原稿还写着「`MenuItem::Settings`
+                // 不存在（也不该有）」—— 该判词被真机轮推翻（用户拍板「只改托盘第4行」）：
+                // 托盘没有翻页，「抽卡动画」这一格名不副实 ⇒ 托盘第 4 行改用 `Settings`，
+                // 与 `MotionTier` 开同一面；屏上设置页那一行照旧不动。
                 MenuItem::MotionTier => self.open_panel(PanelKind::Settings),
+                MenuItem::Settings => self.open_panel(PanelKind::Settings),
                 // 公示概率不碰库（见 [`App::rates_lines`]），所以这一臂不过 `gacha_panel`。
                 MenuItem::Rates => {
                     let lines = self.rates_lines();

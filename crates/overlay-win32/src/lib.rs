@@ -38,7 +38,7 @@
 //! | [`summary`] | **只在两个采集函数里**（`HANDLE` / `FILETIME` / `PROCESS_MEMORY_COUNTERS_EX`，都不点名窗口类型） | **摘要正文全套测例**：三根 grep token、恒 0 档的 inline 标注、"没链进来"不许写成 `0`、占比分母 |
 //! | [`settings`] | **否** —— 只搬 `petstore::config` 的那两个字符串与两个环境变量 | **生效值链的装载面**：四个语言码 / 三个动画码写下去再读回来是不是同一个值、reader 落点是 Windows 那条三档阶梯而**不是** unix 链 |
 //! | [`probe`] | **只在 `collect` 的 Windows 支里**（`GetModuleHandleW`/`GetProcAddress`/`GetDpiForSystem` + `monitor::enumerate`） | **报表正文与判据全套**：五节顺序、留白那一节复用启动自己那份数学、"读不到"不许写成 `0`、"没有读数"不许写成"解析不到"（托盘那一格的三档）、DPI 档由符号表而不版本号定、判定行那三个独立输入 |
-//! | [`tray`] | **否** —— 判定吃 `isize`/`usize`，像素吃 `Vec<u8>`，菜单吃 `Lang` | **托盘那三样能在宿主上判的部分**：哪个键该开菜单（左/右开，双击/中键/`WM_CONTEXTMENU` 不办）、菜单上是哪五行与它们的字从哪来、图标降采样的 alpha 加权（透明邻居不许染色）与输入形状错时点名哪个数。**点窗口句柄的那一半在 `window.rs`**（`NOTIFYICONDATAW.hWnd`、`Shell_NotifyIconW` 三档、`CreateIconIndirect`、`TrackPopupMenu` 那一带） |
+//! | [`tray`] | **否** —— 判定吃 `isize`/`usize`，度量吃 `u32`，菜单吃 `Lang` | **托盘那几样能在宿主上判的部分**：哪个键该开菜单（左/右开，双击/中键/`WM_CONTEXTMENU` 不办）、菜单上是哪五行与它们的字从哪来、图标边长的度量钳位、`.rc`/`.ico` 两枚资产与 Rust 常数的对表（㉘ 起读盘上交付物，像素降采样路已删净）。**点窗口句柄的那一半在 `window.rs`**（`NOTIFYICONDATAW.hWnd`、`Shell_NotifyIconW` 三档、`LoadImageW`、`TrackPopupMenu` 那一带） |
 //! | `window` / `monitor` / `app` | **是** | 只到 `cargo check --target x86_64-pc-windows-gnu` |
 //!
 //! ⚠️ [`dress`] 是这一张表**唯一因"测试看得见"而存在**的新块：`app.rs` 整块 `#[cfg(windows)]`
@@ -70,10 +70,12 @@
 //! `user32` 的导出表里"（`GetProcAddress` + 字节串）⇒ **读符号存在性，不链接它**，所以它既不碰
 //! 窗口，也没有给 DLL 导入表添一个新名字。
 //!
-//! ⚠️ ㉗ 的托盘按同一条规矩切：[`tray`] 只放**判定与像素**（哪个键该办事、菜单哪几行、格子里降采样
-//! 出那 32×32），`NOTIFYICONDATAW`/`HICON`/`Shell_NotifyIconW`/`TrackPopupMenu` 全在 `window.rs`
-//! —— 所以托盘这条路**确实**给导入表添了一个名字（`shell32.dll`），那是"挂得上系统图标"这件事的
-//! 代价，走的是第 5 步"实测导入表 + 出处写进注释"那条既定流程，不是照表推算。`tray.rs` 里那条
+//! ⚠️ ㉗ 的托盘按同一条规矩切：[`tray`] 只放**判定与内容**（哪个键该办事、菜单哪几行、图标度量与
+//! 资源编号、`.rc`/`.ico` 对表），`NOTIFYICONDATAW`/`HICON`/`Shell_NotifyIconW`/`LoadImageW`/
+//! `TrackPopupMenu` 全在 `window.rs` —— 所以托盘这条路**确实**给导入表添了一个名字（`shell32.dll`），
+//! 那是"挂得上系统图标"这件事的代价，走的是第 5 步"实测导入表 + 出处写进注释"那条既定流程，不是
+//! 照表推算。㉘（2026-12-02）起图标源从屏上像素降采样翻为 exe 内嵌品牌 `.ico`（`LoadImageW` 走
+//! 已有的 `user32.dll` ⇒ 导入表不加新名字），`tray.rs` 的降采样数学随之删净。`tray.rs` 里那条
 //! `tray_names_no_window_type` 就是这条规矩的自查（零 `HWND` / 零 `windows_sys` / 零 `unsafe`），
 //! 而接线那一侧的"一扇门 + 三个 op 各一次"由 `dress.rs` 的
 //! `the_tray_is_wired_through_the_same_door` 钉着。
@@ -88,7 +90,8 @@
 //! Windows 那条三档阶梯，退出摘要里那一行 `ui: lang = …` 就是它的生效值）、
 //! **`--probe` 那份只读诊断**（M7f：[`probe`] 的五节 = 监视器 / DPI / 留白 / 分层窗口符号 / 托盘符号，
 //! 答的是"这台机器画得出分层窗口的宠物吗"，而不是"这里有没有 layer-shell"）、
-//! **托盘那面图标**（㉗：[`tray`] 的判定与像素 + `window.rs` 的注册与原生菜单，
+//! **托盘那面图标**（㉗ 落地、㉘ 换线：[`tray`] 的判定与资产 + `window.rs` 的注册与原生菜单，
+//! 图标 = exe 内嵌品牌 `.ico`（与快捷方式 / 资源管理器同源），
 //! 左/右键都开那张**只有现有标签**的菜单，动作与屏上菜单同一派发门）。
 //! **屏上从此没有"点了不会办事"的格子。**
 //! 剩下的是 [`probe`] 在真机上的那一轮读数（M7f 的**代码**已落地，四格读数在 Wine/Win11 上还欠）

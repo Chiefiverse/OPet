@@ -1145,8 +1145,9 @@ mod tests {
     ///   ⚠️ 这是对批准计划那句"`Shell_NotifyIconW(` = 3（ADD/MODIFY/DELETE 各一）"的**有意偏离**：
     ///   判据意图（一扇门 + 三个 op 各一次）不变，形状换了 ⇒ 登记进 DESIGN §6.1.26 ㉗。
     /// * 托盘那一行与屏上菜单同一行必须逐字同效 ⇒ 派发只有 `dispatch_menu` 一条门，调用方两个。
-    /// * 图标只从"这一轮真交出去的那份像素"派生 ⇒ 两个 `TrayIcon::` 构造口都关在 `sync_tray`
-    ///   里，而重派旗只有三个写入者（启动 = 构造函数的字段初值、换本体、换 DPI）。
+    /// * 图标只从 exe 资源表来（㉘ 翻向：派生路已删）⇒ 两个 `TrayIcon::` 构造口都关在
+    ///   `sync_tray` 里，而 `sync_tray` 里不许再有任何像素/出图闸；重派旗只有三个写入者
+    ///   （启动 = 构造函数的字段初值、换本体、换 DPI）。
     ///
     /// `tray.rs` 零 `HWND` / 零 `windows_sys` / 零 `unsafe` 由它自己的
     /// `tray_names_no_window_type` 钉着，这里**不重数**（同一条判据数两遍 = 第二个可撒谎源）。
@@ -1212,20 +1213,36 @@ mod tests {
             "托盘那侧不许自己置退出旗：退出只有 `dispatch_menu` 的 `Quit` 那一臂一条路"
         );
 
-        // ④ 像素派生与旗的三个写入者。⚠️ needle **带左括号**：`sync_tray` 上方的文档注释里就写着
+        // ④ 资源图标与旗的三个写入者（㉘ 起图标源 = exe 的 .rsrc，屏上像素那条路已删净）。
+        // ⚠️ needle **带左括号**：`sync_tray` 上方的文档注释里就写着
         // [`TrayIcon::fallback`]，不带括号会把它数进来（批1 那条"文档同张纸"的教训，同形复发一次）。
-        for ctor in ["TrayIcon::from_cell(", "TrayIcon::fallback("] {
+        for ctor in ["TrayIcon::from_resource(", "TrayIcon::fallback("] {
             assert_eq!(
                 code.matches(ctor).count(),
                 1,
-                "`{ctor}` 全文件只许一次 ⇒ 两处构造 = 图标有了第二个像素源"
+                "`{ctor}` 全文件只许一次 ⇒ 两处构造 = 图标有了第二个来源"
             );
             assert_eq!(
                 fn_body(code, "sync_tray").matches(ctor).count(),
                 1,
-                "`{ctor}` 应当在 `sync_tray` 里 ⇒ 挪出去 = 绕开\"这一轮真交出去的那份像素\"那条闸"
+                "`{ctor}` 应当在 `sync_tray` 里 ⇒ 挪出去 = 注册/修改绕开了旗的唯一安全点"
             );
         }
+        // 反向闸（"像素派生已删"这条决定的盘上形状）：`sync_tray` 里不许再出现任何像素/出图
+        // 依赖。写回来 = 时序病（"托盘没有 logo"，2026-12-02 真机轮）连同第二道闸一起回潮。
+        for gone in ["force_draw", "stage_buf", "from_cell"] {
+            assert_eq!(
+                fn_body(code, "sync_tray").matches(gone).count(),
+                0,
+                "`sync_tray` 里出现了 `{gone}` ⇒ 托盘又挂回屏上像素那条时序线了"
+            );
+        }
+        assert_eq!(
+            code.matches("TrayIcon::from_resource(crate::tray::ICON_RESOURCE_ID)")
+                .count(),
+            1,
+            "资源号必须走 `tray.rs` 那个常量（字面量 = 与 .rc 对表测例管不到的第二份编号）"
+        );
         assert_eq!(
             code.matches("self.tray_pending = true;").count(),
             2,

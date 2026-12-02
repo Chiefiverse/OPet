@@ -53,6 +53,12 @@ SetCompressor /SOLID lzma
 ShowInstDetails show
 ShowUninstDetails show
 
+; 品牌图标三处同源（㉘，2026-12-02）：exe 的 .rsrc（build.rs 编入 ⇒ 快捷方式/资源管理器）、
+; 安装包与卸载程序的 shell 图标、以及 Add/Remove 程序列表（DisplayIcon 指 $INSTDIR 的 exe）。
+; 相对路径按本 .nsi 所在目录解析 ⇒ opet.ico 必须与 installer.nsi 同目录（这条被
+; build_windows.sh 第 7 步的"编前核素材非空"连带管着：文件不在 = makensis 当场红）。
+!define MUI_ICON "opet.ico"
+!define MUI_UNICON "opet.ico"
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_INSTFILES

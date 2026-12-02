@@ -1,17 +1,19 @@
-//! 托盘的**判定、菜单内容、图标像素**三样，全都不点名 OS 类型。
+//! 托盘的**判定、菜单内容、图标度量与资源编号**，全都不点名 OS 类型。
 //!
 //! ## 为什么单独一个文件，而不是塞进 `window.rs`
 //!
-//! 反过来的理由与 `summary.rs` / `probe.rs` 那两处同族：**这三样都能在宿主上跑**。
+//! 反过来的理由与 `summary.rs` / `probe.rs` 那两处同族：**这四样都能在宿主上跑**。
 //!
 //! - [`decode_hit`] 吃的是一条 `LPARAM` 里塞着的消息号。写错它（读 `wParam` 而不是
 //!   `lParam`，或拿坐标那两个解包函数去读它）的症状是"托盘点了没反应"或"点两下才开"，
 //!   而这两条在交叉编译里**都是绿**的 —— 只有把数值做成入参才能测。
-//! - [`downsample_bgra`] 吃 `Vec<u8>` 吐 `Vec<u8>`，是本项目在 Windows 侧唯一一段**像素数学**
-//!   能进宿主测例的地方（`stage.rs` 那条先例：图集换算一搬成纯字节函数，M5 那八例就有了家）。
+//! - [`icon_edge`] 与 [`ICON_RESOURCE_ID`] 是图标的两枚**纯判定**：度量钳位与资源编号。
+//!   ㉘（2026-12-02）起托盘读 exe 内嵌 .ico，屏上像素的降采样数学随派生路删净 ——
+//!   宿主侧因此失去七条像素测例，换来两条**资产测例**（`.rc`/`.ico` 都在仓库里，
+//!   包含测试读盘上的真文件，判的是交付物本身而不是合成样本）。
 //! - [`menu_rows`] / [`menu_item_from_id`] 决定"托盘上有哪些格子、按下第 3 格是哪个动作"，
 //!   这是**内容**不是 API —— API 那三行（`Shell_NotifyIconW` / `TrackPopupMenu` /
-//!   `CreateIconIndirect`）留在 `window.rs`，因为 `NOTIFYICONDATAW.hWnd` 是窗口句柄，
+//!   `LoadImageW`）留在 `window.rs`，因为 `NOTIFYICONDATAW.hWnd` 是窗口句柄，
 //!   而 `lib.rs` 那条规矩钉的是"窗口与合成那一族只许在 `window.rs`"。
 //!
 //! ⚠️ **本文件零 `HWND` 是一条可数的判据，不是排版偏好**：见 `tray_names_no_window_type`
@@ -68,6 +70,14 @@ pub const WM_CONTEXTMENU: u32 = 0x007B;
 /// 拿它做门卫比拿它当空气多一条"哪天真注册了第二枚，旧分支不会把两枚的点击混成一格"的防线。
 pub const TRAY_ICON_ID: u32 = 1;
 
+/// 本 exe 资源表里那枚 `ICON` 的编号（㉘，2026-12-02：托盘改读 `packaging/windows/opet.rc`）。
+///
+/// ⚠️ 这个数在**另一张纸**上还有一份 —— `.rc` 第一列的字面量 `1`。两份没有类型系统相连，
+/// 对不上时的症状是 `LoadImageW` 返回 null ⇒ 托盘退回系统方块（会出声，但装机版就白编了）。
+/// 由宿主测例 `the_rc_file_and_the_rust_constant_agree` 逐字对表，`build_windows.sh` 第 5 步
+/// 再用 objdump 验 `.rsrc` 段真在 exe 里（两道闸各挡一段：改常数忘改 rc / build.rs 没接线）。
+pub const ICON_RESOURCE_ID: u16 = 1;
+
 /// 一次托盘回调的**决策**（不是"发生了什么"，是"该做什么"）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayHit {
@@ -121,14 +131,16 @@ pub fn decode_hit(wparam: usize, lparam: isize) -> TrayHit {
 /// 1. **不依赖屏上菜单是否开着** —— `Close` 与 `Page` 出局：它们的语义是"那块面怎么变"，
 ///    从托盘点它们要么空转要么把没开的面当已开（见 `no_tray_row_needs_the_on_screen_menu_to_be_open`）。
 /// 2. **点下去真办事且看得见** —— 跳舞（一次性叠层，`send_one_shot` 自己判有没有烘）、
-///    收藏册（纯读面板）、语言（四档循环 + 当场写回 `config.toml`）、动画档（设置面板，
-///    `full → reduce → off` 在面板里循环）、退出。抽卡两行**不在**这里：付费/概率的入口
+///    收藏册（纯读面板）、语言（四档循环 + 当场写回 `config.toml`）、设置（直接开设置面板；
+///    2026-12-02 真机轮用户拍板「只改托盘第4行」，由 `MotionTier`「抽卡动画」翻为 `Settings`
+///    「设置」—— 托盘没有翻页，那一格名不副实；屏上设置页那一行照旧是 `MotionTier`）、
+///    退出。抽卡两行**不在**这里：付费/概率的入口
 ///    留在屏上那块面里，菜单不该在桌面外壳上再开一格掷骰子的脸。
 pub const MENU_ITEMS: [MenuItem; 5] = [
     MenuItem::Dance,
     MenuItem::Owned,
     MenuItem::Lang,
-    MenuItem::MotionTier,
+    MenuItem::Settings,
     MenuItem::Quit,
 ];
 
@@ -190,17 +202,18 @@ pub fn tip(body_id: &str) -> String {
     format!("{TIP_PREFIX}{body_id}")
 }
 
-// ─────────────────────────── 图标像素 ───────────────────────────
+// ─────────────────────────── 图标度量与资源 ───────────────────────────
 
 /// `GetSystemMetrics(SM_CXSMICON)` 返回 0 时的兜底边长。
 ///
-/// 0 是**合法返回值**（没有显示设备/还没进图形会话），不是错误码 ⇒ 传 0 给
-/// `CreateIconIndirect` 得到的是一个空图标，而 shell 会照收：症状 = "进程活着、托盘里
-/// 什么都没有"，正是 `window.rs` 里 `present` 那句"面没开 = 错误而不是静默"的同族。
+/// 0 是**合法返回值**（没有显示设备/还没进图形会话），不是错误码。㉘ 起托盘图标走
+/// `LoadImageW`，拿 0 去问系统 = "把 .ico 里挑一档、缩到默认"，尺寸不再由我们定 ⇒ 传一个
+/// 我们认得的边长，症状"进程活着、托盘里图标尺寸不对"少一个来源（派生年代那句"0 = 空图标"
+/// 的靶子随 `CreateIconIndirect` 一起删了，靶子没了、纪律留着）。
 pub const ICON_FALLBACK_PX: u32 = 32;
 
 /// 边长上限。托盘图标没有理由超过它（`SM_CXSMICON` 在 800% 缩放下也只有个位数十倍），
-/// 而**没有上限**意味着一张异常的度量能把降采样拉到几十万像素。
+/// 而**没有上限**意味着一张异常的度量会把缩放请求拉到离谱的数。
 pub const ICON_MAX_PX: u32 = 64;
 
 // 兜底值必须落在自己设的上限之内（否则 [`icon_edge`] 的钳位会把兜底又改回去 = 死循环式矛盾）。
@@ -213,97 +226,6 @@ pub fn icon_edge(requested: u32) -> u32 {
         n if n > ICON_MAX_PX => ICON_MAX_PX,
         n => n,
     }
-}
-
-/// 预乘 BGRA8 → **直通** BGRA8 的面积平均（降采样）。
-///
-/// 输入口径 = 图集解码那份（`overlay_common::atlas`：`wl_shm` 的 `Argb8888` 与本平台
-/// `UpdateLayeredWindow` 都要**预乘** ⇒ 我们内存里只有预乘那一份）。输出必须是**直通**，
-/// 因为 `CreateIconIndirect` 那条 32bpp 带 alpha 的写法读的是直通字节
-/// （`ICONINFO.fIcon = FALSE` + 同尺寸掩码位图；写 `TRUE` 会把 alpha 丢掉变成硬边剪影）。
-///
-/// 为什么"平均四通道"就是 alpha 加权：**输入已经预乘**。预乘像素的 RGB 本身带着 alpha 权重
-/// （全透明那颗的三个颜色通道就是 0），所以等权求和/求平均**等价于**按 alpha 加权，
-/// 而"先反预乘再等权平均"会把全透明像素的黑色按满权重拉进结果 ⇒ 边缘染黑。
-/// 这一条由 `transparent_neighbours_do_not_stain_the_average` 用一颗红像素钉住，
-/// 反面对照（等权平均未反预乘的直通像素）写在那一例里。
-///
-/// 取格：目标第 `i` 格吃源 `[i*sw/dw, (i+1)*sw/dw)` ⇒ 这些区间**恰好铺满** `[0, sw)`
-/// 且互不重叠，所以每个源像素**被数且只被数一次**（见 `every_source_pixel_is_counted_once`）。
-/// 放大（`dw > sw`）时有的区间为空 ⇒ 退化成最近邻取该格所属源像素，**不是**丢弃。
-///
-/// 整数算术到底：`sw/sh/dw/dh` 全 `u32`，累加在 `u64`。放 float 进来（`src_x = i * sw as f32 / dw`）
-/// 会引入"不同编译器/不同平台取整不同"的形状，虽然本函数不在行为内核的指纹路径上，
-/// 但像素数学可复现是 M2 那一条"产物字节对得上"文化的延伸。
-pub fn downsample_bgra(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Result<Vec<u8>, String> {
-    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
-        return Err(format!(
-            "降采样要四个正维度，拿到 sw={sw} sh={sh} dw={dw} dh={dh}"
-        ));
-    }
-    let want = (sw * sh * 4) as usize;
-    if src.len() != want {
-        return Err(format!(
-            "降采样的字节数与维度不符：{sw}×{sh} 要 {want} B，实得 {} B",
-            src.len()
-        ));
-    }
-
-    let mut out = vec![0u8; (dw * dh * 4) as usize];
-    for oy in 0..dh {
-        // 空区间（放大）⇒ 最近邻：取区间起点那颗源像素。起点用整除，空区间时
-        // `(i+1)*sh/dh` 与 `i*sh/dh` 相等，所以 clamp 到 sw-1 只需对 x 做一次。
-        let y0 = (oy as u64 * sh as u64 / dh as u64) as u32;
-        let y1 = (((oy + 1) as u64 * sh as u64) / dh as u64) as u32;
-        for ox in 0..dw {
-            let x0 = (ox as u64 * sw as u64 / dw as u64) as u32;
-            let x1 = (((ox + 1) as u64 * sw as u64) / dw as u64) as u32;
-            let (sx0, sx1, sy0, sy1) = if x1 <= x0 || y1 <= y0 {
-                (
-                    x0.min(sw - 1),
-                    x0.min(sw - 1) + 1,
-                    y0.min(sh - 1),
-                    y0.min(sh - 1) + 1,
-                )
-            } else {
-                (x0, x1, y0, y1)
-            };
-
-            let mut acc = [0u64; 4];
-            let mut n = 0u64;
-            for sy in sy0..sy1 {
-                for sx in sx0..sx1 {
-                    let at = ((sy * sw + sx) * 4) as usize;
-                    for ch in 0..4 {
-                        acc[ch] += src[at + ch] as u64;
-                    }
-                    n += 1;
-                }
-            }
-            // 区间非空是上面那段算式的构造保证（放大时走最近邻那一支）⇒ `n` 至少为 1。
-            let inv = (1u64 << 32) / n;
-            let mut px = [0u32; 4];
-            for ch in 0..4 {
-                // 定点四舍五入：`acc*inv` 右移 32 位 = acc/n，`+ 1<<31` 是加半个单位。
-                px[ch] = ((acc[ch] * inv + (1 << 31)) >> 32) as u32;
-            }
-
-            // 预乘 → 直通。a = 0 时颜色必须是 0（除零的另一面是"留着预乘那份脏颜色"）。
-            let a = px[3];
-            let straight = if a == 0 {
-                [0, 0, 0, 0]
-            } else {
-                let unpre = |c: u32| ((c * 255 + a / 2) / a).min(255);
-                [unpre(px[0]), unpre(px[1]), unpre(px[2]), a]
-            };
-
-            let at = ((oy * dw + ox) * 4) as usize;
-            for ch in 0..4 {
-                out[at + ch] = straight[ch] as u8;
-            }
-        }
-    }
-    Ok(out)
 }
 
 #[cfg(test)]
@@ -458,136 +380,6 @@ mod tests {
     }
 
     #[test]
-    fn transparent_neighbours_do_not_stain_the_average() {
-        // 一颗不透明红像素 + 三颗全透明（2×2 → 1×1）。
-        // 预乘口径下：不透明 = (B,G,R,A) = (0,0,255,255)；全透明 = (0,0,0,0)。
-        let src: Vec<u8> = vec![
-            0, 0, 255, 255, // 红
-            0, 0, 0, 0, //
-            0, 0, 0, 0, //
-            0, 0, 0, 0,
-        ];
-        let got = downsample_bgra(&src, 2, 2, 1, 1).unwrap();
-        // 等权平均（预乘）= (0,0,255/4,255/4) → 定点四舍五入 = (0,0,64,64)
-        // ⇒ 反预乘回直通 = 纯红、alpha 64。
-        assert_eq!(got.len(), 4);
-        assert_eq!(got[2], 255, "R 被透明邻居拉暗了：{}", got[2]);
-        assert_eq!(got[0], 0);
-        assert_eq!(got[1], 0);
-        assert_eq!(got[3], 64);
-
-        // 反面对照：如果先反预乘再等权平均，三颗透明的 (0,0,0,0) 会把颜色拉成
-        // R = 255/4 而 alpha 仍是 64 ⇒ 输出是**暗红**。这个断言就是那条错路的绊线。
-        assert!(got[2] > 200, "这一格在验'预乘平均'而不是'直通平均'");
-    }
-
-    #[test]
-    fn every_source_pixel_is_counted_once_when_the_ratio_is_integral() {
-        // 4×4 → 2×2：每格吃 4 颗，全体同值时平均必须等于原值（区域和 = 全体一次）。
-        // 用**不透明**的源（a = 255）⇒ 反预乘是恒等，结果才等于"平均"这件事本身。
-        // （首版这里写 `vec![100; 64]` ⇒ alpha 也是 100，那是预乘下的三成白，
-        // 反预乘成 (255,255,255,100) 才是对的 —— 断言错、函数对。）
-        let mut src = vec![100u8; 4 * 4 * 4];
-        for px in src.chunks_exact_mut(4) {
-            px[3] = 255;
-        }
-        let got = downsample_bgra(&src, 4, 4, 2, 2).unwrap();
-        for cell in got.chunks_exact(4) {
-            assert_eq!(
-                &cell[..3],
-                &[100, 100, 100],
-                "等值不透明源被改写了：{cell:?}"
-            );
-            assert_eq!(cell[3], 255);
-        }
-
-        // 逐格核对"平均吃的是哪四颗"。**故意用全不透明的源**（a = 255）⇒ 直通 = 预乘，
-        // 反预乘那一步是恒等，于是期望值就是四颗的算术平均，能手算、不需要照抄实现。
-        // 每颗的字节值 = 像素序号 × 8 + 通道，四颗的平均与像素序号一一对应 ⇒
-        // "把源像素取错位置"必然打到某个具体数字上（写错行列时平均值会偏 8 的整数倍）。
-        let mut src = vec![0u8; 4 * 4 * 4];
-        for (px, cell) in src.chunks_exact_mut(4).enumerate() {
-            for (ch, b) in cell.iter_mut().enumerate() {
-                *b = if ch == 3 { 255 } else { (px * 8 + ch) as u8 };
-            }
-        }
-        let got = downsample_bgra(&src, 4, 4, 2, 2).unwrap();
-        // 目标 (ox, oy) 吃源像素 {2ox, 2ox+1} × {2oy, 2oy+1}（源是 4 列一行）。
-        // `(+2)/4` 是"四舍五入"，与实现里定点 `+ 1<<31` 那一支同一条舍入方向。
-        for oy in 0..2u32 {
-            for ox in 0..2u32 {
-                let base = ((oy * 2 + ox) * 4) as usize;
-                let mut want = [0u8; 4];
-                for (ch, w) in want.iter_mut().enumerate() {
-                    let mut sum = 0u32;
-                    for dy in 0..2u32 {
-                        for dx in 0..2u32 {
-                            let px = (2 * oy + dy) * 4 + (2 * ox + dx);
-                            sum += if ch == 3 { 255 } else { px * 8 + ch as u32 };
-                        }
-                    }
-                    *w = ((sum + 2) / 4) as u8;
-                }
-                assert_eq!(
-                    &got[base..base + 4],
-                    want,
-                    "第 ({ox},{oy}) 格平均吃错了源像素"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn an_upscale_repeats_rather_than_dropping() {
-        // 1×1 → 2×2：区间为空 ⇒ 最近邻。断言四格都拿到那颗源像素（放大不许出黑格）。
-        let src = vec![10, 20, 30, 200];
-        let got = downsample_bgra(&src, 1, 1, 2, 2).unwrap();
-        for cell in got.chunks_exact(4) {
-            assert_eq!(cell[3], 200);
-            // 直通：B = 10*255/200 = 12.75 → 13；G = 20*255/200 = 25.5 → 26；R = 30*255/200 = 38。
-            assert_eq!(cell[0], 13, "B 通道反预乘错");
-            assert_eq!(cell[1], 26);
-            assert_eq!(cell[2], 38);
-        }
-    }
-
-    #[test]
-    fn a_fully_transparent_output_pixel_carries_no_color() {
-        // 全透明的源 ⇒ alpha 0 而颜色是脏的（预乘下必须也是 0，但我们不许"留着"它）。
-        let src = vec![99, 99, 99, 0];
-        let got = downsample_bgra(&src, 1, 1, 1, 1).unwrap();
-        assert_eq!(got, vec![0, 0, 0, 0], "a=0 时颜色没归零");
-    }
-
-    #[test]
-    fn an_opaque_pixel_survives_unchanged() {
-        // 直通 = 预乘（a = 255）⇒ 不透明那颗必须逐字节原样出去。
-        let src = vec![12, 34, 56, 255];
-        let got = downsample_bgra(&src, 1, 1, 1, 1).unwrap();
-        assert_eq!(got, src);
-    }
-
-    #[test]
-    fn wrong_input_shape_is_named_not_panicked() {
-        // 维度为 0 与字节数不符，两条都要 Err 且**点名是哪个数**（"传错了"三个字没法定位）。
-        let e = downsample_bgra(&[0u8; 16], 0, 2, 1, 1).unwrap_err();
-        assert!(e.contains("sw=0"), "{e}");
-        let e = downsample_bgra(&[0u8; 16], 2, 2, 0, 1).unwrap_err();
-        assert!(e.contains("dw=0"), "{e}");
-        let e = downsample_bgra(&[0u8; 15], 2, 2, 1, 1).unwrap_err();
-        assert!(e.contains("16") && e.contains("15"), "{e}");
-    }
-
-    #[test]
-    fn the_output_buffer_is_exactly_the_target_size() {
-        let src = vec![5u8; 8 * 8 * 4];
-        for (dw, dh) in [(1u32, 1u32), (3, 5), (8, 8), (16, 4)] {
-            let got = downsample_bgra(&src, 8, 8, dw, dh).unwrap();
-            assert_eq!(got.len(), (dw * dh * 4) as usize, "{dw}×{dh} 输出长度错");
-        }
-    }
-
-    #[test]
     fn tray_names_no_window_type() {
         // 本文件的立身之本（模块头那条判据）：**零窗口句柄类型、零 OS 绑定、零 unsafe**。
         // 只数**代码行**：本文件的注释里"HWND / windows_sys"这些名字必须出现（不写下来，
@@ -623,5 +415,65 @@ mod tests {
             1,
             "私有消息号的加法不止一处"
         );
+    }
+
+    /// `.rc` 第一行的资源号与 [`ICON_RESOURCE_ID`] 必须是同一个数（㉘）。对不上的形状不是崩：
+    /// `LoadImageW` 返回 null ⇒ 托盘出声退系统方块，而**快捷方式与资源管理器还是好的** ——
+    /// 一条只有托盘红的漂移最容易被"其他都正常"劝退。测例读的是仓库里的真 .rc（交付物本身）。
+    #[test]
+    fn the_rc_file_and_the_rust_constant_agree() {
+        let rc = include_str!("../../../packaging/windows/opet.rc");
+        // 注释行（`//`）与空行滤掉，剩下的**第一条**就是资源定义。
+        let first = rc
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with("//"))
+            .expect(".rc 里一条资源都没有");
+        let id = first
+            .split_whitespace()
+            .next()
+            .and_then(|t| t.parse::<u16>().ok())
+            .unwrap_or_else(|| panic!("资源行读不出编号：{first:?}"));
+        assert_eq!(
+            id, ICON_RESOURCE_ID,
+            ".rc 的 ICON 编号与 `ICON_RESOURCE_ID` 漂移（改一处忘一处）"
+        );
+        assert!(
+            first.contains("ICON") && first.contains("\"opet.ico\""),
+            "资源行不是 `ICON \"opet.ico\"`：{first:?}"
+        );
+    }
+
+    /// .ico 必须自带 shell 会问到的四档（16/24/32/48）。少一档的病不是没有图标，而是
+    /// `LoadImageW` **拿邻档缩放** —— 16 px 托盘用 24 档缩出来发糊，那种"能看见但难受"
+    /// 只有真机目视抓得到（D5 一族），所以在本批把它压成一条盘上可数的断言。
+    /// 解析走 ICO 目录的字节布局（header 6 B + 每项 16 B；宽/高字节的 **0 表示 256**）。
+    #[test]
+    fn the_ico_ships_the_sizes_the_shell_will_ask_for() {
+        let raw = include_bytes!("../../../packaging/windows/opet.ico");
+        assert!(raw.len() > 6, "ico 太小，连 header 都不齐");
+        assert_eq!(&raw[0..2], &[0, 0], "ICO header 的 reserved 必须是 0");
+        assert_eq!(&raw[2..4], &[1, 0], "资源类型必须是 1 = icon");
+        let count = u16::from_le_bytes([raw[4], raw[5]]) as usize;
+        assert!(
+            raw.len() >= 6 + count * 16,
+            "目录说有 {count} 项，文件装不下"
+        );
+        let mut sizes: Vec<u32> = (0..count)
+            .map(|i| {
+                let w = raw[6 + i * 16];
+                let h = raw[6 + i * 16 + 1];
+                // 方形图标：宽高等于源生成器的构造，若哪天不等，这一格必须有人来问为什么。
+                assert_eq!(w, h, "第 {i} 项不是方形：{w}×{h}");
+                u32::from(if w == 0 { 256u16 } else { w as u16 })
+            })
+            .collect();
+        sizes.sort_unstable();
+        for want in [16u32, 24, 32, 48] {
+            assert!(
+                sizes.contains(&want),
+                "ico 缺 {want} px 档（实有 {sizes:?}）⇒ shell 那一档只能吃缩放"
+            );
+        }
     }
 }
