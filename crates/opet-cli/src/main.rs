@@ -1,5 +1,6 @@
 //! `opet` 命令行入口。M1 = headless 模拟与吞吐基准；
 //! M3 起加 `gacha-sim`/`catalog`/`pull`/`redeem`/`starter`/`audit`（盲盒引擎与存档，见 [`gacha_cmd`]）；
+//! ㉚ 起同一条道再加 `license`（版本事实：标记 / 权益 / 渠道文件）；
 //! M4 起加 `overlay`（Wayland 宠物客户端，与 `opet-overlay-wayland` 共用参数口径）；
 //! P1（FLOW §9）加 `pack`（内容包装/卸/预览/校验，见 [`pack_cmd`]）。
 //! §3.12 加 `ctl`（控制套接字客户端，与 overlay 的 `--ipc` 配对，见 [`ctl_cmd`]）。
@@ -41,6 +42,12 @@ M3 可用（headless，完整参数：`opet gacha-sim --usage`）：
       开箱赠送 3 只 N 档本体 + 3 件对应配件（幂等；不掷骰 ⇒ 不进审计链）
   opet audit verify|export
       审计链校验与导出（第三方只需导出文件 + seed + 公示参数）
+  opet license status --db FILE
+      只读三行 + 结论：账本里的 edition 标记 / opet_full 权益 / 同目录那枚渠道文件
+      一个字都不写 ⇒ 查版本不会把免费档账本改脏（D17）
+  opet license mark-free --db FILE
+      把这份账本标成免费版（幂等：已有标记 ⇒ 打「照旧」不改写、退 0）
+      只有向下方向：标 free = 锁住落盘，解锁走 opet_full 权益行，不走这条
 
 M4 可用（完整参数：`opet overlay --help`）：
   opet overlay --probe
@@ -85,7 +92,18 @@ const TICK_RATE_GATE: f64 = 1_000_000.0;
 
 /// M3 的子命令名。放在这里而不是 `gacha_cmd` 里，是因为**路由**发生在 `main`；
 /// 两处共用这一张表，就不会出现"加了一个命令但忘了进 usage"。
-const GACHA_CMDS: [&str; 6] = ["gacha-sim", "catalog", "pull", "redeem", "starter", "audit"];
+///
+/// ㉚ `license` 也走这条道：它读的是同一张账本（`license_state` / `entitlements`），
+/// 而"版本"这个事实在 CLI 上只有抽卡那一条消费者 ⇒ 分两张表就是分两个入口去漂移。
+const GACHA_CMDS: [&str; 7] = [
+    "gacha-sim",
+    "catalog",
+    "pull",
+    "redeem",
+    "starter",
+    "audit",
+    "license",
+];
 
 #[derive(Debug)]
 pub struct Opts {
@@ -290,7 +308,7 @@ fn main() -> ExitCode {
         }
     }
     // `pack` 与上面同一形状（判红/拒绝已经打过原因）。裸 `opet pack` 打完整参数而不是报错：
-    // 五个子命令的名字就在 USAGE 里，"忘了参数"比"参数写错"更常见。
+    // 六个子命令的名字就在 USAGE 里，"忘了参数"比"参数写错"更常见。
     if args.first().map(String::as_str) == Some("pack") {
         if args.len() == 1 || args.get(1).map(String::as_str) == Some("--usage") {
             print!("{}", pack_cmd::USAGE);

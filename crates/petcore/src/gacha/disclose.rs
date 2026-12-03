@@ -378,7 +378,11 @@ mod tests {
     fn every_item_is_disclosed_and_adds_up() {
         let catalog = Catalog::default_v1().unwrap();
         let f = default_file();
-        assert_eq!(f.items.len(), catalog.items.len());
+        assert_eq!(
+            f.items.len(),
+            catalog.pool_count(),
+            "公示的逐件表必须**恰好**等于抽卡池：多一件 = 给抽不到的件印概率，少一件 = 藏着一次抽取"
+        );
         for rarity in Rarity::ALL {
             let tier = match rarity {
                 Rarity::N => f.effective.n,
@@ -401,9 +405,24 @@ mod tests {
                 "{rarity} 档里有概率为 0 的物品，却仍占着公示档位"
             );
         }
-        // 宠与配件都要标 kind（§3.4 的 `inventory.kind` 取值）
-        assert_eq!(f.items.iter().filter(|i| i.kind == "pet").count(), 10);
-        assert_eq!(f.items.iter().filter(|i| i.kind == "accessory").count(), 20);
+        // 宠与配件都要标 kind（§3.4 的 `inventory.kind` 取值）。
+        // 期望值取自**池**而不是字面量 10/20：名单是下一批的数据，写死的数会在那天变红。
+        let pool_pets = catalog
+            .pool_items()
+            .filter(|i| i.kind.as_str() == "pet")
+            .count();
+        let pool_acc = catalog
+            .pool_items()
+            .filter(|i| i.kind.as_str() == "accessory")
+            .count();
+        assert_eq!(
+            f.items.iter().filter(|i| i.kind == "pet").count(),
+            pool_pets
+        );
+        assert_eq!(
+            f.items.iter().filter(|i| i.kind == "accessory").count(),
+            pool_acc
+        );
     }
 
     #[test]

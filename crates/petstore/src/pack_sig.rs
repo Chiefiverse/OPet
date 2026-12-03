@@ -22,11 +22,11 @@
 //! 分层：`minisign` 只进本 crate（IO 外门），**不进 `petcore`**（硬约束 #8 / D13，
 //! 同 `rusqlite` 的先例，见根 Cargo.toml 第五次入册注释块）。
 
-use std::io::Cursor;
+use std::io::{Cursor, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use minisign::{PublicKey, SecretKey, SecretKeyBox, SignatureBox};
+use minisign::{ErrorKind, PublicKey, SecretKey, SecretKeyBox, SignatureBox};
 
 use crate::keys::Key;
 
@@ -159,21 +159,82 @@ pub fn verify_file(pack: &Path, sig: &Path, keys: &[Key], receipt: Option<&str>)
     }
 }
 
-/// 产附署：包文件 + 私钥文本（未加密档）⇒ 写 `<file>.minisign`（**官方形**：第四行带
-/// `global: ` 前缀，`minisign -Vm` 可读）⇒ 回读 + 用导出的公钥自验。返回 `(keyid, prehashed)`；
-/// 一切失败都是**点名字符串**（加密钥 / 键体坏 / IO / 数学），调用方只管打印。
+/// 产附署（**真人那一面**）：终端在不在 = 现量 `stdin`。全部判据与两条读法见 [`sign_file_on_tty`]。
+pub fn sign_file(
+    pack: &Path,
+    key_text: &str,
+    password: Option<String>,
+) -> Result<(u64, bool), String> {
+    sign_file_on_tty(pack, key_text, password, std::io::stdin().is_terminal())
+}
+
+/// 产附署：包文件 + 私钥文本 ⇒ 写 `<file>.minisign`（**官方形**：第四行带 `global: ` 前缀，
+/// `minisign -Vm` 可读）⇒ 回读 + 用导出的公钥自验。返回 `(keyid, prehashed)`；一切失败都是
+/// **点名字符串**（要口令而没终端 / 口令不对 / 键体坏 / IO / 数学），调用方只管打印。
+/// ㉚ 起吃**加密私钥**：`password = None` 且键体带口令 ⇒ 由 crate 在终端上问；`password = Some`
+/// 只给测试与脚本用 ⇒ **argv 里永远没有 `--password`**（口令会进 shell history 与 `ps`）。
+///
+/// 真正干活那一层，多一枚**"有没有可交互终端"**的事实。为什么要注入而不是就地量：
+/// crate 在"没给口令而键要口令"时自己去抢终端（rpassword），而 `cargo test` 的 stdin
+/// **就是真人那个终端** ⇒ 就地量的测会在交互终端上挂住等人打字（挂住不是红，是没了判据）。
+/// 两条臂（有终端 / 没终端）由参数钉死，才既跑得完也不是假绿。
+///
+/// ⚠ 现场事实（0.10.0，secret_key.rs:260-271）：`from_box(_, None)` 在**成功**那条路上会往
+/// stdout 打 `Deriving a key from the password and decrypting the secret key... ` + `done`
+/// ⇒ 交互式签那一次，我们的包报告里会夹进两行来自 crate 的话（在册代价，不是 bug）。
 ///
 /// 分层：`minisign` 类型不出本模块（同 `verify_bytes`）——CLI 侧因此不需要 minisign 依赖。
 /// ⚠ 0.10.0 的 `sign()` 恒产 prehashed `"ED"` 档（lib.rs:96 `SIGALG_PREHASHED`）⇒
 /// 自产附署永远是 prehashed；legacy `"Ed"` 只可能来自官方 CLI，读侧照收（模块头）。
-pub fn sign_file(pack: &Path, key_text: &str) -> Result<(u64, bool), String> {
+pub fn sign_file_on_tty(
+    pack: &Path,
+    key_text: &str,
+    password: Option<String>,
+    tty: bool,
+) -> Result<(u64, bool), String> {
     let data = std::fs::read(pack).map_err(|e| format!("读包 {} 失败: {e}", pack.display()))?;
     let skb = SecretKeyBox::from_string(key_text)
         .map_err(|e| format!("私钥不是合法的 minisign SecretKeyBox: {e}"))?;
-    // 加密钥（有口令）单独一档点名：口令不进 argv、v1 不做 TTY 交互，所以这不是"忘了做"，
-    // 是范围决定——报"解析失败"会把用户支去检查一个根本没坏的文件。
-    let sk = SecretKey::from_unencrypted_box(skb)
-        .map_err(|_| "私钥带口令保护（加密档）⇒ 只支持未加密私钥".to_string())?;
+    // 两条读法各自管一档，**路线由键体自己决定**：未加密档先读，读通 ⇒ 这条路上根本没有口令
+    // 这件事（既不会去抢终端，也不会因为调用方多传了个口令就换路——换了路撞的是 crate 那句
+    // "Key is not encrypted"，指向用户根本没写过的东西）。
+    let sk = match SecretKey::from_unencrypted_box(skb.clone()) {
+        Ok(sk) => sk,
+        Err(plain) => match password {
+            // 手上有口令 ⇒ 直接试加密档；两条都不通就把**两个原因一起**打出来（键坏 vs 口令错，
+            // 用户自己分得开）。判路线不读错误文本：文本随版本换，判据要红在结构上。
+            Some(pw) => SecretKey::from_box(skb, Some(pw)).map_err(|enc| {
+                format!("私钥两条读法都不通：未加密档 =「{plain}」；带口令的加密档 =「{enc}」")
+            })?,
+            // 没口令可给 ⇒ 先分清"这枚键要口令"与"这枚键坏了"，不许互相顶。判法 = **空口令试解
+            // 一次，只看错误种类**：`Verify` = 校验和不符 = 键体结构完好、只是口令不对；其余 =
+            // 键体本身坏了（crate 对未加密档只给 Io 一档，所以那句文本不能当尺用）。
+            // 代价 = 一条已经在失败的路径上多跑一次 scrypt（不在热路径、不在成对跑里）。
+            None => match SecretKey::from_box(skb.clone(), Some(String::new())) {
+                // 空口令档（罕见但合法）：这一枚不需要口令，不许假装"缺终端"。
+                Ok(sk) => sk,
+                Err(probe) if matches!(probe.kind(), ErrorKind::Verify) => {
+                    // 键要口令而手里没有：只有终端在，才让 crate 自己去问（它会往 stdout 打那两行
+                    // = 上面的在册代价）；终端不在 ⇒ **自己点名**，别让 rpassword 那句含糊的 Io 错
+                    // 长得像"签名失败"（㉙ 教训：错要指向真正坏掉的那一环）。
+                    if !tty {
+                        return Err(
+                        "私钥带口令保护，而这里没有可交互终端 ⇒ 问不到口令（键体没坏、包也没坏）。\
+                         在有终端的地方跑这一条，或改用未加密私钥"
+                            .to_string(),
+                    );
+                    }
+                    SecretKey::from_box(skb, None)
+                        .map_err(|e| format!("终端上问口令那条路没走通: {e}"))?
+                }
+                Err(probe) => {
+                    return Err(format!(
+                        "私钥坏了：未加密档读法 =「{plain}」；加密档读法 =「{probe}」"
+                    ));
+                }
+            },
+        },
+    };
     let pk = PublicKey::from_secret_key(&sk)
         .map_err(|e| format!("从私钥导公钥失败（键体坏了）: {e}"))?;
     let mut kn = [0u8; 8];

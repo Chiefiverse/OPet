@@ -304,7 +304,7 @@ fn sign_file_writes_the_official_shape_and_self_verifies() {
         .to_box(Some("opet ㉙ sign_file test"))
         .unwrap()
         .into_string();
-    let (keyid, prehashed) = pack_sig::sign_file(&pack, &key_text).unwrap();
+    let (keyid, prehashed) = pack_sig::sign_file(&pack, &key_text, None).unwrap();
     let mut kn = [0u8; 8];
     kn.copy_from_slice(kp.pk.keynum());
     assert_eq!(
@@ -339,23 +339,200 @@ fn sign_file_writes_the_official_shape_and_self_verifies() {
     );
 }
 
-/// 加密私钥 = **点名"加密档"**，不许混进"解析失败"——报错了方向会把用户支去检查一个没坏的文件。
+/// ㉚ S5：加密私钥自此**能用**（拍板 = 「改吃加密档」）。判据形状为什么不是 plan 草稿里那句
+/// 「与明文钥签出逐字节同的旁挂文件」，两条现场事实把它否证了：
+/// - `SecretKey::encrypt` 在 0.10.0 是 `pub(crate)`（secret_key.rs:130）⇒ 拿不到"同一把键的
+///   两种包装"，只能各生成一对；
+/// - 第四行的签覆盖 `timestamp:` 那一句 ⇒ 同一枚键连签两次跨秒就变字节，逐字节同 = 会闪红的假判据。
+///
+/// 于是硬证换成**同一枚键的两条形制**：加密档签出来的附署，必须被**同一对的公钥**验通（数学同源），
+/// 且落盘形制与未加密档那条测完全一致（四行 + `global: ` + ED 档）。
 #[test]
-fn an_encrypted_secret_key_is_refused_by_name() {
+fn an_encrypted_key_unlocks_and_signs_through_the_same_mouth() {
+    let dir = tempfile::tempdir().unwrap();
+    let pack = dir.path().join("x.petpack");
+    std::fs::write(&pack, b"encrypted-route bytes").unwrap();
+    let kp = minisign::KeyPair::generate_encrypted_keypair(Some("pw".to_string())).unwrap();
+    let key_text = kp
+        .sk
+        .to_box(Some("opet ㉚ encrypted key"))
+        .unwrap()
+        .into_string();
+    // 键体自己就得是加密档，否则这条测在测一件不存在的事（夹具自证，不是信生成函数之名）。
+    assert!(kp.sk.is_encrypted(), "夹具不是加密档 ⇒ 这条测空转");
+    let (keyid, prehashed) = pack_sig::sign_file(&pack, &key_text, Some("pw".to_string())).unwrap();
+    let mut kn = [0u8; 8];
+    kn.copy_from_slice(kp.pk.keynum());
+    assert_eq!(
+        keyid,
+        u64::from_le_bytes(kn),
+        "加密档那条路的 keyid 必须与同一对公钥同源"
+    );
+    assert!(prehashed, "两条路共用同一个 sign() ⇒ 档位也必须同（ED 档）");
+    let side = pack_sig::sidecar_path(&pack);
+    let text = std::fs::read_to_string(&side).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines.len(),
+        4,
+        "加密档签出来的形制必须同样是四行: {lines:?}"
+    );
+    assert!(
+        lines[3].starts_with("global: "),
+        "两条路落盘同一官方形，行 = {:?}",
+        lines[3]
+    );
+    // 交叉验签 = 这条测的宾语：用**加密档**签的附署，拿同一对的公钥（未加密读法导出）必须验通。
+    let key = Key {
+        keyid,
+        public_key_b64: Box::leak(kp.pk.to_base64().into_boxed_str()),
+    };
+    assert_eq!(
+        pack_sig::verify_bytes(b"encrypted-route bytes", &text, &[key]),
+        Verdict::Ok {
+            keyid,
+            prehashed: true
+        },
+        "加密档那条路签出的东西自家读侧不认 = 路线通了但数学没通"
+    );
+}
+
+/// 口令不对 = **点名"两条读法都不通"并带上 crate 的口令错**，且不许留下附署文件。
+/// 反向那一半也要成立：错误里不许出现「签名失败」那类含糊话——那会把人支去查一个没坏的包。
+#[test]
+fn a_wrong_password_is_named_not_smoked() {
+    let dir = tempfile::tempdir().unwrap();
+    let pack = dir.path().join("x.petpack");
+    std::fs::write(&pack, b"d").unwrap();
+    let kp = minisign::KeyPair::generate_encrypted_keypair(Some("right".to_string())).unwrap();
+    let key_text = kp
+        .sk
+        .to_box(Some("opet ㉚ wrong pw"))
+        .unwrap()
+        .into_string();
+    let e = pack_sig::sign_file(&pack, &key_text, Some("wrong".to_string())).unwrap_err();
+    assert!(
+        e.contains("两条读法都不通"),
+        "必须报「两条读法都试过」，实际 = {e}"
+    );
+    assert!(
+        e.to_lowercase().contains("password"),
+        "crate 那句口令错要原样带上（用户据此知道是口令不是键坏），实际 = {e}"
+    );
+    assert!(
+        !e.contains("签名失败"),
+        "不许长成含糊的签名失败，实际 = {e}"
+    );
+    assert!(!sidecar_exists(&pack), "口令不对 ⇒ 一个字都不许落盘");
+}
+
+/// 空口令档（罕见但合法）：`password = None` 而键用空口令加密 ⇒ 必须**签成**，
+/// 不许报"没有终端"。这条测把"没终端"那句错的适用面钉死，不是一句空口保证。
+#[test]
+fn an_empty_password_key_needs_no_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let pack = dir.path().join("x.petpack");
+    std::fs::write(&pack, b"empty-pw").unwrap();
+    let kp = minisign::KeyPair::generate_encrypted_keypair(Some(String::new())).unwrap();
+    let key_text = kp
+        .sk
+        .to_box(Some("opet ㉚ empty pw"))
+        .unwrap()
+        .into_string();
+    assert!(kp.sk.is_encrypted(), "夹具不是加密档 ⇒ 这条测空转");
+    // tty = false：这一档若被误判成"要口令而没终端"就红，且在真人终端上永远测不到。
+    let (keyid, _) = pack_sig::sign_file_on_tty(&pack, &key_text, None, false).unwrap();
+    let mut kn = [0u8; 8];
+    kn.copy_from_slice(kp.pk.keynum());
+    assert_eq!(keyid, u64::from_le_bytes(kn));
+    assert!(sidecar_exists(&pack), "签成了就该有附署");
+}
+
+/// 键要口令而**没有可交互终端**（CI、脚本、被 pipe）= 点名"问不到口令"，且点名的是终端
+/// 而不是"包坏了/键坏了"。⚠️ 终端那一格走 `sign_file_on_tty` 的注入参数：`cargo test` 的
+/// stdin 就是真人那个终端，就地量会让 crate 挂在等人打字上（挂住不是红 = 没了判据）。
+#[test]
+fn a_keyed_secret_without_a_terminal_is_named_by_what_is_missing() {
     let dir = tempfile::tempdir().unwrap();
     let pack = dir.path().join("x.petpack");
     std::fs::write(&pack, b"d").unwrap();
     let kp = minisign::KeyPair::generate_encrypted_keypair(Some("pw".to_string())).unwrap();
-    let key_text = kp
-        .sk
-        .to_box(Some("opet ㉙ encrypted test"))
-        .unwrap()
-        .into_string();
-    let e = pack_sig::sign_file(&pack, &key_text).unwrap_err();
-    assert!(e.contains("加密"), "加密钥的错误必须点名加密档，实际 = {e}");
-    assert!(!sidecar_exists(&pack), "拒了就不许留下附署文件");
+    let key_text = kp.sk.to_box(Some("opet ㉚ no tty")).unwrap().into_string();
+    let e = pack_sig::sign_file_on_tty(&pack, &key_text, None, false).unwrap_err();
+    assert!(e.contains("终端"), "必须点名缺的是终端，实际 = {e}");
+    assert!(e.contains("口令"), "必须点名要的是口令，实际 = {e}");
+    assert!(!sidecar_exists(&pack), "问不到口令 ⇒ 不许留附署");
+    // 反向那一格：同一枚键 + **给了口令** ⇒ 不需要终端也签得成（"缺终端"那句不许到处乱贴）。
+    pack_sig::sign_file_on_tty(&pack, &key_text, Some("pw".to_string()), false).unwrap();
+}
+
+/// 键体坏（不是加密档、也不是口令错）= 报"私钥坏了"并带上两条读法的原话。
+/// 这一档存在的意义 = 上面那条"缺终端"的点名**不是**所有失败的门面话；不钉这条，
+/// 一条含糊的路线判定就能把损坏的键说成"要你打口令"。
+#[test]
+fn a_broken_secret_key_is_named_as_broken_not_as_keyed() {
+    let dir = tempfile::tempdir().unwrap();
+    let pack = dir.path().join("x.petpack");
+    std::fs::write(&pack, b"d").unwrap();
+    // 形似而神不似：两行、第二行是合法 base64，但解出来的键体长度/字段都不对。
+    let junk = "untrusted comment: opet ㉚ broken key\n\
+                AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n";
+    let e = pack_sig::sign_file_on_tty(&pack, junk, None, false).unwrap_err();
+    assert!(
+        e.contains("坏") || e.contains("SecretKeyBox"),
+        "键体坏必须落在「键坏/不合法」那一档，不许说成缺终端，实际 = {e}"
+    );
+    assert!(!e.contains("终端"), "坏键不许被说成「要口令」，实际 = {e}");
+    assert!(!sidecar_exists(&pack));
 }
 
 fn sidecar_exists(pack: &std::path::Path) -> bool {
     pack_sig::sidecar_path(pack).exists()
+}
+
+/// **仪器不是判据**：这条 `#[ignore]` 测唯一的作用 = 把 crate 产的**加密私钥**连同公钥/口令/
+/// 附署落到一个目录，交给纯 Python 的第三方实现（scratch `minisign_enc_key_crosscheck_30.py`，
+/// 只用 stdlib 的 `hashlib.scrypt` + `blake2b` + RFC 8032 逐字转录，**不走 crate**）复核
+/// "加密档的字节形制"。为什么需要它：㉙ 那条现场事实 = crate 的解析器不是官方格式权威，
+/// 而本机**没有**官方 minisign CLI（`command -v minisign` 空）⇒ 真人产的第二实现向量拿不到，
+/// 退一步吃"另一套独立实现读得通"。这条链断了的时候，正是"我们的加密档只有我们自己读得懂"。
+/// ⚠️ 落点必须显式给（`OPET_ENC_FIXTURE_DIR`）：这条测写的是**私钥**，默认落点 = 仓库 = 绝不；
+/// 不给就红，因为"跑过了但什么都没写"是这条测唯一可能的假绿。
+#[test]
+#[cfg(unix)]
+#[ignore = "要 OPET_ENC_FIXTURE_DIR 指 gitignore 的 scratch：它往那儿写私钥"]
+fn dump_encrypted_key_fixture_for_the_second_implementation() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::var("OPET_ENC_FIXTURE_DIR")
+        .expect("OPET_ENC_FIXTURE_DIR 未设 ⇒ 这条测没有落点（不许默认写进仓库，那是私钥）");
+    let dir = std::path::Path::new(&dir);
+    std::fs::create_dir_all(dir).unwrap();
+    let pw = "opet-㉚-fixture";
+    let kp = minisign::KeyPair::generate_encrypted_keypair(Some(pw.to_string())).unwrap();
+    let key_text = kp
+        .sk
+        .to_box(Some("opet ㉚ crosscheck fixture"))
+        .unwrap()
+        .into_string();
+    let pack = dir.join("x.petpack");
+    std::fs::write(&pack, b"crosscheck payload").unwrap();
+    let (keyid, prehashed) = pack_sig::sign_file(&pack, &key_text, Some(pw.to_string())).unwrap();
+    let mut kn = [0u8; 8];
+    kn.copy_from_slice(kp.pk.keynum());
+    assert_eq!(keyid, u64::from_le_bytes(kn), "夹具自证：keyid 与公钥同源");
+    let key_path = dir.join("fixture.key.minisign");
+    std::fs::write(&key_path, &key_text).unwrap();
+    // 私钥档 600（这台机器上"私钥不进仓库、不进别人可读处"是同一条纪律的盘上形）。
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(
+        dir.join("fixture.pub.minisign"),
+        kp.pk.to_box().unwrap().into_string(),
+    )
+    .unwrap();
+    std::fs::write(dir.join("fixture.password"), pw).unwrap();
+    println!(
+        "dump dir={} keyid={keyid:016X} prehashed={prehashed} key_mode={:o}",
+        dir.display(),
+        std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
+    );
 }

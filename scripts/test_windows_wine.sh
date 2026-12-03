@@ -297,6 +297,12 @@ else
     # NSIS 的 File 会不会改行尾是另一件事 ⇒ 在装机结果上再核一次，别推算）。
     grep -q $'\r' "$INST/run.bat" && ok "装机版 run.bat 落盘仍是 CRLF（cmd 读得动）" ||
       bad "装机版 run.bat 是 LF-only ⇒ cmd.exe 会在一行中间断句"
+    # ㉚ 渠道标记（D17 批2 拍板 = 「安装期写标」）：装机的第一手事实 = 台账同目录那枚 edition，
+    # 运行期由 `materialize_edition` 一次性落进账本 ⇒ 这枚文件必须**装出来就在、且读得出 free**。
+    MARK="$APPLOCAL/edition"
+    MARK_RAW=$(tr -d '\r\n' <"$MARK" 2>/dev/null)
+    [ "$MARK_RAW" = "free" ] && ok "装机写了渠道标记 edition=free（内容实测=「$MARK_RAW」）" ||
+      bad "装机没写出可用的渠道标记（实测内容=「$MARK_RAW」）⇒ 首启不会锁，抽卡照旧落盘 = 那条产品承诺没了"
     # 控制面板那一行（DisplayVersion = git describe，是安装包身份的屏上唯一出口）
     ireg "$UNK" /v DisplayName | grep -qF "OPet" && ok "HKCU Uninstall 条目：DisplayName 读回" ||
       bad "HKCU Uninstall 条目读不到 ⇒ 控制面板里不会出现 OPet"
@@ -321,6 +327,10 @@ else
     RUN_DEF=$(ireg "$RUNK" /v OPet)
     [ -z "$RUN_DEF" ] && ok "默认不写 HKCU Run（开机自启档 = 关）" ||
       bad "没勾自启却写了 Run ⇒ 组件页那句默认不勾是假的（$RUN_DEF）"
+    # 「仅当不存在才写」这条分支必须**能被证伪**：先把它改成别的值再复装，
+    # 若 .nsi 是无条件 FileOpen/覆盖，下面这行就会读回 free ⇒ 红。不种这一枚 = 假绿
+    # （复装前后都是 free，两种实现同样绿，判据什么都没判）。
+    printf 'full\r\n' > "$MARK"
     # /AUTOSTART 那一档：静默装也要能打开，且写进去的那一行就是快捷方式同一条命令行。
     iwine "installer:autostart" "$SETUP" /S /AUTOSTART "/D=$INST_WIN"
     [ $? = 0 ] && ok "带 /AUTOSTART 复装：exit 0" || bad "/AUTOSTART 复装退出码非 0"
@@ -333,6 +343,9 @@ else
     fi
     printf '%s' "$RUN_AS" | grep -qE -- '--db|--allow-unowned' &&
       bad "Run 值偷偷带了 --db 或豁免旗" || ok "Run 值不带 --db / 豁免旗"
+    MARK_AS=$(tr -d '\r\n' <"$MARK" 2>/dev/null)
+    [ "$MARK_AS" = "full" ] && ok "复装不覆盖已有渠道标记（种下的 full 读回 = full）" ||
+      bad "复装把渠道标记刷成了「$MARK_AS」⇒ 那句「仅当不存在才写」没落在分支上"
     # 静默卸载。NSIS 卸载器把自己拷到 temp 再跑 ⇒ 父进程可能先返回，删文件是异步的；
     # 这里**有界轮询**（最多 10 s）等它落定，不看退出码就判"删干净了"是假绿。
     iwine "installer:uninstall" "${INST_WIN}\\uninstall.exe" /S
@@ -347,6 +360,9 @@ else
     # 最要紧的一条留证：卸载**不许**顺手删用户的东西。IfSilent 跳过弹窗那一支唯一的盘上证人。
     [ -f "$APPLOCAL/pets/tiger/pet.json" ] && ok "静默卸载保留了素材与存档位（%LOCALAPPDATA%\\opet 整棵还在）" ||
       bad "静默卸载删掉了 %LOCALAPPDATA%\\opet ⇒ 那句「默认不删」没落在分支上"
+    # 渠道标记同一条纪律：它是**那份账本**的事实，不跟程序文件走 ⇒ 卸载不许顺手擦。
+    [ -f "$MARK" ] && ok "静默卸载保留渠道标记（$MARK 还在，复装/复用账本的事实不丢）" ||
+      bad "静默卸载删掉了渠道标记 ⇒ 复装会当新装重写，「安装期事实」变成安装器每次的心情"
     echo "   临时 prefix 留在 $IPFX（439 MB 量级，下一轮开头自己 rm -rf 重建）" >&2
   fi
 fi

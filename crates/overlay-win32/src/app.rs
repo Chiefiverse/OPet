@@ -3135,6 +3135,14 @@ mod win {
             // 好让 `Run` 保持 `Copy`。这一行与摘要清单里那行 `ui: 已接/未接` **共用 `ui:` 前缀**
             // （读它要带更长的前缀，`summary.rs` 里那条计数断言钉着）。
             let ui_line = self.ui.summary();
+            // 音频那一格读的是**播放器自己那份账**（`tally()` 是 `Copy` 快照 ⇒ 不必带着借用
+            // 活过 `lines()`，与上面那两格同一个理由）。`None` = 启动时三道闸之一没过，而
+            // 病名已在启动行逐条点名 ⇒ 这一格在收工报表里的职责只有一个：别让"无声"在摘要
+            // 里长成一块空白（㉚：静默可以是行为，不许是事实源）。
+            let audio = self.audio.as_ref().map(|a| summary::Audio {
+                device: a.device(),
+                tally: a.tally(),
+            });
             let run = summary::Run {
                 ticks: self.ticks,
                 wall_secs: self.started.elapsed().as_secs_f64(),
@@ -3155,6 +3163,7 @@ mod win {
                 panel_open: self.panel.is_some(),
                 font: summary::Font::collect(),
                 ui_effective: &ui_line,
+                audio,
             };
             println!("windows overlay 摘要：");
             for line in summary::lines(&run) {

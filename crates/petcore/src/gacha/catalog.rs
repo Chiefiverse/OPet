@@ -110,7 +110,20 @@ pub struct CatalogItem {
     pub kind: ItemKind,
     pub rarity: Rarity,
     /// 同档内相对权重，必须 > 0。等权就全填 1000。
+    /// ⚠️ 池外件（[`CatalogItem::in_pool`] = false）的这一枚是**惰性字段**：
+    /// 它不进任何求和、不进公示，只保留"将来回到池里时的相对常见度"。
     pub weight: u32,
+    /// **是否在抽卡池内**（D17 实现面批2 = DESIGN §6.1.26 ㉚）。缺省 `true` ⇒
+    /// 目录 JSON 不写这个字段就等于"池内件"，现有 30 件因此一字不改。
+    ///
+    /// `false` 的语义只有一件事：**抽样永远选不到它**。目录仍然认识它 ——
+    /// 收藏册、物品名四语、审计重放、`catalog validate` 全都照旧看得见他，
+    /// 所以「付费件退出池」不需要把件从目录里删掉（删了就等于册上凭空少一格）。
+    ///
+    /// 这条同时是 §3.11.5 那条包门禁**能放行付费包**的唯一根据：包禁的是"携带池内件"，
+    /// 而池内/池外由这里判，不由"件存不存在"判。判定只许走 [`Catalog::is_pool_item`]。
+    #[serde(default = "in_pool_default")]
+    pub in_pool: bool,
     /// 配件必须有挂点；宠物必须没有（与 DDL 的 `slot CHECK` 同一条约束）。
     #[serde(default)]
     pub slot: Option<Slot>,
@@ -137,6 +150,15 @@ impl CatalogItem {
     }
 }
 
+/// [`CatalogItem::in_pool`] 的缺省值：**在池里**。
+///
+/// 这个方向是刻意的。反向缺省（缺省 = 池外）会让"漏写字段"表现为**抽不到**，
+/// 而抽不到在屏上没有任何症状（玩家只会觉得手感不对，报表与日志全绿）；
+/// 现在的缺省下，漏写最坏是"该卖的件还能抽到"，那是 `pack install` 当场能红的形状。
+fn in_pool_default() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Catalog {
@@ -160,17 +182,46 @@ impl Catalog {
         Ok(c)
     }
 
+    /// 某档的**全部**目录件（含池外件）。屏上面（收藏册、卡片、报表）用它 ——
+    /// 付费件退出池不等于从册上消失，恰恰相反，"你还没有它"正是要看得见的那一格。
     pub fn items_of(&self, rarity: Rarity) -> impl Iterator<Item = &CatalogItem> {
         self.items.iter().filter(move |i| i.rarity == rarity)
+    }
+
+    /// 某档的**池内**件。顺序 = `items` 里的出现顺序（band 边界是审计契约，
+    /// 所以这里只许 `filter`，不许排序或分组）。抽样与公示只用它。
+    pub fn pool_items_of(&self, rarity: Rarity) -> impl Iterator<Item = &CatalogItem> {
+        self.items_of(rarity).filter(|i| i.in_pool)
+    }
+
+    /// 全目录的池内件。
+    pub fn pool_items(&self) -> impl Iterator<Item = &CatalogItem> {
+        self.items.iter().filter(|i| i.in_pool)
+    }
+
+    /// **"这件在不在随机池里"的唯一判定口**（㉚）。
+    ///
+    /// 这条判断有三个下游，而它们必须同判：抽样（抽不到 ⇒ 公示不含它）、
+    /// `.petpack` 的门禁（池内件不许出现在付费包里，§3.11.5）、
+    /// 碎片自选（池外 SSR 不许白拿）。各写一遍 `find(id).is_some()`
+    /// = 三个可撒谎源；㉙ 之前确实就是这么长的（`pack.rs` 与 `store.rs` 各一张嘴）。
+    pub fn is_pool_item(&self, id: &str) -> bool {
+        self.find(id).is_some_and(|i| i.in_pool)
+    }
+
+    /// 池内件总数。任何测例都不许再写目录件数那个字面量（30）——
+    /// 名单是数据，翻转是下一批，而写死的数会在翻转日悄悄变红或更坏：悄悄变绿。
+    pub fn pool_count(&self) -> usize {
+        self.pool_items().count()
     }
 
     pub fn find(&self, id: &str) -> Option<&CatalogItem> {
         self.items.iter().find(|i| i.id == id)
     }
 
-    /// 某档的权重总和。空档返回 0（[`Catalog::validate`] 会把它判成错误）。
+    /// 某档的**池内**权重总和。空档返回 0（[`Catalog::validate`] 会把它判成错误）。
     pub fn total_weight(&self, rarity: Rarity) -> u64 {
-        self.items_of(rarity).map(|i| i.weight as u64).sum()
+        self.pool_items_of(rarity).map(|i| i.weight as u64).sum()
     }
 
     /// 结构校验。全部是"公示与实现会不会不一致"级别的检查，不是风格检查：
@@ -217,13 +268,17 @@ impl Catalog {
 
     /// 同档内按权重选一件。`roll` 必须来自 [`super::stream::PullStream`]，
     /// 且落在 `[0, total_weight)`。band 顺序 = 目录里 `items` 的出现顺序（审计契约的一部分）。
+    ///
+    /// ⚠️ 这里的迭代集**必须**与 [`Catalog::total_weight`] 是同一个（都走 [`Catalog::pool_items_of`]）。
+    /// 两把尺不一致的话，池外件仍会占掉一段 band 宽度却不进总和 ⇒ 抽样整体偏移一格，
+    /// 而"偏移"在公示比对里读起来像概率变了、在审计链里读起来像有人改了权重。
     pub fn pick_weighted(&self, rarity: Rarity, roll: u64) -> Option<&CatalogItem> {
         let total = self.total_weight(rarity);
         if total == 0 {
             return None;
         }
         let mut target = roll % total;
-        for item in self.items_of(rarity) {
+        for item in self.pool_items_of(rarity) {
             if target < item.weight as u64 {
                 return Some(item);
             }
@@ -286,6 +341,7 @@ mod tests {
             },
             rarity,
             weight,
+            in_pool: true,
             slot,
             manifest_path: None,
         }
@@ -458,5 +514,142 @@ mod tests {
             ["head", "face", "neck", "back", "hand", "feet"]
         );
         assert_eq!(ItemKind::ALL.map(|k| k.as_str()), ["pet", "accessory"]);
+    }
+
+    // ---- ㉚ D17 实现面批2：池成员位 ---------------------------------------
+
+    #[test]
+    fn in_pool_defaults_to_true_so_the_shipped_catalog_is_unchanged() {
+        // 缺省方向 = 在池里，且**发行目录一字未改**（翻转名单是下一批的数据活）。
+        // 这条是本批"零行为变"的证人：它红了就说明有人已经在真 JSON 上写 in_pool。
+        let c = Catalog::default_v1().unwrap();
+        assert!(c.items.iter().all(|i| i.in_pool), "在册目录应当全员池内");
+        assert_eq!(c.pool_count(), c.items.len());
+        assert_eq!(c.pool_count(), 30, "30 是**量出来**的数，不是判据本身");
+        for r in Rarity::ALL {
+            assert_eq!(c.pool_items_of(r).count(), c.items_of(r).count());
+        }
+        // 两种"没写这个字段"的 JSON 形必须**同判**：漏一个分支 = 默认值写读不对称，
+        // 而这种不对称在这台机器上永远不会自己暴露（翻转日的坏包正是从这里过去的）。
+        let base = r#"{"format":1,"id":"t","banner_id":"t","items":[{"id":"a","name":"甲","kind":"pet","rarity":"N","weight":10}]}"#;
+        let plain = Catalog::from_json(base).unwrap();
+        let explicit =
+            Catalog::from_json(&base.replace("\"weight\":10", "\"weight\":10,\"in_pool\":true"))
+                .unwrap();
+        assert_eq!(plain.pool_count(), explicit.pool_count());
+        assert_eq!(plain.is_pool_item("a"), explicit.is_pool_item("a"));
+    }
+
+    #[test]
+    fn in_pool_is_omissible_and_a_false_sticks() {
+        // 同一族写法先例 = name_for_falls_back_and_old_json_still_loads：
+        // additive-optional 字段既要是可缺省的，也要能被显式写反。
+        let text = r#"{"format":1,"id":"t","banner_id":"t","items":[
+            {"id":"a","name":"甲","kind":"pet","rarity":"N","weight":10},
+            {"id":"b","name":"乙","kind":"pet","rarity":"N","weight":10,"in_pool":false}]}"#;
+        let c = Catalog::from_json(text).unwrap();
+        assert!(c.find("a").unwrap().in_pool, "没写的件必须在池里");
+        assert!(!c.find("b").unwrap().in_pool, "写了 false 的件不许被忽略");
+        assert!(c.is_pool_item("a"));
+        assert!(!c.is_pool_item("b"));
+        assert!(
+            !c.is_pool_item("nope"),
+            "目录里根本没有的 id 不算池内（否则包门禁会放过拼错的 id）"
+        );
+    }
+
+    #[test]
+    fn a_pool_false_item_is_never_picked_yet_still_listed() {
+        // 正反两半都要有：**抽不到**（抽样 + 权重总和都出局），
+        // 但**看得见**（items_of 仍含它 ⇒ 收藏册/物品名/审计不受影响）。
+        let items = vec![
+            item("free_sr", Rarity::SR, 3_000, Some(Slot::Head)),
+            {
+                let mut paid = item("paid_sr", Rarity::SR, 7_000, Some(Slot::Neck));
+                paid.in_pool = false;
+                paid
+            },
+            item("n", Rarity::N, 5, None),
+            item("r", Rarity::R, 5, None),
+            item("ssr", Rarity::SSR, 5, None),
+        ];
+        let c = cat(items);
+        c.validate().unwrap();
+        // 总和只数池内件：付费件那 7000 权重不许进任何求和。
+        assert_eq!(c.total_weight(Rarity::SR), 3_000);
+        assert_eq!(c.pool_items_of(Rarity::SR).count(), 1);
+        assert_eq!(c.items_of(Rarity::SR).count(), 2, "屏上那一面仍认得付费件");
+        let mut hits = 0;
+        for roll in 0..9_000u64 {
+            let picked = c.pick_weighted(Rarity::SR, roll).unwrap();
+            assert_eq!(picked.id, "free_sr", "roll={roll} 抽到了池外件");
+            hits += 1;
+        }
+        assert_eq!(hits, 9_000);
+        assert_eq!(c.pool_count(), 4);
+    }
+
+    #[test]
+    fn draining_a_tier_out_of_the_pool_is_the_lie_the_gate_must_catch() {
+        // EmptyPool 自本批起跟的是**池**而不是目录：某档公示写了概率、
+        // 池内却一件不剩 ⇒ 那个概率就是说谎（这条跟着 flag 走是**正确**的跟随）。
+        let items = vec![
+            item("n", Rarity::N, 5, None),
+            item("r", Rarity::R, 5, None),
+            item("sr", Rarity::SR, 5, Some(Slot::Head)),
+            {
+                let mut paid = item("paid_ssr", Rarity::SSR, 5, None);
+                paid.in_pool = false;
+                paid
+            },
+        ];
+        assert_eq!(
+            cat(items).validate(),
+            Err(CatalogError::EmptyPool(Rarity::SSR))
+        );
+    }
+
+    /// **源级门禁（㉚）**：全仓的池判定只许走 [`Catalog::is_pool_item`]，别处不许自己拼一个。
+    ///
+    /// 为什么这条必须存在：翻转日改的是**数据**，而 `catalog.find(id).is_some()` 在"目录仍认识
+    /// 全部 30 件"的事实下**永远返回 true** ⇒ 保留旧写法，翻转后红的是"名单没翻"、绿的是
+    /// "逻辑没接上"。这一族源级门禁此前两次被证伪成假门禁（`overlay-common/src/ui.rs` 里
+    /// `assert_eq!(menu_code.matches("Page::`).count(), 0` 数的是自己的 needle），所以：
+    ///
+    /// - needle **拆成两段**（同一行里同时出现 `find(` 与 `.is_some()`）—— 单写
+    ///   `"catalog.find("` 会红在文档注释上，`".is_some()"` 单独数会红在
+    ///   `Store::open_with(... .is_some())` 这种毫不相干的正确代码上；
+    /// - **反向半也钉**：只写"旧写法计数 = 0"的门禁有个洞 —— 把两处判定整个删掉它就绿
+    ///   （删除即通过）。所以两个文件各必须**真的**出现 `is_pool_item(` 至少一次。
+    #[test]
+    fn the_pool_verdict_has_one_mouth() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace 根");
+        for name in [
+            "crates/petstore/src/pack.rs",
+            "crates/petstore/src/db/store.rs",
+        ] {
+            let Ok(code) = std::fs::read_to_string(root.join(name)) else {
+                panic!("读不到 {name} ⇒ 移动文件或改路径时连同本门禁一起改");
+            };
+            let composed: Vec<&str> = code
+                .lines()
+                .map(str::trim_start)
+                // 注释行里的旧写法是**教材**（「为什么不用 find().is_some()」），不是判定。
+                .filter(|l| !l.starts_with("//") && l.contains("find(") && l.contains(".is_some()"))
+                .collect();
+            assert!(
+                composed.is_empty(),
+                "{name} 里有人自己拼池判定 ⇒ 随机池有了第二个定义口: {composed:?}"
+            );
+            let mouths = code.matches("is_pool_item(").count();
+            assert!(
+                mouths >= 1,
+                "{name} 没有 is_pool_item( 调用 ⇒ 唯一判定口是被**拆了**不是被绕了：\
+                 付费包门禁与碎片自选都不再查池，§3.11.5 那条闸已经不成立"
+            );
+        }
     }
 }

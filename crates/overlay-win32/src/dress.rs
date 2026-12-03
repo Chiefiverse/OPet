@@ -761,6 +761,38 @@ mod tests {
         );
     }
 
+    /// ㉚ 的音频接线门禁（与 `the_tray_is_wired_through_the_same_door` 同一族：宿主够不着
+    /// `#[cfg(windows)]` 里的 `App`，所以这一族只能读源码文本）。
+    ///
+    /// 它防的是本批自己立的那条原则被回退掉的那一种形状 —— **静默可以是行为，不许是事实源**：
+    /// 收工报表里的 `audio:` 那一格必须读**真在放音的那只播放器**（`self.audio`），而不是另建
+    /// 一份"看起来有声"的账。接线一旦被删，那一行永远走 `None` 臂 = 屏幕上的宠物到底有没有
+    /// 交过音频，盘上再没有人知道；而宿主 800 多条一条都不会红（`App` 构造不起来）。
+    ///
+    /// 计数口径与 ⑤ 全族一致：needle 带 `(` 或 `{`，注释里的同一个词不算。
+    #[test]
+    fn the_audio_face_reports_the_player_it_plays_with() {
+        let code = app_code();
+        assert_eq!(
+            code.matches("summary::Audio {").count(),
+            1,
+            "收工报表那一格的输入出现了第二处 ⇒ 有一处不在读 self.audio 的那本账"
+        );
+        // `.tally()` 只许在报表那一处被问 ⇒ 别处再问一次 = 第二份账本读数源。
+        assert_eq!(
+            code.matches(".tally()").count(),
+            1,
+            "`AudioTally` 的读数点不止一处"
+        );
+        let report = fn_body(code, "report");
+        assert!(
+            report.contains("self.audio")
+                && report.contains("a.device()")
+                && report.contains("a.tally()"),
+            "`report()` 必须同时带上设备身份与那本账 ⇒ 少任何一半，那一行就退成空白格"
+        );
+    }
+
     // ── ⑤b 面板接线（M7b）源级门禁：每件事只有一扇门 ──────────────────────────────
 
     /// 第三块 surface 的接线门禁。

@@ -122,6 +122,19 @@ OPTIONS:
                        (idle / walk / run / jump / climb / react / dance …).
                        Example: dbl=dance,menu=dance.
                        Default = empty (no extra overlay routing → old behavior).
+  --audio-ping         Open the audio output device, hand ONE real file from the
+                       manifest's own sounds.json to the mixer (the dance track first),
+                       print what happened and exit. No window is ever created.
+                       It goes through the SAME submit path the tick loop uses, so it
+                       answers 'can this machine hear us at all' with the very code that
+                       plays a dance — a second playback route would make a green ping
+                       compatible with a silent dance, which is the bug this reports on.
+                       NOT a verdict on audibility: the judge is a human ear, this line
+                       only says whether the bytes were handed off (and to which device,
+                       with which stream config). Needs --manifest, because that
+                       manifest's directory is where the files live.
+                       Exit 0 = a file was handed off, 1 = the audio surface could not be
+                       built or nothing was handed off, 2 = bad arguments.
   -h, --help            print this text and exit.
 
 NOT IN THIS BUILD (the parser names the reason for each; use opet-overlay-wayland
@@ -158,6 +171,7 @@ pub const ACCEPTED: &[&str] = &[
     "--allow-unowned-pets",
     "--action-map",
     "--volume",
+    "--audio-ping",
 ];
 
 /// 本片**明确拒绝**的开关与各自的理由。
@@ -224,6 +238,12 @@ pub struct Args {
     /// 而探测那一条路在 `dispatch` 里就返回了。留一个 `probe: bool` 在 `Options` 里
     /// 只会多出一个"没人读的字段"（`--cell` 那一族假开关的形状）。
     probe: bool,
+    /// `--audio-ping`：**只读探测的音频版**（㉚）—— 开一次设备、投一段真文件、打结论就退。
+    ///
+    /// 与 `probe` 同一个理由：**不进** [`Options`]。它不是一次真运行的输入，而是"这一轮
+    /// 到底跑哪条路"的分岔旗，而分岔在 [`dispatch`] 里就发生了（留进 `Options` 只会多一个
+    /// 没人读的字段 = `--cell` 那一族假开关的形状）。
+    audio_ping: bool,
     manifest: Option<PathBuf>,
     test_rect: bool,
     db: Option<String>,
@@ -388,6 +408,17 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
                 }
                 a.probe = true;
             }
+            // ㉚ 新增。写法与 `--probe` **同形**（裸旗拒收值，同一条"静默换档"的理由）：
+            // 它是诊断旗，路在 `dispatch` 里就分掉了，所以也不进 `Options`。
+            "--audio-ping" => {
+                if let Some(v) = &inline {
+                    return Err(format!(
+                        "--audio-ping 是裸旗，不接受值（给了 {v:?}）；\
+                         要探音频就别写值，不要探就别写这条旗，没有第三种说法"
+                    ));
+                }
+                a.audio_ping = true;
+            }
             // 裸旗**拒收值**而不是吞掉它。这一格真要说清三件事：
             // * `--allow-unowned-accessories=false` 被读成"开了"是最坏的一种静默 —— 用户明确
             //   写了"不要"，拿到的正是"要"。本项目对"看起来开了档"的一贯处置（`--db=`、
@@ -463,7 +494,62 @@ pub fn dispatch(args: &[String]) -> Result<Outcome, String> {
         print!("{}", crate::probe::format_report(&report));
         return Ok(Outcome::Probed(crate::probe::probe_ok(&report)));
     }
+    if parsed.audio_ping {
+        // 同一条预检理由：诊断路径不渲染，所以它绕过 `options()`（那会因"没给 --manifest"
+        // 先炸），但打错的档不许被静默放过。
+        crate::settings::validate_cli(
+            parsed.lang.as_deref(),
+            parsed.motion.as_deref(),
+            parsed.volume.as_deref(),
+        )?;
+        return audio_ping(&parsed);
+    }
     crate::app::run(parsed.options()?).map(|()| Outcome::Ran)
+}
+
+/// `--audio-ping` 那一条路（㉚）：开一次设备 → 从清单自己的 `sounds.json` 取一段真文件 →
+/// 交出去 → 打结论 → 退。**不建窗口、不读图集、不碰库。**
+///
+/// 三条形状约束，每条都对着 2026-12-02 那一轮的某个病：
+/// ① 走 [`crate::audio::AudioPlayer`] 的**同一条投递门**（`submit`），不在这里另搭一支
+///    最小播放代码 ⇒ 否则"ping 绿而跳舞红"照样读不出，而这条旗唯一的存在理由就是把
+///    跳舞那条路问一遍（同一族：`dispatch_menu` 只许一张门、`Shell_NotifyIconW` 只许一个
+///    调用点，`audio.rs` 里 `mixer().add(` 只许出现一次，都由测例钉着）。
+/// ② 生效音量取的是**那条唯一的链**（`settings::from_process`）而不是新写一份默认值 ⇒
+///    "配置里静音、ping 却拿 80 去投"这类自证通过的形状病没有藏身处。
+/// ③ 退出码复用 [`Outcome::Probed`] ⇒ 与 `--probe` **逐位相同**（0 = 交出去了、1 = 一段都没
+///    交出去、2 = 参数/设备错），Phase B 的脚本只认数字，不为音频另立第三套码。
+///    ⚠️ **退 1 不等于"这台机器听不见"**，退 0 也不等于"听见了"：这一行只说字节有没有交到
+///    混音器。响不响由人耳判（D5 同族）。
+fn audio_ping(parsed: &Args) -> Result<Outcome, String> {
+    let manifest = parsed.manifest.clone().ok_or_else(|| {
+        "--audio-ping 要带 --manifest <pet.json>：曲库清单与音频文件都住在本体那一格旁边，\
+         没有本体就没有「跳哪只的舞、响哪只的曲」可探（--test-rect 一格像素都不读，\
+         也就没有声音可问）"
+            .to_string()
+    })?;
+    let dir = manifest
+        .parent()
+        .unwrap_or(std::path::Path::new(""))
+        .to_path_buf();
+    let cfg = petstore::config::Config::read();
+    cfg.announce();
+    let ui = crate::settings::from_process(
+        parsed.lang.as_deref(),
+        parsed.motion.as_deref(),
+        parsed.volume.as_deref(),
+        &cfg,
+    )?;
+    ui.announce();
+    let Some(player) = crate::audio::AudioPlayer::new(dir, ui.volume) else {
+        // 建不起来 = 那三道闸（sounds.json 读不出 / 空表 / 开设备逐台点名）已经各自出声了。
+        // 这里只补一句结论，**不复述病名**（复述 = 第二个措辞源，两处会漂）。
+        println!("audio-ping: 没有音频面 ⇒ 一段都没投递（病名见上面那几行 audio: 点名）");
+        return Ok(Outcome::Probed(false));
+    };
+    let report = player.ping();
+    println!("{}", report.line(player.device()));
+    Ok(Outcome::Probed(report.played > 0))
 }
 
 #[cfg(test)]
@@ -990,6 +1076,86 @@ mod tests {
             dispatch(&v(&["--probe", "--lang=en", "--motion=reduce"])),
             Ok(Outcome::Probed(_))
         ));
+    }
+
+    /// ㉚：`--audio-ping` 与上一条**同形**（裸旗、不进 `Options`），三半防的也是同三种漂移。
+    /// 它单独成一条测而不是并进去：这条旗是新面接进参数面的，`--cell` 那一族假开关的形状
+    /// 恰好就是"新旗进了 ACCEPTED 而下游没人读" —— 这里能钉住的证据是 `options()` 仍报错
+    /// （说明它确实只是个分岔旗，不是一次真运行的输入）。
+    #[test]
+    fn audio_ping_is_a_bare_flag_that_never_reaches_the_options() {
+        let a = parse(&v(&["--audio-ping"])).unwrap();
+        assert!(a.audio_ping);
+        assert!(a.options().is_err(), "诊断旗漏写默认值 ⇒ 它会变成运行档");
+        assert!(!parse(&v(&["--test-rect"])).unwrap().audio_ping);
+        assert!(
+            !parse(&v(&["--probe"])).unwrap().audio_ping,
+            "两条诊断旗是同一个字段"
+        );
+        for bad in ["--audio-ping=0", "--audio-ping=false", "--audio-ping="] {
+            let err = parse(&v(&[bad])).err().unwrap_or_default();
+            assert!(
+                err.contains("--audio-ping") && !err.contains("未知参数"),
+                "{bad} 的报错要点名这条旗（不是当生词打发）: {err}"
+            );
+        }
+        // 与 `--probe` 同一条：吞掉长得像 flag 的值，用户要的是诊断拿到的是一扇窗。
+        assert!(parse(&v(&["--manifest", "--audio-ping"])).is_err());
+        assert!(parse(&v(&["--audio-ping", "--manifest"])).is_err());
+    }
+
+    /// `--audio-ping` 的**分岔**形状：它永远不变成一次运行，且缺料时报错点得出缺哪一件。
+    ///
+    /// ⚠️ 样本两侧中性（M8 纪律①）：这里的清单路径是**裸相对名**，既不是 unix 绝对路径当
+    /// Windows 档，也不是真 AppData 形制的字面量 ⇒ 宿主与 Wine 上都不存在。音量给 CLI 档
+    /// (`--volume=off`) 是有意的：链条上只有 CLI 档会给错值即报错，配置文件里的坏值是
+    /// "出声后继续"，所以把音量钉在 CLI 档才能让这条断言不读用户机器上的真配置。
+    #[test]
+    fn audio_ping_path_is_a_probe_not_a_run() {
+        let err = dispatch(&v(&["--audio-ping"])).err().unwrap_or_default();
+        assert!(
+            err.contains("--audio-ping") && err.contains("--manifest"),
+            "缺本体时报错要说清缺哪两件（只说「要么 --manifest 要么 --test-rect」= 把诊断旗\
+             当成运行档的默认报错，用户读不出这条旗到底吃不吃 --test-rect）: {err}"
+        );
+        // --test-rect 不赦：矩形档一格像素都不读，也就没有曲库可问。
+        let rect = dispatch(&v(&["--audio-ping", "--test-rect"]))
+            .err()
+            .unwrap_or_default();
+        assert!(rect.contains("--manifest"), "{rect}");
+        for bad in [
+            &["--audio-ping", "--lang=jap"][..],
+            &["--audio-ping", "--motion=high"][..],
+            &["--audio-ping", "--volume=120"][..],
+        ] {
+            let Err(msg) = dispatch(&v(bad)) else {
+                panic!("{bad:?} 被静默接受了 ⇒ 音频诊断在替用户确认这个值是合法的");
+            };
+            assert!(
+                msg.contains("--lang") || msg.contains("--motion") || msg.contains("--volume"),
+                "{bad:?} 的报错没点名开关: {msg}"
+            );
+        }
+        // 合法值 + 不存在的本体目录 ⇒ 走完整条路而**不建窗、不开设备**（sounds.json 那一道闸
+        // 在开设备之前，它读不出 ⇒ 没有音频面），且结果落在诊断档而不是运行档。
+        let with_manifest = dispatch(&v(&[
+            "--audio-ping",
+            "--manifest",
+            "no-such-pet-dir/pet.json_x",
+            "--volume=off",
+        ]));
+        // `Outcome` 两家都没有 `Debug`（它带 `Help(String)` = 整份 USAGE，打进失败信息没用），
+        // 所以这里自己把三种分支翻成人话 —— 关键是要能看出**是不是 `Ran`**。
+        let detail = match with_manifest {
+            Ok(Outcome::Probed(b)) => format!("Probed({b})"),
+            Ok(Outcome::Ran) => "Ran（= 真开了一扇窗）".to_string(),
+            Ok(Outcome::Help(_)) => "Help".to_string(),
+            Err(ref e) => format!("Err({e})"),
+        };
+        assert!(
+            matches!(with_manifest, Ok(Outcome::Probed(false))),
+            "缺曲库目录必须 = 探测跑了而没通过（退 1），不是退 0 也不是开一扇窗: {detail}"
+        );
     }
 
     /// 与上一条配对的方向：**被拒的旗不许长得像广告**，但**必须出现在帮助文本里**。

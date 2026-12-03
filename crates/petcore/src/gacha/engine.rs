@@ -310,7 +310,7 @@ mod tests {
 
     #[test]
     fn duplicates_convert_at_the_published_rate_exactly_once() {
-        with_engine(|p, _c, e| {
+        with_engine(|p, c, e| {
             let mut state = PullState::fresh();
             let mut owned = Owned::new();
             let (first, next) = e.pull(&state, &mut owned, 7, 1).unwrap();
@@ -334,8 +334,15 @@ mod tests {
                 state = next;
             }
             assert!(seen_dup > 0, "5000 抽里没有一次重复 ⇒ 目录或随机数有问题");
-            // 30 件物品全收齐之后，之后每一抽都必然是重复。
-            assert_eq!(owned.len(), 30, "默认目录有 30 件，5000 抽该全收齐");
+            // 池内件全收齐之后，之后每一抽都必然是重复。
+            // 数的是**池**不是目录（㉚）：付费件出池后"5000 抽全收齐 30 件"就不成立了，
+            // 而这里写死 30 会让翻转日读成"随机数有问题"。
+            assert_eq!(
+                owned.len(),
+                c.pool_count(),
+                "默认池 {} 件，5000 抽该全收齐",
+                c.pool_count()
+            );
         });
     }
 

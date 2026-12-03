@@ -52,6 +52,16 @@ impl Gacha {
             Some(p) => {
                 let s = Store::open(std::path::Path::new(p))
                     .map_err(|e| format!("打不开存档 {p}: {e}"))?;
+                // ㉚ 落标必须在判定**之前**：顺序反了 = 装机首启按未锁抽完卡才想起打标。
+                // 挂点在这一层而不是 `Store::open`：open 被只读命令共用（`pack list --db`、
+                // `audit verify`），在那里写库违反"只读命令不碰盘"。
+                match s.materialize_edition() {
+                    Ok(marked) if marked.speaks() => eprintln!("license: {}", marked.report()),
+                    Ok(_) => {}
+                    Err(e) => eprintln!(
+                        "license: 渠道标记落标失败（{e}）⇒ 不动账本，按现有标记判定（fail-open 同极）"
+                    ),
+                }
                 match s.pull_persist_locked() {
                     Ok(true) => {
                         eprintln!(
@@ -520,5 +530,41 @@ mod tests {
         let g = Gacha::connect(None).unwrap();
         assert!(g.dry_run);
         assert!(g.store.path().is_none(), "无 --db 时判定不得把真库拽回来");
+    }
+
+    /// ㉚ S2 形状门禁：**落标必须在这条判定链里、且立在判定之前**。
+    ///
+    /// 数文本而不是数行为，因为"顺序反了"在行为上量不出来 —— 反了以后首启仍然能抽卡，
+    /// 只是那一轮不该锁却没锁（`Ok(false)` 臂照旧落库），要等下一次启动才红。
+    /// 与 wayland `the_dry_run_flip_lives_only_in_ensure_gacha`、win32 同族。
+    /// ⚠️ 先把注释行剔掉再定位：`connect` 的文档注释本来就写着判定叫什么（:44），
+    /// 拿全文的 `find` 比顺序 = 永远红，而红的原因和"顺序反了"毫无关系。
+    #[test]
+    fn the_channel_marker_is_laid_before_the_lock_is_read() {
+        let src = include_str!("gacha.rs");
+        let code = src
+            .split("\nmod tests {")
+            .next()
+            .expect("本文件有 `mod tests`，切不出来说明结构变了");
+        let body: String = code
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mark = body
+            .find("materialize_edition")
+            .expect("connect 里没有落标 ⇒ 装机首启的账本没有渠道事实来源，锁永远不生效");
+        let judge = body
+            .find("pull_persist_locked")
+            .expect("㉙ 那道判定不在了 ⇒ 本门禁的宾语没了，先确认是删了锁还是改了名");
+        assert!(
+            mark < judge,
+            "落标（#{mark}）排在判定（#{judge}）之后 = 装机首启先按未锁抽完卡才想起打标"
+        );
+        assert_eq!(
+            body.matches("materialize_edition").count(),
+            1,
+            "落标出现第二个调用点 ⇒ 有人在别处也写这枚标记，落标一次的保证（Already 臂）失效"
+        );
     }
 }

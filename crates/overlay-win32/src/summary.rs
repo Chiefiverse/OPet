@@ -34,6 +34,7 @@
 //! 出处 = 设计书 §6.1.20①（11-10 拍板放宽那一格），历史读数一律不改写。
 
 use overlay_common::accounting::Counters;
+use overlay_common::audio::AudioTally;
 
 /// 曾经用于"这块面还没链进来"的统一说法。**M7b 起摘要里没有任何一行打它了**（面板行是最后
 /// 一个使用者，它毕业了），留着只有一个用途：测例反向钉住"**一个字都不许再打它**"。
@@ -140,6 +141,22 @@ pub struct Run<'a> {
     /// 清单那一行 —— 静默读到错的那一行，是"读错通道的尺子"那一族。Wayland 那边只有一行
     /// （它没有已接/未接清单，那半张表是本平台随 M5 第一批长出来的）。
     pub ui_effective: &'a str,
+    /// 音频那一层的两件事：开到的设备身份 + 收工账（㉚ 接线）。
+    ///
+    /// `None` = **这一轮根本没有音频面**（`sounds.json` 读不出、或两步开设备全败）。
+    /// 为什么还要专门打一行而不是干脆没有：无声有两种，"这一轮没建音频面"与"建了但没投出去"
+    /// 在 2026-12-02 那一轮是同一个观察（听不见），而它们的修法完全不同。
+    /// 败因本身在**启动行**逐条点名（`audio.rs` 的四闸 + 开设备前科），这一行只负责把
+    /// "有没有面 / 有几格投出去"说清 —— 两行合起来才是一条完整的链。
+    pub audio: Option<Audio<'a>>,
+}
+
+/// `audio:` 那一行的两个输入。措辞**不在这里**（唯一出口 = 共用层
+/// [`overlay_common::audio::audio_report_line`]），本结构只带"开到哪台设备"与那七档数。
+#[derive(Clone, Copy, Debug)]
+pub struct Audio<'a> {
+    pub device: &'a str,
+    pub tally: AudioTally,
 }
 
 /// 摘要正文，一行一个元素。
@@ -250,8 +267,27 @@ pub fn lines(run: &Run) -> Vec<String> {
         out.push(format!("  内核: state={state} 指纹={fp:016x}"));
     }
 
+    out.push(format!("  {}", audio_line(run)));
+
     out.push(format!("  {}", memory_line(run)));
     out
+}
+
+/// 音频那一行：**两家共用的措辞出口**（[`overlay_common::audio::audio_report_line`] 与
+/// [`overlay_common::audio::NO_AUDIO_FACE_LINE`]，㉚）。这里只做"取哪一臂"的分岔，
+/// 一个字都不重写 —— 两家各写一句 `audio:` = 同一轮真机两家的报告长得不一样，
+/// 而读报告的人拿的是同一张表（同一族：`AudioTally::line`、`Verdict::gate_name()`）。
+///
+/// 读法（这条行存在的唯一目的 = 让"听不见"有名字）：
+/// · `played > 0` 而人耳没听见 ⇒ 病在设备之后（混音器/系统音量/独占），**不在我们这侧**；
+/// · `played = 0` 而 `decisions > 0` ⇒ 病在文件层或交接层（旁边两档会接着说）；
+/// · `decisions = 0` 而 `unnamed > 0` ⇒ 拍点尺子没配上（`sounds.json` 与帧号对不上）；
+/// · `volume0 > 0` ⇒ 是用户静音，不是病。
+pub fn audio_line(run: &Run) -> String {
+    match run.audio {
+        Some(a) => overlay_common::audio::audio_report_line(a.device, &a.tally),
+        None => overlay_common::audio::NO_AUDIO_FACE_LINE.to_string(),
+    }
 }
 
 /// 摘要里那行 inline 说明。写成常量是为了让测例断的是**这一句**，不是"有没有括号"。
@@ -430,6 +466,7 @@ mod tests {
             font: Font::default(),
             // 样本行 = `Settings::summary()` 那个格式（共用层的事实，这里只借它的形状）。
             ui_effective: "ui: lang = en（默认，自名 English）｜ motion = full（默认）",
+            audio: None,
         }
     }
 
@@ -647,6 +684,55 @@ mod tests {
                 .count(),
             2,
             "以 `ui:` 起头的行现在恰好两行，多一行 = 有第三个事实源：\n{}",
+            out.join("\n")
+        );
+    }
+
+    /// ㉚ 的 `audio:` 那一行，三件事各防一种漂移：
+    /// ① **账本部分逐字来自 [`AudioTally::line`]** —— 在这里重排一遍字段顺序或改字段名，
+    ///    就是给"投了几段"造第二个措辞源，而历轮报告 grep 的正是这一串；
+    /// ② **没有音频面时那一行不许消失**：2026-12-02 那一轮四闸全静默，读日志的人分不清
+    ///    "程序没打这行"与"程序没有声音面"。缺这一行 = 沉默本身变成新的事实源；
+    /// ③ `audio:` 起头只许一行（同 `ui:` 那条计数闸）。
+    #[test]
+    fn the_audio_line_has_both_arms_and_never_vanishes() {
+        let c = Counters::default();
+        let mut r = run(&c);
+        // ② 缺省臂（None）：行必须在，且说的是"无声是事实"而不是"这格没数"。
+        let none = line_with(&lines(&r), "audio:");
+        assert!(none.contains("无音频面"), "{none}");
+        assert!(none.contains("无声是事实"), "{none}");
+
+        // ① 有音频面那一臂：设备身份 + 账本原文 + 一句读法。
+        let tally = AudioTally {
+            taps: 20,
+            decisions: 12,
+            played: 3,
+            swallowed_volume0: 4,
+            nothing_named: 4,
+            file_fail: 5,
+            submit_fail: 4,
+        };
+        r.audio = Some(Audio {
+            device: "扬声器（厂 ACME／驱动 wdac／型 Audio）＠48000 Hz·2 ch",
+            tally,
+        });
+        let out = lines(&r);
+        let line = line_with(&out, "audio:");
+        assert!(line.contains("出口 = 扬声器（厂 ACME"), "{line}");
+        assert!(
+            line.contains(&tally.line()),
+            "账本那半句必须逐字取自唯一措辞出口（这里重排过 = 两个事实源）: {line}"
+        );
+        assert!(tally.balances(), "样本账自己不平 ⇒ 这条测例在证伪别的东西");
+
+        // ③ 计数闸：`audio:` 起头恰好一行。
+        assert_eq!(
+            out.iter()
+                .filter(|l| l.trim_start().starts_with("audio:"))
+                .count(),
+            1,
+            "以 `audio:` 起头的行不止一行 ⇒ 有声/无声有了第二个说法：\n{}",
             out.join("\n")
         );
     }

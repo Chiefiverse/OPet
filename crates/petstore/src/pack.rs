@@ -218,9 +218,14 @@ impl Pack {
         // "包里的件同时在随机池里"是一个**事实**，两种包各有自己的处理方式（用户 11-05 拍板）：
         // 免费包带池内件 = 官方像素包 ⇒ 允许，但**只落像素、不给所有权**（所有权只能靠抽/兑换，
         // 否则一条 `install` 就把整池送完了）；付费包带池内件 = 违反 §3.11.5 ⇒ 整包拒绝。
+        //
+        // ⚠️ 判定走 [`Catalog::is_pool_item`] 这**唯一一口**（㉚）。旧写法是
+        // `catalog.find(&c.id).is_some()`，那是把"目录认识它"当"它在池里" —— 在 30 件全池内的
+        // 年代两者等价，而 D17 的付费件出池之后不等价：付费像素包（无舞裁剪件）会因为
+        // id 还挂在目录上被整包拒收，而拒收理由写的是"池内件"，读起来像有人在偷卖。
         let mut in_pool: Vec<String> = items
             .iter()
-            .filter(|c| catalog.find(&c.id).is_some())
+            .filter(|c| catalog.is_pool_item(&c.id))
             .map(|c| format!("{}/{}", c.kind.as_str(), c.id))
             .collect();
         in_pool.sort();
@@ -949,6 +954,10 @@ impl InvReport {
 /// - **`builtin` 只服务开发态**：仓库那份 `assets/` 的 `<subdir>/<id>/` 布局与装机后的完全一致，
 ///   所以传进来就等价于"运行时会先看内置那批"。不传 ⇒ 只查装机后的根，结果随这台机器装过
 ///   什么包变 ⇒ 门禁量的正是"这台机器能不能安全开抽"。
+/// - **出池件（付费内容，D17 ㉚）故意不判**：它们抽不到，所以"本地没有它们的像素"不是
+///   "抽到却穿不上"那条病，把它记成红 = 用一条正确的资产缺席去冒充一条断链。它们的完整性
+///   归包自己那 [`PackCheck`]（内容 vs 清单逐字节）。**这条范围收缩跟着判定对象走，不是放宽阈值**：
+///   判据的宾语自 ㉚ 起就是"抽卡池"，而 `catalog.items` 自此比池大。
 pub fn inv_check(env: &Env, catalog: &Catalog, builtin: Option<&Path>) -> InvReport {
     let pack_hint = format!("{}.petpack", catalog.id);
     let mut dirs: Vec<(ItemKind, AssetDir)> = Vec::new();
@@ -965,8 +974,7 @@ pub fn inv_check(env: &Env, catalog: &Catalog, builtin: Option<&Path>) -> InvRep
         .map(|(_, d)| format!("{}:{}", d.label(), d.root().display()))
         .collect();
     let items = catalog
-        .items
-        .iter()
+        .pool_items()
         .map(|it| {
             let mut hit: Option<ItemCheck> = None;
             for (kind, dir) in &dirs {

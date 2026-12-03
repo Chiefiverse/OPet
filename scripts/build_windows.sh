@@ -424,6 +424,8 @@ opet-overlay-win32 --manifest __MANIFEST__ --seconds 60 --lang ja --motion off
 echo.
 echo One more read-only run worth doing by hand (no window, prints diagnostics):
 echo     opet-overlay-win32 --probe ^> probe.log 2^>^&1
+echo And one that answers "why is there no sound" without a window (report 43):
+echo     opet-overlay-win32 --audio-ping --manifest __MANIFEST__
 echo If a run printed no summary block, it was ended from outside - that run is
 echo not evidence. Please also run  --probe  and attach probe.log.
 pause
@@ -578,7 +580,16 @@ DPI 档位只到返回值、叠帧行为与真合成器不同。本机 Wine 十�
                                                 装完 %LOCALAPPDATA%\opet\pets 有东西、开始菜单
                                                 图标点得开且不用设任何环境变量；卸载后
                                                 opet.db 与 config.toml 应**仍在**）
-43. 这一版你最想让我先修的           ：
+── 43 是 ㉚ 加的一格：无声那四道闸（清单读不出 / 空表 / 开设备逐台败 / 文件或解码失败）今天
+   每一道都会点名，而"点名叫全了、耳朵里没东西"这一种仍然只有你本人判得到 ──
+43. 跳舞到底有没有声音                  ：★      （先跑一行不带窗的诊断：
+                                                    opet-overlay-win32 --audio-ping --manifest assets\pets\__PET__\pet.json
+                                                它把一段真音效交给混音器并回打「已投递 N 段／试了 M 段」；
+                                                这句与"你听见了"是两件事。绿了而跳舞无声 ⇒ 把启动那几行
+                                                audio:（设备身份 + 通道 + 失败前科）和摘要里那行 audio: 账
+                                                （taps/decisions/played/volume0/unnamed/file_fail/submit_fail）
+                                                整段抄回来；红在「没有音频面」那一臂 ⇒ 病名在同一批行里）
+44. 这一版你最想让我先修的           ：
 
 填不出的格子写"没测"，不要留空 —— 留空我会当成"你测过、没问题"，
 "没测"我才知道下一轮该补哪一格。

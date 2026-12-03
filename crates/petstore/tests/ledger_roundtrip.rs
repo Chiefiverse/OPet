@@ -311,6 +311,42 @@ fn redeem_ssr_is_deterministic_and_outside_the_chain() {
 }
 
 #[test]
+fn a_pool_false_ssr_cannot_be_redeemed_with_shards() {
+    // D17 ㉚：抽卡路径被 `pack.rs` 的门守住了，但碎片自选是**第二条**通向"拥有某件"的确定性门。
+    // 名单翻转日（付费件出池）如果这条门只看"目录认识它 + 它是 SSR"，免费用户就能拿 120 碎片
+    // **白买**一件付费品 —— 而 §3.11.5 那条"付费内容不进随机池"的红线会显得已经守住了。
+    let (_d, mut s) = store(SEED);
+    let mut cat = catalog();
+    let target = cat
+        .items
+        .iter()
+        .find(|i| i.rarity == Rarity::SSR)
+        .expect("目录里有 SSR")
+        .id
+        .clone();
+    assert!(cat.is_pool_item(&target), "翻转前应判定为池内：{target}");
+    for it in cat.items.iter_mut() {
+        if it.id == target {
+            it.in_pool = false;
+        }
+    }
+    assert!(!cat.is_pool_item(&target), "{target} 已出池");
+    assert_eq!(cat.pool_count(), cat.items.len() - 1, "只动了这一件");
+    // 碎片管够 ⇒ 报错的只能是池判定，不是余额（否则这条测的是"穷"不是" gate"）
+    s.add_shards(Currency::Shards, 200).unwrap();
+    let err = s
+        .redeem_ssr(&GachaParams::V1, &cat, &target)
+        .expect_err("出池件该被点名拒绝");
+    assert!(
+        matches!(err, petstore::db::StoreError::RedeemItemNotInPool(ref id) if id == &target),
+        "错误类型或点名不对: {err}"
+    );
+    // 拒了就必须什么都没发生：碎片一分不少、库存没有这一行
+    assert_eq!(s.shards(Currency::Shards).unwrap(), 200);
+    assert_eq!(s.item_count(&target).unwrap(), 0);
+}
+
+#[test]
 fn reseed_clears_history_so_the_chain_stays_valid() {
     // 换 seed 不清账本 ⇒ 重放必然对不上（旧记录里的哈希来自旧 seed）。
     // 这条测试钉住 `reseed` 的清理范围。

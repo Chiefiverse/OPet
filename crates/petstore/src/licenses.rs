@@ -371,6 +371,144 @@ pub fn pull_persist_locked(conn: &Connection) -> Result<bool, String> {
     Ok(!full_edition_active(conn)?)
 }
 
+// ---- ㉚ D17 实现面批2：谁写这枚标记（渠道文件 → 账本，一次性落标） ----
+
+/// 渠道标记文件的名字，放在**台账文件的同目录**（装机版 = NSIS 第 `SecEngine` 段写；
+/// 见 `packaging/windows/installer.nsi`）。
+///
+/// 为什么是**文件**而不是命令：`opet`（opet-cli）为 `x86_64-pc-windows-gnu` 编不过
+/// （红在 `wayland-sys`），安装包里没有可执行的 `opet license mark-free` 可 call ⇒
+/// 「安装渠道拥有这个事实」这句话在 Windows 上只能落成一枚文件。
+///
+/// 为什么**不是** `config.toml`：那是用户可编辑的 UI 设置面（封闭键表），把渠道事实放进去
+/// = 给用户一把"解锁抽卡落盘"的可见旋钮。
+pub const EDITION_FILE: &str = "edition";
+
+/// [`materialize_edition`] 的五种结果（`Refused` 有两形：内容不认 / 读不出来）。
+/// **每一档都必须能打成一行人话**（[`Marked::report`]），
+/// 而**只有 `Written` 改过库** ⇒ 本函数不打 stderr（判定权在这里、措辞给调用方，
+/// 与 `inv_check` 同族），两处挂点（`overlay_report::Gacha::connect` 与 `opet license mark-free`）
+/// 因此共用一份说法。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Marked {
+    /// 没有台账目录 = 内存库（`Store::in_memory()` 的 `path: None`）⇒ **结构上不可能打标**。
+    /// 开发机 / Wine 十轮 / CI 全走这一档，所以"零税"不是约定，是类型。
+    NoLedgerDir,
+    /// 库在盘上，但同目录没有渠道文件 ⇒ 静默不写（自造 `--db`、老存档、用户自己删了那枚）。
+    Absent,
+    /// 库里已经有 `edition` 键 ⇒ **首写者赢，永不覆盖**。解锁走 `opet_full` 权益行，
+    /// 不走"重标"；这一档也是复装/二次调用的形状。
+    Already,
+    /// 真写了那一行。
+    Written,
+    /// 渠道文件在场但**不认**：内容不是 `free`，或读不出来。点名拒写（不猜、不覆盖、不静默）。
+    /// 携带给人看的短说明（已截断）。
+    Refused(String),
+}
+
+/// 盘上那枚 [`EDITION_FILE`] 的**只读**读数。与 [`Marked`] 是两个对象：
+/// 这一层答"文件说了什么"，那一层答"账本因此变成什么"。
+///
+/// 抽出来是为了 `opet license status` —— 状态查询**不许写库**，而"认不认这枚文件"的判定
+/// （trim、大小写不敏感、只认 `free`）必须和落标那一步**同一把尺**，否则 `status` 报
+/// `在(free)` 而启动时拒写，两条路各说各话。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Channel {
+    Absent,
+    Free,
+    /// 在场但不是 `free`。携带截断后的内容。
+    Unrecognized(String),
+    /// 在场但读不出来（权限、目录被换成了文件、是二进制）。携带 `io::Error` 原文。
+    Unreadable(String),
+}
+
+/// 只读那枚渠道文件。**不碰数据库、不写任何盘**。
+pub fn read_channel_file(dir: &std::path::Path) -> Channel {
+    let text = match std::fs::read_to_string(dir.join(EDITION_FILE)) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Channel::Absent,
+        Err(e) => return Channel::Unreadable(e.to_string()),
+    };
+    let value = text.trim();
+    if value.eq_ignore_ascii_case(EDITION_FREE) {
+        Channel::Free
+    } else {
+        Channel::Unrecognized(truncate(value))
+    }
+}
+
+impl Marked {
+    /// 该出声吗：`Written` / `Refused` 出声，其余三档静默（静默的那三档是装机日常）。
+    pub fn speaks(&self) -> bool {
+        matches!(self, Self::Written | Self::Refused(_))
+    }
+
+    /// 一行证人（不带换行；调用方自己 `eprintln!` 并加前缀）。
+    pub fn report(&self) -> String {
+        match self {
+            Self::NoLedgerDir => "内存库没有台账目录 ⇒ 版本标记不落（结构上不可能打标）".into(),
+            Self::Absent => {
+                format!("没有渠道文件 {EDITION_FILE} ⇒ 版本标记不落（开发态/自造 --db）")
+            }
+            Self::Already => format!("{EDITION_KEY} 已在账上 ⇒ 首写者赢，不改写"),
+            Self::Written => format!(
+                "渠道文件 {EDITION_FILE} ⇒ 账本记 {EDITION_KEY}={EDITION_FREE}（抽卡不落盘，D17）"
+            ),
+            Self::Refused(why) => {
+                format!("渠道文件 {EDITION_FILE} 不认（{why}）⇒ 拒写，按现有账本判定")
+            }
+        }
+    }
+}
+
+/// 把渠道文件**一次性**落进账本：读同目录那枚 `edition`，是 `free` 且库里还没标记 ⇒ 写
+/// `license_state.edition = free`。判定只看盘上事实，**不看墙钟**（`clock.rs` 是全项目
+/// 唯一读墙钟的地方，这条不参与）。
+///
+/// 为什么需要它：㉙ 建的是"标记驱动 + fail-open"的锁，而标记**没有任何写入方** ⇒ 锁永远
+/// 不成立。本函数就是那个写入方；它必须在**读判定之前**跑（`Gacha::connect` 里
+/// `pull_persist_locked` 之前），否则装机首启不锁 = 抽卡已经落盘了才想起打标。
+///
+/// 为什么是**一次性**（首写者赢）：这枚标记的语义是"这个库是哪个渠道发出来的"，
+/// 而那是安装期事实。允许后写者覆盖 = 用户（或第二个包）能改自己的渠道，
+/// 于是"免费档不落盘"变成一句可以擦掉的话。
+///
+/// `ledger_dir` 传 `None` = 内存库；传 `Some(dir)` = 台账文件所在目录。
+pub fn materialize_edition(
+    conn: &Connection,
+    ledger_dir: Option<&std::path::Path>,
+) -> Result<Marked, String> {
+    let Some(dir) = ledger_dir else {
+        return Ok(Marked::NoLedgerDir);
+    };
+    // 库里已经有标记 ⇒ 先看账再看盘：复装、二次调用、用户自己删了那枚文件，全都静默且不改写。
+    if license_state_get(conn, EDITION_KEY)?.is_some() {
+        return Ok(Marked::Already);
+    }
+    match read_channel_file(dir) {
+        Channel::Absent => Ok(Marked::Absent),
+        Channel::Free => {
+            license_state_set(conn, EDITION_KEY, EDITION_FREE)?;
+            Ok(Marked::Written)
+        }
+        Channel::Unrecognized(v) => Ok(Marked::Refused(format!(
+            "内容是 {v:?}，只认 {EDITION_FREE:?}"
+        ))),
+        Channel::Unreadable(e) => Ok(Marked::Refused(format!("读不出来: {e}"))),
+    }
+}
+
+/// 给人看的字段值不许无限长（一枚 4 MB 的 `edition` 文件会把日志糊满）。
+fn truncate(s: &str) -> String {
+    const KEEP: usize = 24;
+    let cut: String = s.chars().take(KEEP).collect();
+    if s.chars().count() > KEEP {
+        format!("{cut}…")
+    } else {
+        cut
+    }
+}
+
 pub fn list(conn: &Connection) -> Result<Vec<Entitlement>, String> {
     let mut stmt = conn
         .prepare(
@@ -859,6 +997,159 @@ items = ["cat_shiro", "cap_blue"]
                 |_| Ok(()),
             )
             .is_ok()
+        );
+    }
+
+    // ---- ㉚ 渠道文件 → 账本一次性落标 --------------------------------------
+
+    #[test]
+    fn the_channel_marks_the_ledger_once_and_never_again() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let s = crate::Store::open(&dir.path().join("opet.db")).unwrap();
+        // ① 库在盘上但没有渠道文件 = 开发机/自造 --db 的形状：静默、不锁。
+        assert_eq!(s.materialize_edition().unwrap(), Marked::Absent);
+        assert!(
+            !s.materialize_edition().unwrap().speaks(),
+            "Absent 不许出声"
+        );
+        assert!(!s.pull_persist_locked().unwrap());
+
+        // ② 装机形状：同目录一枚 `free`（NSIS 写的是带换行的）⇒ 落标 + 锁成立。
+        std::fs::write(dir.path().join(EDITION_FILE), "free\n").unwrap();
+        let marked = s.materialize_edition().unwrap();
+        assert_eq!(marked, Marked::Written);
+        assert!(marked.speaks(), "写了就必须有一条证人");
+        assert!(s.pull_persist_locked().unwrap(), "落标之后必须锁");
+
+        // ③ 二次调用（复装、重启宠物）：静默，且**不重写**。
+        assert_eq!(s.materialize_edition().unwrap(), Marked::Already);
+        assert!(
+            !s.materialize_edition().unwrap().speaks(),
+            "Already 不许每轮都喊"
+        );
+
+        // ④ 首写者赢：标记已在账上之后，渠道文件被换成别的值也不许改写、不许翻锁。
+        std::fs::write(dir.path().join(EDITION_FILE), "full").unwrap();
+        assert_eq!(s.materialize_edition().unwrap(), Marked::Already);
+        assert_eq!(
+            license_state_get(s.conn(), EDITION_KEY).unwrap().as_deref(),
+            Some(EDITION_FREE),
+            "渠道文件后来写什么都不能改这枚标记"
+        );
+        assert!(s.pull_persist_locked().unwrap());
+    }
+
+    #[test]
+    fn an_unrecognized_channel_file_is_named_and_writes_nothing() {
+        // 「内容非 free ⇒ 点名拒写」那一档。拒写必须**留下名字**：一枚写着 `full` 的文件
+        // 静默生效（锁上）或静默忽略（不锁）都是把渠道事实交给运气。
+        let dir = tempfile::TempDir::new().unwrap();
+        let s = crate::Store::open(&dir.path().join("opet.db")).unwrap();
+        std::fs::write(dir.path().join(EDITION_FILE), "full").unwrap();
+        let marked = s.materialize_edition().unwrap();
+        assert!(
+            matches!(marked, Marked::Refused(ref w) if w.contains("full")),
+            "该点名拒写: {marked:?}"
+        );
+        assert!(marked.speaks());
+        assert_eq!(license_state_get(s.conn(), EDITION_KEY).unwrap(), None);
+        assert!(
+            !s.pull_persist_locked().unwrap(),
+            "拒写之后一切照旧（没标记 = 不锁）"
+        );
+
+        // 空文件 / 纯空白：同样拒（一枚被截断的文件不该等于"没标记"）。
+        std::fs::write(dir.path().join(EDITION_FILE), "").unwrap();
+        assert!(matches!(
+            s.materialize_edition().unwrap(),
+            Marked::Refused(_)
+        ));
+        assert_eq!(license_state_get(s.conn(), EDITION_KEY).unwrap(), None);
+
+        // 大小写与空白是宽容的（装机脚本写 `FREE` 不该变成一条产品故障）。
+        std::fs::write(dir.path().join(EDITION_FILE), "  FREE \r\n").unwrap();
+        assert_eq!(s.materialize_edition().unwrap(), Marked::Written);
+    }
+
+    #[test]
+    fn in_memory_store_never_materializes() {
+        // 零税的那一半：`in_memory()` 的 `path = None` ⇒ 结构上没有目录可看，
+        // 开发机 / Wine 十轮 / CI 无论盘上有没有一枚叫 `edition` 的文件都不会被打标。
+        let s = crate::Store::in_memory().unwrap();
+        assert_eq!(s.materialize_edition().unwrap(), Marked::NoLedgerDir);
+        assert!(!s.materialize_edition().unwrap().speaks());
+        assert!(!s.pull_persist_locked().unwrap());
+        assert_eq!(license_state_get(s.conn(), EDITION_KEY).unwrap(), None);
+    }
+
+    #[test]
+    fn a_copied_ledger_keeps_the_lock_without_the_channel_file() {
+        // 权威只有账本：拷走的 `opet.db` 自带锁，而删掉渠道文件解不开它。
+        // （反过来说明这枚文件不是 DRM —— 硬约束 #6：解锁判定只是君子锁。）
+        let src = tempfile::TempDir::new().unwrap();
+        std::fs::write(src.path().join(EDITION_FILE), EDITION_FREE).unwrap();
+        {
+            let s = crate::Store::open(&src.path().join("opet.db")).unwrap();
+            assert_eq!(s.materialize_edition().unwrap(), Marked::Written);
+        }
+        let dst = tempfile::TempDir::new().unwrap();
+        std::fs::copy(src.path().join("opet.db"), dst.path().join("opet.db")).unwrap();
+        let s = crate::Store::open(&dst.path().join("opet.db")).unwrap();
+        assert!(
+            !dst.path().join(EDITION_FILE).exists(),
+            "本测例的前提就是新目录没有渠道文件"
+        );
+        assert_eq!(s.materialize_edition().unwrap(), Marked::Already);
+        assert!(
+            s.pull_persist_locked().unwrap(),
+            "拷走的账本必须把锁一起带走（判定只读 DB）"
+        );
+    }
+
+    /// ㉚ S3：`opet license status` 只许**读**，而它读的必须正是落标用的那把尺。
+    /// 两边分开证：**判形逐档对齐**（否则 status 说 `在(free)` 而启动时拒写 = 两条路各说各话），
+    /// 以及**status 那条路一个字都不写**（否则"查一下版本"能把免费档账本改脏）。
+    #[test]
+    fn the_read_only_ruler_agrees_with_the_writer_shape_for_shape() {
+        let cases: [(Option<&str>, &str); 4] = [
+            (None, "absent"),
+            (Some("free\n"), "free"),
+            (Some("full"), "other"),
+            (Some("   "), "blank"),
+        ];
+        for (body, tag) in cases {
+            let dir = tempfile::TempDir::new().unwrap();
+            if let Some(text) = body {
+                std::fs::write(dir.path().join(EDITION_FILE), text).unwrap();
+            }
+            let s = crate::Store::open(&dir.path().join("opet.db")).unwrap();
+            let seen = read_channel_file(dir.path());
+            let marked = s.materialize_edition().unwrap();
+            match (&seen, &marked) {
+                (Channel::Absent, Marked::Absent)
+                | (Channel::Free, Marked::Written)
+                | (Channel::Unrecognized(_), Marked::Refused(_)) => {}
+                (a, b) => panic!("{tag}: 只读尺 {a:?} 与落标结果 {b:?} 不同形"),
+            }
+            if !matches!(marked, Marked::Written) {
+                assert_eq!(
+                    license_state_get(s.conn(), EDITION_KEY).unwrap(),
+                    None,
+                    "{tag}: 只读那一步不该已经把标记写进账本"
+                );
+            }
+        }
+        // 读不出来（同名目录挡着）也要两形一致，且不许 panic。
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(dir.path().join(EDITION_FILE)).unwrap();
+        assert!(matches!(
+            read_channel_file(dir.path()),
+            Channel::Unreadable(_)
+        ));
+        let s = crate::Store::open(&dir.path().join("opet.db")).unwrap();
+        assert!(
+            matches!(s.materialize_edition().unwrap(), Marked::Refused(_)),
+            "目录挡住同名文件 = 渠道事实读不出，必须点名而不是当成'没有'"
         );
     }
 }

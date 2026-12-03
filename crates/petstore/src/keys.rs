@@ -21,7 +21,9 @@ pub struct Key {
 
 /// 首把 = 2026-12-02 在本机生成（`KeyPair::generate_unencrypted_keypair`，minisign 0.10.0），
 /// 私钥 = gitignored 的 `license/keys/opet.key.minisign`（0600）。
-/// 明文密钥的登记与批2换加密/换机策略 = DESIGN §6.1.26 ㉙ 在册代价。
+/// ㉚ 起 `opet pack sign` 两条形制都吃（未加密 / scrypt+blake2b 加密档，口令只走终端）。
+/// **这把仍是未加密档** = 待办，换加密档与换机搬运的 SOP = `license/keys/README.md`；
+/// 判据 = DESIGN §6.1.26 ㉙（签名链）与 ㉚（加密档吃下）。
 pub const OFFICIAL_KEYS: &[Key] = &[Key {
     keyid: 0xdacce0a4_2268311c,
     public_key_b64: "RWQcMWgipODM2iUBIxz3Z5G/c9D3V51UZ4+B1ufbiotFCmcEZ6HrDETi",

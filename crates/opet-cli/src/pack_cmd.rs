@@ -50,7 +50,8 @@ P1 可用（内容包；判断逻辑与它的 16 条测试在 `petstore::pack`�
       产 detached 附署 FILE.petpack.minisign（官方四行格式，minisign -Vm 可读），打 keyid；
       签完立刻自验一遍（端到端冒烟；防假绿的判卷人是 tests/pack_sig.rs 的官方向量）。
       私钥默认 license/keys/opet.key.minisign；**该路径未被 gitignore 命中 ⇒ 拒绝执行**（防 -f 强推）。
-      v1 只吃**未加密**私钥：加密钥（有口令）点名拒绝——口令不进 argv 回显，也不做 TTY 交互
+      加密私钥（带口令）吃下：**没有 --password 开关**（argv 里的口令进 shell history 与 ps）⇒
+      有终端时由 minisign 在终端上问；没终端（CI、脚本、被 pipe）⇒ 点名\"问不到口令\"而不是签名失败
 
 四条都不写默认存档：写 $XDG_DATA_HOME/opet/opet.db 需要 --db PATH 或 --allow-default-archive
 （或 OPET_ALLOW_DEFAULT_ARCHIVE=1），否则报 DefaultArchiveNotAllowed ⇒ 随手一条命令写脏真存档。
@@ -567,7 +568,9 @@ fn pack_sign(args: &[String]) -> Cmd {
     let key_text = std::fs::read_to_string(&key_path)
         .map_err(|e| fail(&format!("读私钥 {} 失败: {e}", key_path.display())))?;
     // 数学 + 落盘 + 回读自验全在 petstore（口径 1：命令面只管参数、打印、退出码）。
-    match petstore::pack_sig::sign_file(pack, &key_text) {
+    // 口令 = `None` 是**范围决定不是缺口**：这一面没有 `--password` 开关（argv 里的口令进
+    // shell history 与 `ps`），所以加密钥只能由 petstore 在终端上问；没有终端 ⇒ 它点名。
+    match petstore::pack_sig::sign_file(pack, &key_text, None) {
         Ok((keyid, prehashed)) => {
             let side = petstore::pack_sig::sidecar_path(pack);
             println!(

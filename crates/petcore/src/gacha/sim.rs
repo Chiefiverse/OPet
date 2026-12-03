@@ -396,13 +396,15 @@ pub struct ItemRate {
 }
 
 pub fn item_rates(effective: &Rates, catalog: &Catalog) -> Vec<ItemRate> {
-    let mut out = Vec::with_capacity(catalog.items.len());
+    let mut out = Vec::with_capacity(catalog.pool_count());
     for rarity in Rarity::ALL {
         let tier = effective.weight(rarity) as u128;
         let total = catalog.total_weight(rarity).max(1) as u128;
         let mut rates: Vec<ItemRate> = Vec::new();
         let mut assigned = 0u128;
-        for item in catalog.items_of(rarity) {
+        // 迭代集必须与 `total` 同源（都只取池内件）：写 items_of 的话池外件会分到一段
+        // 不属于它的概率 ⇒ 公示表给一件**永远抽不到**的件印上百分比，那条数字就是说谎。
+        for item in catalog.pool_items_of(rarity) {
             let p = (tier * item.weight as u128 + total / 2) / total;
             assigned += p;
             rates.push(ItemRate {
@@ -604,7 +606,7 @@ mod tests {
         let c = catalog();
         let eff = effective_rates(&p, EFFECTIVE_HORIZON);
         let rates = item_rates(&eff, &c);
-        assert_eq!(rates.len(), c.items.len());
+        assert_eq!(rates.len(), c.pool_count());
         for rarity in Rarity::ALL {
             let sum: u32 = rates
                 .iter()
@@ -621,6 +623,42 @@ mod tests {
             rates.iter().all(|r| r.prob_millionths > 0),
             "有物品概率为 0"
         );
+    }
+
+    #[test]
+    fn a_pool_out_item_gets_no_row_and_steals_no_probability() {
+        // ㉚ 的那处同源改动的反向证人：池外件既不出现在公示逐件表里，
+        // 也不许把本档的概率分走一块（分走了剩下的件就都算少）。
+        let eff = effective_rates(&params(), EFFECTIVE_HORIZON);
+        let whole = catalog();
+        let mut paid = whole.clone();
+        let drained: Vec<String> = paid
+            .pool_items_of(Rarity::SSR)
+            .map(|i| i.id.clone())
+            .collect();
+        assert!(!drained.is_empty(), "SSR 档空了就测不到东西");
+        for it in &mut paid.items {
+            if drained.iter().any(|d| d == &it.id) {
+                it.in_pool = false;
+            }
+        }
+        let rates = item_rates(&eff, &paid);
+        for id in &drained {
+            assert!(
+                !rates.iter().any(|r| &r.id == id),
+                "{id} 已出池却仍占公示一格"
+            );
+        }
+        assert_eq!(rates.len(), paid.pool_count());
+        // 剩下的三档各自照旧精确对账：抽干一档不会污染别的档。
+        for rarity in [Rarity::N, Rarity::R, Rarity::SR] {
+            let sum: u32 = rates
+                .iter()
+                .filter(|r| r.rarity == rarity)
+                .map(|r| r.prob_millionths)
+                .sum();
+            assert_eq!(sum, eff.weight(rarity), "{rarity} 档被 SSR 出池波及了");
+        }
     }
 
     #[test]

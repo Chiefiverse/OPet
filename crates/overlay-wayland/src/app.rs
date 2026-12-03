@@ -4138,6 +4138,16 @@ impl App {
             text::cache_bytes(),
             text::CACHE_MAX_BYTES,
         );
+        // ㉚：音频收工账。措辞唯一出口在共用层（`audio_report_line` / `NO_AUDIO_FACE_LINE`），
+        // 与 win32 `summary.rs` 的 `audio:` 行**同一句** ⇒ 两家的报告不分叉。没音频面那一臂
+        // 不是空白格：启动时三道静默闸已逐条点名，这一行负责把"整轮无声是事实"落进收尾读数。
+        println!(
+            "  {}",
+            match &self.audio {
+                Some(a) => a.report_line(),
+                None => crate::audio::AudioPlayer::NO_FACE_LINE.to_string(),
+            }
+        );
         println!("  {}", proc_self_summary());
     }
 }
@@ -5267,6 +5277,35 @@ mod tests {
             "运行时第二道保险没走唯一尺（实际 {} 处）⇒ 扫盘放行、点击被内联的旧尺挡死，\
              收藏册会出现\"画了强调条却点不动\"的可点行",
             code.matches("grids_swappable(&self.manifest.grid,").count()
+        );
+    }
+
+    /// ㉚：**音频收工账接进了收尾报表**，且两臂的措辞都从共用层拿（同族 = win32 `dress.rs` 的
+    /// `the_audio_face_reports_the_player_it_plays_with`）。
+    ///
+    /// 为什么只能是这样测：`App` 离开 compositor 构造不起来（现场事实 16）⇒ headless 里没有
+    /// "屏上响了、账上没记"的读数，而这行 `audio:` 是「四闸全绿而听不见」唯一的收尾证人。
+    /// 把接线删掉 ⇒ 报表安静地少一行，其余测例一条都不红。
+    #[test]
+    fn the_audio_face_reports_its_tally_at_shutdown() {
+        let code = include_str!("app.rs")
+            .split("\nmod tests {")
+            .next()
+            .expect("本文件有 `mod tests`，切不出来说明结构变了");
+        assert_eq!(
+            code.matches(".report_line()").count(),
+            1,
+            "`report_line()` 只许在 `report()` 里被叫一次 ⇒ 第二处 = 收尾有两个音频读数（实际 {} 处）",
+            code.matches(".report_line()").count()
+        );
+        assert_eq!(
+            code.matches("AudioPlayer::NO_FACE_LINE").count(),
+            1,
+            "没音频面那一臂必须显式在 ⇒ 空白格读不出「这轮真没声」还是「接线被删了」"
+        );
+        assert!(
+            !code.contains("audio: 出口 ="),
+            "收尾那一行在本家重写了 ⇒ 两家开始分叉（唯一出口 = `overlay_common::audio::audio_report_line`）"
         );
     }
 

@@ -84,6 +84,13 @@ pub enum StoreError {
     /// 包里的内容出现在随机池里 ⇒ 违反 §3.11.5"付费包内容不进随机池"
     /// 与用户 2026-11-05 第 1 问的拍板（池全免费、付费包卖池外内容）。
     PackItemInGachaPool(Vec<String>),
+    /// 碎片自选点到了**池外**件（㉚ D17 批2）。
+    ///
+    /// 这条守的是 D17 的另一半：付费件既然已经退出抽卡池（既抽不到、也不进免费档），
+    /// 就**不能有一条确定性的免费路径**通到它 —— 碎片兑换正是这样一条门（120 碎片自选 SSR，
+    /// 不掷骰、不进审计链）。`UnknownItem` 那句"目录里没有"在这里会说谎：目录认识它，
+    /// 只是它不在池里，两件事必须分开写，否则排查方向从第一句就被带歪。
+    RedeemItemNotInPool(String),
     /// 导出文件的格式问题（schema 版本、hex、seq 连续性）。
     Export(super::export::ExportError),
 }
@@ -143,6 +150,11 @@ impl std::fmt::Display for StoreError {
                 ids.len()
             ),
             Export(e) => write!(f, "{e}"),
+            RedeemItemNotInPool(id) => write!(
+                f,
+                "「{id}」不在抽卡池里 ⇒ 碎片自选只收**池内** SSR（D17 ㉚：出池的件是商品，\
+                 不该有一条免费确定性路径通到它）"
+            ),
         }
     }
 }
@@ -287,6 +299,14 @@ impl Store {
     /// 极性 = fail-open、标记驱动：没打 `edition=free` 一律 false，现存存档零税。
     pub fn pull_persist_locked(&self) -> Result<bool, String> {
         crate::licenses::pull_persist_locked(&self.conn)
+    }
+
+    /// ㉚ 渠道文件 → 账本一次性落标的薄封装。**台账目录从自家 `path` 现取**，
+    /// 所以 `in_memory()`（`path: None`）在这条门上结构性地打不了标 —— 不是"我们记得不调它"。
+    /// 顺序要求见 [`crate::licenses::materialize_edition`]：必须在 [`Self::pull_persist_locked`]
+    /// **之前**跑，否则装机首启是"先按未锁抽完、再补标"。
+    pub fn materialize_edition(&self) -> Result<crate::licenses::Marked, String> {
+        crate::licenses::materialize_edition(&self.conn, self.path.as_ref().map(|p| p.parent()))
     }
 
     /// 建默认档案、播种 seed、开碎片账户。
@@ -607,7 +627,10 @@ impl Store {
             if let Err(e) = petcore::assets::zip::check_safe_name(id) {
                 return Err(bad(format!("条目名 {id} 不能当目录名用：{}", e.message())));
             }
-            if catalog.find(id).is_some() {
+            if catalog.is_pool_item(id) {
+                // 同一个 [`Catalog::is_pool_item`] 口（㉚）：写入侧与 `pack::check` 侧
+                // 必须同判，否则会出现"报告说只落像素、账上却写了所有权"那格裂缝
+                // （`pack.rs` install 里 `pixels_only` 那一分叉早就防着它）。
                 in_pool.push(format!("{}/{id}", kind.as_str()));
             }
         }
@@ -987,6 +1010,10 @@ impl Store {
 
     /// 碎片自选 SSR（§3.6 的 120 碎片）。**不掷骰**——"随机 ≠ 付费"在这里同样成立：
     /// 确定性兑换不是抽取，所以它既不进 `gacha_pull` 也不进审计链。
+    ///
+    /// ⚠️ 也正因为它是确定性的，它比抽卡更容易漏付费内容：抽卡池收窄之后，
+    /// 兑换如果还只查"目录里有没有 + 是不是 SSR"，免费用户攒够 120 碎片就能白拿一只
+    /// 已出池的付费 SSR ⇒ 池判定同样走 [`Catalog::is_pool_item`]（㉚）。
     pub fn redeem_ssr(
         &mut self,
         p: &GachaParams,
@@ -1001,6 +1028,9 @@ impl Store {
                 "{item_id} 是 {}，自选兑换只收 SSR",
                 item.rarity.as_str()
             )));
+        }
+        if !catalog.is_pool_item(item_id) {
+            return Err(StoreError::RedeemItemNotInPool(item_id.into()));
         }
         let need = u64::from(p.ssr_redeem_cost);
         let have = self.shards(Currency::Shards)?;
@@ -1028,8 +1058,10 @@ impl Store {
     /// 与 [`Self::grant_pack_items`] / [`Self::redeem_ssr`] 同族：不掷骰 ⇒ 不进 `gacha_pull`、
     /// 不进审计链（`verify_chain` 只遍历 pull 记录）。三条与装包路径**刻意不同**的地方：
     ///
-    /// 1. **不查 `PackItemInGachaPool`**。那道门禁守的是"付费包卖池外内容"（§3.11.5），
+    /// 1. **不查 `PackItemInGachaPool`**。那道门禁守的是"付费包卖**池内**内容"（§3.11.5），
     ///    而赠送是确定性开局礼物、六件全在池里；`redeem_ssr` 已有发池内件的先例。
+    ///    ⚠️ 这六件自此是**在册红线**：`edition=free` 的开局礼物必须永远 `in_pool = true`，
+    ///    否则免费用户会"白拿一件抽不到的东西"（翻转日的点名表受它约束，判据 = §6.1.26 ㉚）。
     /// 2. **逐项校验目录**，缺件或 kind 不符 ⇒ 整笔回滚、库里一个字都不多。
     /// 3. **幂等**：已拥有就进 `already`，不 `count+1`、不发碎片、不插重复行
     ///    （`duplicates` 是碎片的来源账，从这条路 +1 就是刷碎片的机器，同装包第 1 条）。

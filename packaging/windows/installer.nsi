@@ -89,6 +89,35 @@ Section "${APP_NAME} engine" SecEngine
   ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
   IntFmt $0 "0x%08X" $0
   WriteRegDWORD HKCU "${REG_UNINSTALL}" "EstimatedSize" "$0"
+
+  ; ── ㉚ 渠道标记 = 安装期事实（用户 2026-12-03 拍板「安装期写标」）───────────────
+  ; 为什么在这儿：`opet`（opet-cli）为 windows-gnu 编不过 ⇒ 安装包里没有 `opet license mark-free`
+  ; 可 call，"这个库来自哪个渠道"这句话只能落成台账同目录的一枚文件（理由与键名 =
+  ; petstore::licenses::EDITION_FILE 那段文档）。运行期由 `materialize_edition` 一次性落进账本。
+  ;
+  ; 只在**没有**的时候写：复装、用户自己改过、第二个渠道先到了 —— 全都不许覆盖。
+  ; 账本那一边同样是"首写者赢"，两头同极才不会复装一次翻一次。
+  ;
+  ; 解锁**不走这里**：装了完整版 = `opet pack install` 往 entitlements 落一行 opet_full，
+  ; 判定是"标记 AND 无权益"，所以这枚文件写死 free 不会把付费用户锁住。
+  ; 只写这一枚文件、不碰注册表（HKCU 纪律 + advapi32 ⇒ 整张 DLL 白名单重拿，代价照旧）。
+  ${IfNot} ${FileExists} "$LOCALAPPDATA\opet\edition"
+    CreateDirectory "$LOCALAPPDATA\opet"
+    ClearErrors
+    ; ⚠️ 打开模式是字面量 `w`，不是 `$w`：`$w` 是寄存器变量，makensis 会在
+    ;   「Processing script file」阶段直接 Usage 退出（syntax 探针实测）。
+    FileOpen $9 "$LOCALAPPDATA\opet\edition" w
+    ${If} ${Errors}
+      ; 写不进去不许静默：那一格的内容正是"这台机器该不该锁抽卡落盘"。
+      DetailPrint "edition marker NOT written (locked file or missing dir) - pulls will persist."
+    ${Else}
+      FileWrite $9 "free$\r$\n"
+      FileClose $9
+      DetailPrint "edition marker -> $LOCALAPPDATA\opet\edition (free)"
+    ${EndIf}
+  ${Else}
+    DetailPrint "edition marker already there - left untouched."
+  ${EndIf}
 SectionEnd
 
 Section "Pet library (assets\pets)" SecPets

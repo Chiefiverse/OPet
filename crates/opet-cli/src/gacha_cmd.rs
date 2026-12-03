@@ -1,4 +1,4 @@
-//! M3 的命令行面：`gacha-sim` / `catalog` / `pull` / `redeem` / `audit`。
+//! M3 的命令行面：`gacha-sim` / `catalog` / `pull` / `redeem` / `starter` / `audit` / `license`。
 //!
 //! 与 `overlay` 一样**自己返回退出码**，不走 `main.rs` 的 `Result<(), String>` 通道 ——
 //! 因为其中几条命令的"失败"是**门禁判红**（`gacha-sim` 偏差超限、`pull --currency real_money`
@@ -15,8 +15,8 @@ use petcore::gacha::sim::{
     Observed, effective_rates, simulate,
 };
 use petcore::gacha::{
-    Catalog, ChainReport, DEFAULT_RATES_JSON, GachaParams, Owned, Rarity, Rates, RatesFile,
-    disclose, hex, verify_chain, verify_chain_anchored, verify_replay,
+    Catalog, ChainReport, DEFAULT_RATES_JSON, GachaParams, ItemKind, Owned, Rarity, Rates,
+    RatesFile, disclose, hex, verify_chain, verify_chain_anchored, verify_replay,
 };
 use petstore::ledger::PullRow;
 use petstore::{DbPath, Store, StoreError};
@@ -49,12 +49,22 @@ M3 可用（headless，不碰显示服务器）：
       --seed 会清空账本与库存（换 seed 后旧链必然验不过），所以必须配 --allow-reseed
   opet redeem --item ID [--db PATH]
       碎片商店自选 SSR（价 = 公示 ssr_redeem_cost）。不掷骰 ⇒ 不进抽取链
+  opet starter --db FILE
+      开箱赠送 3 只 N 档本体 + 3 件对应配件（幂等；不掷骰 ⇒ 不进 gacha_pull，也不进审计链）。
+      --db 必填：这条路写库存，而写默认存档另有 --allow-default-archive 那道闸
   opet audit verify [--db PATH | --file FILE --seed S] [--expect-head HEX] [--banner ID] [--account NAME]
       链完整性 + 重放。带 --file 时**完全不吃数据库**：第三方只需导出文件 + seed + 公示参数
       --expect-head HEX 给链尾锚点（`opet pull` 打印的 head=）。**不给就查不出截尾**：
       哈希链只让每条记住上一条，删掉末尾几行剩下的部分照样自洽 ⇒ 只验'没被改'，不验'没被删'
   opet audit export --out FILE [--db PATH] [--banner ID] [--account NAME]
       导出 JSONL 账本
+  opet license status --db PATH
+      只读版本事实，四行 k=v：账本里的 edition 标记 / opet_full 权益 / 同目录那枚渠道文件 /
+      落盘判定。**一个字都不写** ⇒ 查版本不会把免费档账本改脏（D17 ㉚）
+  opet license mark-free --db PATH
+      把这份账本标成免费版（= 抽卡不落盘）。**幂等**：已有标记 ⇒ 打「照旧」并退 0，绝不改写
+      只有向下方向，所以不需要 --allow-default-archive 那类破坏性门禁：
+      解锁走 entitlements 的 opet_full 行（`opet pack install` 落的），不走这条命令
 
 写默认存档（$XDG_DATA_HOME/opet/opet.db）需要 --allow-default-archive 或
 OPET_ALLOW_DEFAULT_ARCHIVE=1，否则报 DefaultArchiveNotAllowed ⇒ 随手一条命令写脏真存档。
@@ -101,8 +111,9 @@ fn dispatch_inner(cmd: &str, args: &[String]) -> Cmd {
         "redeem" => redeem(args),
         "starter" => starter(args),
         "audit" => audit(args),
+        "license" => license(args),
         other => Err(fail(&format!(
-            "未知的 {cmd} 参数: {other}（可用：gacha-sim, catalog, pull, redeem, starter, audit）"
+            "未知的 {cmd} 参数: {other}（可用：gacha-sim, catalog, pull, redeem, starter, audit, license）"
         ))),
     }
 }
@@ -499,17 +510,30 @@ fn catalog_validate(args: &[String]) -> Cmd {
         (None, false) => None,
     };
     let catalog = load_catalog(f.catalog.as_deref()).map_err(|e| fail(&e))?;
+    // 两个数一起打（㉚）：`items` = 目录件数（收藏册那一面认得的），
+    // `pool` = 抽卡池件数（抽样与公示认得的）。名单翻转日之前两者恒等，
+    // 只打一个数会让翻转那天读成"目录被改坏了"。
     println!(
-        "catalog validate: id={} banner={} items={} pets={} accessories={}",
+        "catalog validate: id={} banner={} items={} pool={} pets={} accessories={} pool_pets={} pool_accessories={}",
         catalog.id,
         catalog.banner_id,
         catalog.items.len(),
+        catalog.pool_count(),
         catalog.pets().count(),
-        catalog.accessories().count()
+        catalog.accessories().count(),
+        catalog
+            .pool_items()
+            .filter(|i| i.kind == ItemKind::Pet)
+            .count(),
+        catalog
+            .pool_items()
+            .filter(|i| i.kind == ItemKind::Accessory)
+            .count()
     );
     for r in Rarity::ALL {
         println!(
-            "  {r:<3} items={} total_weight={}",
+            "  {r:<3} pool_items={} catalog_items={} pool_weight={}",
+            catalog.pool_items_of(r).count(),
             catalog.items_of(r).count(),
             catalog.total_weight(r)
         );
@@ -659,6 +683,13 @@ fn pull(args: &[String]) -> Cmd {
     }
 
     let mut store = open_store(&f)?;
+    // ㉚ 与 GUI 同一个挂序：**先落标再判定**。少了这一句，装机后第一次用 CLI 抽卡会赶在
+    // 宠物启动之前把抽卡写进本该不落盘的免费档账本（锁形同虚设 = 静默失败的产品病）。
+    match store.materialize_edition() {
+        Ok(marked) if marked.speaks() => eprintln!("pull: {}", marked.report()),
+        Ok(_) => {}
+        Err(e) => eprintln!("pull: 渠道标记落标失败（{e}）⇒ 不动账本，按现有标记判定"),
+    }
     // ㉙ D17：与 GUI **同一判定、同一退化**（`licenses::pull_persist_locked`，fail-open 标记驱动）
     // ——「同名不同物」的防线：CLI 与宠物两条路对"免费版不落盘"必须说同一句话。
     // 锁 ⇒ 弃真库换内存库、照抽、stderr 点名（这是产品行为不是错误，退 0 不变）。
@@ -775,6 +806,151 @@ fn starter(args: &[String]) -> Cmd {
     for key in &grant.already {
         println!("  = {key}（已在库里，count 不动）");
     }
+    Ok(())
+}
+
+// ---- license（㉚ D17 版本事实） ----
+
+/// 版本事实的 CLI 面：`status` 只读、`mark-free` 幂等且**只向下**。
+///
+/// 为什么要这条命令：装机之后"我这台的抽卡到底落不落盘"在盘上没有任何人话出口 ——
+/// 三枚事实（账本里的 `license_state.edition` / `entitlements` 的 `opet_full` / 台账同目录
+/// 那枚 `edition` 文件）分散在两处，而用户手里只有 `--db` 那一枚路径。
+fn license(args: &[String]) -> Cmd {
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    let rest: Vec<String> = args.iter().skip(1).cloned().collect();
+    match sub {
+        "status" => license_status(&rest),
+        "mark-free" => license_mark_free(&rest),
+        other => Err(fail(&format!(
+            "未知的 license 子命令: {other}（可用：status, mark-free）"
+        ))),
+    }
+}
+
+/// 两条都必带 `--db`，且**不许带会动库的开关**。
+///
+/// `--seed` 那一条不是形式主义：`open_store` 里它配 `--allow-reseed` 会删 `gacha_pull`/库存，
+/// 而 `license status` 的全部承诺就是"一个字都不写" ⇒ 承诺写在 USAGE 上，闸门就得立在解析里。
+fn license_store(args: &[String], cmd: &str) -> Result<Store, ExitCode> {
+    let f = parse_flags(args).map_err(|e| fail(&e))?;
+    if f.db.is_none() {
+        return Err(fail(&format!(
+            "license {cmd} 需要 --db FILE：版本是**某一份账本**的事实，而缺省那条指向真实存档 \
+             （`DbPath::resolve` 的 XDG 档）。查版本也不该把默认存档扯进来。"
+        )));
+    }
+    if f.seed_explicit || f.allow_reseed {
+        return Err(fail(&format!(
+            "license {cmd} 不重播种（--seed 会删账本与库存），也不接受这两个开关 \
+             —— 这条命令只读版本事实或只写 edition 那一行。"
+        )));
+    }
+    open_store(&f)
+}
+
+/// 只读那把尺的措辞出口（`licenses::Channel` → 一行给人看的话）。
+fn channel_word(ch: &petstore::licenses::Channel, file: &Path) -> String {
+    use petstore::licenses::Channel as C;
+    match ch {
+        C::Absent => format!("不在 {}", file.display()),
+        C::Free => format!("在(free) {}", file.display()),
+        C::Unrecognized(v) => format!("不认({v:?}) {}", file.display()),
+        C::Unreadable(e) => format!("读不出({e}) {}", file.display()),
+    }
+}
+
+fn lock_word(locked: bool) -> &'static str {
+    if locked {
+        "锁（免费版 ⇒ 抽卡只体验、不落盘）"
+    } else {
+        "不锁（抽卡落进这份账本）"
+    }
+}
+
+/// `petstore::licenses` 那一族函数的错误是 `String`（不是 `StoreError`）⇒ 退出码另走一口，
+/// 不许把 `store_fail` 拿来凑数（那会让"标记写不进去"报成"存档打不开"这种不相干的话）。
+fn lic_fail(e: String) -> ExitCode {
+    fail(&e)
+}
+
+/// `license status` 的正文 = **纯函数**（形状与措辞可在宿主测出来，命令本体只管打印）。
+///
+/// 为什么拆：这条命令的全部价值在于"读出来的四行是对的"，而打印在测例里读不回来。
+/// 那格"渠道文件在场但账本未落标"的提示是**条件行** ⇒ 条件行必须由纯函数给，
+/// 否则它有没有、什么时候出现，只能靠人盯 stdout。
+fn status_lines(
+    edition: Option<&str>,
+    full: bool,
+    channel: &petstore::licenses::Channel,
+    file: &Path,
+    locked: bool,
+) -> Vec<String> {
+    let mut out = vec![
+        format!("license edition={}", edition.unwrap_or("无")),
+        format!("license opet_full={}", if full { "active" } else { "无" }),
+        format!("license channel={}", channel_word(channel, file)),
+        format!("license pull_persist={}", lock_word(locked)),
+    ];
+    // 装机后还没开过宠物那一段：渠道文件在场、账本还没落标 ⇒ 判定读的是"无标记"= 不锁。
+    // 这一格不许留白，否则 `status` 的正确回答会被读成"安装包写错了"。落标发生在判定前，
+    // 而那条路只在 `Gacha::connect` 与 `opet pull` 里 —— 本命令**故意**不代劳 = 只读承诺。
+    if !locked && edition.is_none() && matches!(channel, petstore::licenses::Channel::Free) {
+        out.push(
+            "license hint=渠道文件在场而账本未落标 ⇒ 下次起宠物或 `opet pull` 会在判定前落标，自此锁"
+                .into(),
+        );
+    }
+    out
+}
+
+fn license_status(args: &[String]) -> Cmd {
+    let store = license_store(args, "status")?;
+    let dir = store
+        .path()
+        .expect("license_store 要求 --db ⇒ 台账必有目录")
+        .parent();
+    let edition =
+        petstore::licenses::license_state_get(store.conn(), petstore::licenses::EDITION_KEY)
+            .map_err(lic_fail)?;
+    let full = petstore::licenses::full_edition_active(store.conn()).map_err(lic_fail)?;
+    let channel = petstore::licenses::read_channel_file(dir);
+    let locked = store.pull_persist_locked().map_err(lic_fail)?;
+    for line in status_lines(
+        edition.as_deref(),
+        full,
+        &channel,
+        &dir.join(petstore::licenses::EDITION_FILE),
+        locked,
+    ) {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// 幂等：**已有标记 ⇒ 打「照旧」并退 0，绝不改写**（与 `materialize_edition` 的"首写者赢"
+/// 同一条纪律）。方向只有向下（标 free = 锁），所以它不需要 `--allow-reseed` 那类门禁：
+/// 把免费版改成付费版走 `opet pack install` 落的权益行，不走这条路。
+fn license_mark_free(args: &[String]) -> Cmd {
+    let store = license_store(args, "mark-free")?;
+    let have = petstore::licenses::license_state_get(store.conn(), petstore::licenses::EDITION_KEY)
+        .map_err(lic_fail)?;
+    match have {
+        Some(v) => {
+            println!("license mark-free: 照旧（edition={v} 已在账上 ⇒ 首写者赢，本次没有改写）")
+        }
+        None => {
+            petstore::licenses::license_state_set(
+                store.conn(),
+                petstore::licenses::EDITION_KEY,
+                petstore::licenses::EDITION_FREE,
+            )
+            .map_err(lic_fail)?;
+            println!("license mark-free: 已写 edition=free（这份账本自此是免费版）");
+        }
+    }
+    let locked = store.pull_persist_locked().map_err(lic_fail)?;
+    println!("license pull_persist={}", lock_word(locked));
     Ok(())
 }
 
@@ -1028,5 +1204,196 @@ mod tests {
         assert_eq!(n, 0, "CLI 锁住时仍写了真库 ⇒ 两条路已分叉成两把尺");
         drop(s2);
         let _ = std::fs::remove_file(&p);
+    }
+
+    /// ㉚ S2：CLI 这条路也要**自己**把渠道文件落进账本，而且必须落在判定之前。
+    /// 行为取证而非数文本：顺序反了的话，这一轮 `pull_persist_locked` 读到的是"无标记"，
+    /// `gacha_pull` 就会落 2 行 —— 这条测例正是为那个形状而红。
+    #[test]
+    fn cli_pull_lays_the_channel_file_before_it_judges() {
+        let dir = std::env::temp_dir().join(format!("opet-d17-cli-mark-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("opet.db");
+        std::fs::write(dir.join(petstore::licenses::EDITION_FILE), "free\n").unwrap();
+        assert_eq!(
+            pull(&sv(&["--db", db.to_str().unwrap(), "--count", "2",])),
+            Ok(())
+        );
+        let s = Store::open(&db).unwrap();
+        assert_eq!(
+            s.materialize_edition().unwrap(),
+            petstore::licenses::Marked::Already,
+            "渠道文件没落进账本 ⇒ 落标那一手只在 GUI 里，CLI 是第二条路"
+        );
+        assert!(
+            s.pull_persist_locked().unwrap(),
+            "落了标却没锁 ⇒ 落标排在判定之后"
+        );
+        let n: i64 = s
+            .conn()
+            .query_row("SELECT COUNT(*) FROM gacha_pull", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0, "锁住了还落盘 ⇒ 首启的抽卡进了本该干净的免费档账本");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ㉚ S3 门禁族：USAGE 与路由表**必须互相对得上**。
+    ///
+    /// 这一族此前不存在 ⇒ "加了命令忘了进 usage"和"usage 里写了一条根本不存在的命令"
+    /// 两个方向都无人管。本批一次加了 `license` 与它的两个子命令，正是会被它红的形状。
+    /// 覆盖范围 = 根 USAGE 的 M3 段（本批动的那一段）+ `gacha_cmd::USAGE` + 三张派发表；
+    /// `sim`/`overlay`/`pack`/`ctl` 各段的对表不在本条里（各自另有措辞测）。
+    #[test]
+    fn every_subcommand_advertised_in_usage_exists() {
+        let root = include_str!("main.rs");
+        let me = include_str!("gacha_cmd.rs");
+        let usage = |src: &str, head: &str, next: Option<&str>| -> String {
+            let start = src.find(head).unwrap_or_else(|| {
+                panic!("USAGE 里没有「{head}」这一段 ⇒ 改了标题就连同本门禁一起改")
+            });
+            let rest = &src[start..];
+            let end = next.and_then(|n| rest.find(n)).unwrap_or(rest.len());
+            rest[..end].to_string()
+        };
+        let m3 = usage(root, "M3 可用", Some("M4 可用"));
+        let mut advertised: Vec<String> = Vec::new();
+        let mut subs: Vec<String> = Vec::new();
+        for line in m3.lines().filter(|l| l.starts_with("  opet ")) {
+            let mut it = line
+                .trim_start()
+                .strip_prefix("opet ")
+                .unwrap()
+                .split_whitespace();
+            let name = it.next().expect("行首 `opet ` 后面必有命令名");
+            advertised.push(name.to_string());
+            for tok in it {
+                // 参数位的形状：`--count` / `[--dry-run]` / `N` / `FILE`；子命令位是小写词。
+                if tok.starts_with('-')
+                    || tok.starts_with('[')
+                    || !tok.contains(|c: char| c.is_lowercase())
+                {
+                    continue;
+                }
+                subs.extend(tok.split('|').map(str::to_string));
+            }
+        }
+        let mut want: Vec<String> = crate::GACHA_CMDS.iter().map(|s| s.to_string()).collect();
+        want.sort();
+        // 去重：一条命令可以在 USAGE 里占两行（`license status` / `license mark-free`），
+        // 但路由表只有一名。去重放在比对**之前**，否则文档多写一行就红。
+        advertised.sort();
+        advertised.dedup();
+        assert_eq!(
+            advertised, want,
+            "根 USAGE 的 M3 段与路由表 GACHA_CMDS 不一致 ⇒ 有人在文档里开了口，或在表里接不住"
+        );
+        for name in crate::GACHA_CMDS {
+            assert!(
+                me.contains(&format!("opet {name}")),
+                "`opet {name} --usage` 那份参数表里没有它 ⇒ 玩家看不到完整参数"
+            );
+        }
+        for sub in &subs {
+            assert!(
+                me.contains(&format!("\"{sub}\" =>")),
+                "USAGE 广告了子命令 {sub}，但派发表里没有这一臂（打进去只会得到「未知的子命令」）"
+            );
+        }
+        assert!(
+            !subs.is_empty(),
+            "M3 段一条子命令都没提到 ⇒ 解析形状变了，本门禁的宾语没了（假绿）"
+        );
+        // 报错文本里的名单与表同源：漏一名 = 用户照报错找不到入口。
+        assert!(
+            me.contains(&crate::GACHA_CMDS.join(", ")),
+            "dispatch 的「未知的 …（可用：…）」名单与 GACHA_CMDS 脱钩了"
+        );
+    }
+
+    /// ㉚ S3：`license status` 承诺"一个字都不写"，`mark-free` 承诺幂等且只向下。
+    /// 承诺写在 USAGE 上 ⇒ 闸门就得在行为里测出来，不能只写在注释里。
+    #[test]
+    fn license_status_reads_and_mark_free_is_idempotent() {
+        let dir = std::env::temp_dir().join(format!("opet-lic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("opet.db");
+        let dbarg = db.to_str().unwrap();
+        // 无 --db 不许碰默认存档（红线：随手一条查询不该把真存档扯进来）。
+        assert!(license(&sv(&["status"])).is_err(), "缺 --db 必须点名拒绝");
+        // 带 --seed 的"查询"会删账本 ⇒ 方向上就不属于只读命令。
+        assert!(
+            license(&sv(&["status", "--db", dbarg, "--seed", "7"])).is_err(),
+            "license 不许吃 --seed（那条会清空账本与库存）"
+        );
+
+        assert_eq!(license(&sv(&["status", "--db", dbarg])), Ok(()));
+        let s = Store::open(&db).unwrap();
+        assert_eq!(
+            petstore::licenses::license_state_get(s.conn(), "edition").unwrap(),
+            None,
+            "status 是查询，不许把标记写进去"
+        );
+        drop(s);
+
+        assert_eq!(license(&sv(&["mark-free", "--db", dbarg])), Ok(()));
+        let s = Store::open(&db).unwrap();
+        assert_eq!(
+            petstore::licenses::license_state_get(s.conn(), "edition")
+                .unwrap()
+                .as_deref(),
+            Some("free")
+        );
+        assert!(s.pull_persist_locked().unwrap());
+        drop(s);
+
+        // 第二次：照旧、退 0，且不许把标记改成别的（也不许解铃 —— 铃只由权益解）。
+        assert_eq!(license(&sv(&["mark-free", "--db", dbarg])), Ok(()));
+        let s = Store::open(&db).unwrap();
+        assert_eq!(
+            petstore::licenses::license_state_get(s.conn(), "edition")
+                .unwrap()
+                .as_deref(),
+            Some("free"),
+            "幂等 = 不重写"
+        );
+        assert!(s.pull_persist_locked().unwrap(), "重复调用不许把锁翻掉");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ㉚ 条件行的形状：只有"渠道文件说了 free 而账本还没落标"那一格许提示。
+    /// 多提示 = 每条 `status` 都在教育已经装对机的用户；少提示 = 装机首启前那一格读成 bug。
+    #[test]
+    fn the_status_hint_appears_only_in_the_unlaid_window() {
+        use petstore::licenses::Channel as C;
+        let f = std::path::Path::new("/x/edition");
+        let lines = |ed: Option<&str>, full: bool, ch: C, locked: bool| {
+            status_lines(ed, full, &ch, f, locked)
+        };
+        // ① 装了免费包、还没起过宠物 = 唯一该出声的一格。
+        let v = lines(None, false, C::Free, false);
+        assert_eq!(v.len(), 5, "该给提示的一格没给措辞: {v:?}");
+        assert!(v[4].starts_with("license hint="), "{v:?}");
+        for l in &v {
+            assert!(
+                l.starts_with("license "),
+                "措辞跑出了前缀 ⇒ 脚本没法整段 grep: {l}"
+            );
+        }
+        // ② 已落标（正常锁态）= 四行，不许再喊"未落标"。
+        assert_eq!(lines(Some("free"), false, C::Free, true).len(), 4);
+        // ③ 开发态（同目录没有文件）= 四行。
+        assert_eq!(lines(None, false, C::Absent, false).len(), 4);
+        // ④ 装了完整版而没标记（自造 --db 那类）= 四行，且不许提"自此锁"。
+        let w = lines(None, true, C::Absent, false);
+        assert_eq!(w.len(), 4);
+        assert!(w[1].ends_with("active"));
+        // ⑤ 不认的渠道文件：读得要**点名**，但不能长得像"锁好了"。
+        let u = lines(None, false, C::Unrecognized("full".into()), false);
+        assert!(u[2].contains("不认(\"full\")"), "{:?}", u[2]);
+        assert_eq!(u.len(), 4, "拒写的那一格没有未落标可提示");
     }
 }
