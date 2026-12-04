@@ -410,9 +410,19 @@ pub struct App {
     dbl_gate: DoubleTapGate,
     /// 世界坐标下的指针位置
     pointer_world: Vec2,
-    /// `--db` 没给 ⇒ 菜单与结果卡一律打 DRYRUN 标，且**不产生任何文件**。
-    /// 从 `Options.db` 一次定死（每进程恒定，所以 `content_sig` 不含它也够精确）。
+    /// **这一轮抽卡结果不会写进存档** = 没给 `--db` **或** 免费档锁盘（㉙ 的翻转并进这里）。
+    /// 它同时是五处写抑制（[`write_equip`]/[`clear_equip`]/[`dress_exempt`]/[`pet_exempt`]/
+    /// 抽取落盘）唯一吃的条件 ⇒ 合并语义不许拆散，否则锁盘那一档会重新写盘。
+    /// 屏上措辞 = footer 左格的「不保存」标（`Key::Unsaved`）。
     dry_run: bool,
+    /// **没给 `--db`** 这一件事，仅此一件（开发/演示态）。
+    ///
+    /// ⚠️ ㉜ 起它是 `dry_run` 的**子集**且**永不合并**：`dry_run` 后来还被 `ensure_gacha` 的
+    /// 免费档锁并进过，而那个合并值一度直接喂 `card::Ctx` 的「演示」标 ⇒ 免费档 + 真 `--db`
+    /// 那一档屏上打出「演示」= 宣称「你没带 `--db`」，事实是「带了、但不许写」。两件不同的事压成
+    /// 一个事实源 = 一句谎。自本批起这枚只在构造时写一次，形状测
+    /// [`the_dry_run_flip_lives_only_in_ensure_gacha`] 钉住「运行期对它的赋值 = 全文件 0 次」。
+    demo: bool,
     /// 生效的 UI 设置（`--lang`/`--motion` > config.toml > `LC_ALL`/`LANG` > 默认，链条
     /// 只在 [`settings`] 一处解释）。整份存下来的理由不是省事：**退出摘要要能复述"这一场
     /// 会话到底用了哪一档、它是从哪一级来的"**（验收 §6-4），而只存值就把来源丢了。
@@ -597,19 +607,22 @@ pub fn run(opts: Options) -> Result<(), String> {
     let initial = phys.0 as usize * phys.1 as usize * 4 * 3;
     let pool = SlotPool::new(initial, &shm).map_err(|e| format!("shm 池建不起来: {e}"))?;
 
-    // `--db` 没给 ⇒ 演示模式（不建文件、UI 打 DRYRUN 标）。在 `opts` 被搬进 App 之前取出来。
-    let dry_run = opts.db.is_none();
+    // `--db` 没给 ⇒ 演示模式（不建文件、UI 打「演示」标）。在 `opts` 被搬进 App 之前取出来。
+    // ⚠️ ㉜：这一枚**只此一件事实** = 没给 `--db`。它既是 `dry_run` 的起点、也永不与后者合并
+    //（`dry_run` 后来还会并进免费档锁盘 = "结果不保存"，是另一件事）。
+    let demo = opts.db.is_none();
+    let dry_run = demo;
     // 豁免开关没配 `--db` = 一条永远不会点亮的作用域（演示态本来就放行，未拥有的概念在内存库里
     // 不存在）。**不报错、也不静默**：静默就是 `--cell` 那个假开关的形状，而它当时只打印了一句
     // 就继续写产物 —— 区别在于这里没有产物可写，唯一能做的就是把这句话说清。
-    if opts.allow_unowned_accessories && dry_run {
+    if opts.allow_unowned_accessories && demo {
         eprintln!(
             "ui: --allow-unowned-accessories 没起作用也不需要 ⇒ 无 --db = 演示态，库存恒空、一律放行（屏上右端那个「演示」标就是这件事的记号）"
         );
     }
     // 本体那条豁免的兄弟行（拍板④ = 两条开关分开，所以**两句分开**）。屏上记号这一档**没有**：
     // 收藏册没有属于"本体"的那一页可以打标，而"当前是哪只"就是宠物自己那几个像素。
-    if opts.allow_unowned_pets && dry_run {
+    if opts.allow_unowned_pets && demo {
         eprintln!(
             "ui: --allow-unowned-pets 没起作用也不需要 ⇒ 无 --db = 演示态，库存恒空、一律放行（本体侧不打屏上记号，见 --help）"
         );
@@ -675,6 +688,7 @@ pub fn run(opts: Options) -> Result<(), String> {
         drag: false,
         grab_offset: Vec2::ZERO,
         dry_run,
+        demo,
         ui: settings,
         gacha: None,
         ui_error: None,
@@ -1307,8 +1321,14 @@ struct MenuState {
     /// §4 的省电契约明写"事件驱动，禁止定时轮询"，而 60 Hz 一条 `SELECT` 正是轮询。
     /// 代价是菜单开着时外部（CLI）的变动不会立刻反映 —— v1 没有 IPC，接受。
     balance: i64,
-    /// 从 `App` 抄来的演示标（每进程恒定，不进 `content_sig` 也精确）
+    /// 从 `App` 抄来的「结果不会写进存档」标（每进程恒定，不进 `content_sig` 也精确）。
+    /// 喂 `card::Ctx::unsaved`。
     dry_run: bool,
+    /// 从 `App` 抄来的「没给 `--db`」标，喂 `card::Ctx::demo`（头格那枚「演示」）。
+    ///
+    /// ⚠️ 与上面那枚**不是同一个数**：免费档锁盘时 `dry_run` 为真而 `demo` 为假 ⇒ 屏上只有
+    /// 「不保存」而没有「演示」。抄的时候不许合并（`App::demo` 的文档写了为什么）。
+    demo: bool,
     /// 从 `App.ui.motion` 抄来的动画强度档（同 `dry_run`：每进程恒定 ⇒ 不作为字段进签名，
     /// 但要**传给** `content_sig` 去算"此刻画的是哪一帧"；`step`/`draw` 每格也都要读它，
     /// 否则 `--motion` 就是个只打印不生效的假开关）。
@@ -1423,6 +1443,7 @@ impl MenuState {
             return false;
         }
         let dry_run = self.dry_run;
+        let demo = self.demo;
         let balance = self.balance;
         let motion = self.motion;
         let lang = self.lang;
@@ -1455,7 +1476,8 @@ impl MenuState {
             &self.anim,
             card::Ctx {
                 balance,
-                dry_run,
+                demo,
+                unsaved: dry_run,
                 error,
                 scale,
                 motion,
@@ -1519,7 +1541,9 @@ impl MenuState {
 /// - **`balance`**：余额**只留在菜单 footer 那一行**。同一张桌面上同一个数印两处 = 两个
 ///   事实源，而"事件驱动、不轮询"那条纪律下这两处刷新的时刻还不一样（菜单在开菜单/抽卡后，
 ///   面板在开面板/换 tab 后）⇒ 会出现"面板上的余额是旧的"这种读起来像 bug 的东西。
-/// - **`dry_run` / `motion`**：`dry_run` 是演示标，面板上不印它。**`motion` 有意不是字段**：
+/// - **`demo` / `dry_run` / `motion`**：两枚标**都不印在面板上**（㉜ 起它们是两件事：`demo` =
+///   没给 `--db` ⇒ 菜单头格「演示」；`dry_run` = 结果不写盘 ⇒ 结果卡 footer 左格「不保存」；
+///   面板既不是这两枚的落点，也不该变成第三处。**`motion` 有意不是字段**：
 ///   `panel::settings_rows` 已经把 `motion.code()` 烘进行文案里，而**行文案进签名** ⇒ 再存
 ///   一份平行字段就是"字段存在、签名不读它、画师也不读它"那一族漂移源（`69fd158` 的形状）。
 struct PanelState {
@@ -1763,6 +1787,8 @@ impl App {
         // 而那正是"屏上读不出这轮是豁免态"的假门禁形状。
         let dress_mark = self.dress_exempt();
         let dry_run = self.dry_run;
+        // 两枚标各抄各的（`demo` 永不并入 `dry_run`，理由见 `App::demo`）
+        let demo = self.demo;
         let motion = self.ui.motion;
         let lang = self.ui.lang;
 
@@ -1818,6 +1844,7 @@ impl App {
             anim: MenuAnim::Menu,
             balance,
             dry_run,
+            demo,
             motion,
             lang,
             dress_mark,
@@ -4770,7 +4797,11 @@ mod tests {
             "抽取只加碎片（v1 免费软通货，D2），余额倒退说明扣了不该扣的钱"
         );
         // 演示标**不在这些行里**（它由 `card.rs` 的标题行徽标承担）：这里钉住的是
-        // "内存库这条路确实一个字节都没写盘"，像素侧的证据在 `dryrun_stamp_changes_the_header_pixels`。
+        // "内存库这条路确实一个字节都没写盘"，像素侧的证据在
+        // `card::tests::demo_stamp_changes_the_header_pixels`。
+        // ㉜ 同族一句：**「不保存」标也不在这些行里**（它在 `paint_footer` 的左格），所以这条
+        // 断言不认得那枚新字 —— 它的证人是
+        // `card::tests::unsaved_stamp_changes_the_result_card_pixels`。
         assert!(
             !lines.iter().any(|l| l.contains("DRYRUN")),
             "演示标跑进结果行了 ⇒ 卡片上会有两处，而只有一处是签收过的"
@@ -5338,6 +5369,9 @@ mod tests {
     /// ㉙ D17：`self.dry_run =` 在本文件恰一处 = `ensure_gacha` 的 Ok 臂合并行。
     /// 判定在 `petstore::licenses`、翻点在 `overlay_report::Gacha::connect` ⇒ 客户端两处都
     /// 不许摸：第二个赋值点 = "免费版谁说了算"多了个可撒谎源；把判定函数抄进客户端 = 第二翻点。
+    /// ㉜ 加一条同族反向闸 = **`self.demo =` 全文件 0 次**：`demo` 只在构造时写一次
+    /// （`opts.db.is_none()`），此后谁都不许改它。它一旦能被翻，「演示」标就和「不保存」标
+    /// 共用一个事实源了 —— 那正是本批要修掉的那句谎。
     #[test]
     fn the_dry_run_flip_lives_only_in_ensure_gacha() {
         let src = include_str!("app.rs");
@@ -5349,6 +5383,11 @@ mod tests {
             code.matches("self.dry_run =").count(),
             1,
             "dry_run 旗出现第二个赋值点 ⇒ 翻转形状变了（正解只有一行 |= 合并）"
+        );
+        assert_eq!(
+            code.matches("self.demo =").count(),
+            0,
+            "demo 旗在运行期被写了 ⇒ 两枚标又并回一个事实源（正解 = 只在 `App` 构造里写一次）"
         );
         assert_eq!(
             code.matches("pull_persist_locked").count(),
@@ -6295,6 +6334,8 @@ mod tests {
                 .any(|l| l.contains("DRYRUN") || l.contains(Lang::En.t(Key::DryRun))),
             "真落库不许打演示标（否则用户不知道哪次真的写进了存档）"
         );
+        // ㉜：这一条查的是**文字行**，而「不保存」标是 footer 左格的画出来的东西 ⇒ 它既不是
+        // 这条的宾语、也不该被塞进这些行里。两枚标各自的像素证人在 `card.rs`。
         // 换一条连接重开：只有磁盘上真有东西，才认得这 10 条、链才验得过
         let reopened = Store::open(&path).expect("重开存档");
         let catalog = Catalog::default_v1().unwrap();

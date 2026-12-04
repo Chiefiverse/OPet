@@ -1393,6 +1393,9 @@ mod tests {
         );
         // 演示标**不在这些行里**（它由 `card.rs` 的标题行徽标承担）：这里钉住的是"内存库这条路
         // 确实一个字节都没写盘"。
+        // ㉜ 同族一句：**「不保存」标也不在这些行里**（它在 `paint_footer` 的左格），所以这条
+        // 断言不认得那枚新字 —— 它的证人在 `card.rs` 的
+        // `unsaved_stamp_changes_the_result_card_pixels`。
         assert!(
             !lines.iter().any(|l| l.contains("DRYRUN")),
             "演示标跑进结果行了 ⇒ 卡片上会有两处，而只有一处是签收过的"
@@ -1523,6 +1526,9 @@ mod tests {
     /// ㉙ D17 win32 侧同族测（现场事实 #16：win32 的 App 宿主构造不起来 ⇒ 这一族的判卷
     /// 就是源形状 + 交叉 check）。needle 不带左括号 = 批1 教训（`app_code` 砍 `mod tests`
     /// 之前，注释同张纸被数进去 ⇒ 本文件与 app.rs 的注释都不许出现这两个 needle）。
+    /// ㉜ 加同族反向闸 = **`self.demo =` 这一侧 0 次**：`demo` 只在构造时写一次，运行期谁都不
+    /// 许改；它一旦能被翻，「演示」标就和「不保存」标共用一个事实源 = 本批修掉的那句谎。
+    /// 两家同形（Wayland 母本那条测里同一条断言）。
     #[test]
     fn the_dry_run_flip_lives_only_in_ensure_gacha() {
         let code = app_code();
@@ -1530,6 +1536,11 @@ mod tests {
             code.matches("self.dry_run =").count(),
             1,
             "dry_run 旗出现第二个赋值点 ⇒ 免费版谁说了算多了个可撒谎源"
+        );
+        assert_eq!(
+            code.matches("self.demo =").count(),
+            0,
+            "demo 旗在运行期被写了 ⇒ 两枚标又并回一个事实源（正解 = 只在 `App` 构造里写一次）"
         );
         assert_eq!(
             code.matches("pull_persist_locked").count(),

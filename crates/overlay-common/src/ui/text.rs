@@ -100,8 +100,8 @@ pub const TIERS: [i32; 3] = [LOGICAL_PX, 24, 32];
 ///
 /// 口径：**必须容得下"一个档位 × 清单里全部码位"**，因为一次会话只用一档
 /// （`pick_output()` 取一台显示器，scale 进程内恒定）。实测 `one_tier_of_every_glyph_fits_the_arena`
-/// （2026-11-26 重裁后 = 432 码位）：16 px = 41,067 B、24 px = 88,622 B、32 px = **150,463 B**
-/// （最坏 = 这一档的 91.8%，**装得下，余 13,377 B**）。
+/// （2026-12-04 ㉜ 重裁后 = 440 码位）：16 px = 41,970 B、24 px = 90,657 B、32 px = **153,907 B**
+/// （最坏 = 这一档的 93.9%，**装得下，余 9,933 B** ≈ 汉字档 24 个字）。
 /// 上一次逐个量过的读数是 2026-11-01（301 码位）：16 px = 27,205 B、24 px = 58,836 B、
 /// 32 px = 99,485 B。
 /// 这条线一路收紧的历史：≈24 KiB（2026-10-26 首批四 locale）→ ≈6.2 KiB（2026-10-29 分页 +46）
@@ -590,7 +590,7 @@ mod tests {
         );
         assert_eq!(
             FONT_BYTES.len(),
-            69_084,
+            69_820,
             "入库产物的大小变了 ⇒ 连同 tests/font_assets.rs 的摘要一起改了吗"
         );
     }
@@ -848,10 +848,10 @@ mod tests {
     #[test]
     fn every_locale_fits_the_card() {
         use crate::l10n::{
-            Key, header_shards, lang_row, line_balance, line_error, line_item, line_more,
-            line_pulled, line_shards, line_tiers,
+            Key, footer_mark, header_shards, lang_row, line_balance, line_error, line_item,
+            line_more, line_pulled, line_shards, line_tiers,
         };
-        use crate::menu::{CARD_W, MenuPage, PAD};
+        use crate::menu::{CARD_W, FOOTER_GAP, MenuPage, PAD, fit_to, line_budget_px, line_width};
         use petcore::gacha::Rarity;
 
         let budget_logical = CARD_W - 2 * PAD;
@@ -887,6 +887,9 @@ mod tests {
                     line_more(l, 10),
                     // 错误行的正文会被 `fit` 截（同一行还有语言行），前缀必须自己站得住。
                     line_error(l, ""),
+                    // ㉜ 的「不保存」标（footer 左格）。它**也**会被 `fit_to` 截 ⇒ 单列一条
+                    // 只为看它自己多宽；真正的判据在下面 `left` 那一段（左格实际预算）。
+                    footer_mark(l, true),
                 ];
                 // 分页后每页各有三行 + 一个页名标题 ⇒ 逐页逐行都单独量一次。
                 // （页码 ` n/N` 全 ASCII，宽度上只是三个字符的成本，不用单列。）
@@ -917,6 +920,25 @@ mod tests {
                     ),
                     format!("{} {}", line_shards(l, 999_999), line_balance(l, 9_999_999)),
                 ];
+                // ⚠️ ㉜：**footer 左格的实际预算比整行窄得多**（它和右段共用同一条带），
+                // 而「不保存」标正是画在左格里。上面那些行比的是整行预算，用它量左格 = 一把
+                // 量不到的尺 ⇒ 这里**照抄 `card::paint_footer` 的减法**，逐档、逐右段量一次，
+                // 判据 = `fit_to` 出来必须**还是原串**（被截 = 屏上会出现「不保…」那种话）。
+                let mark = footer_mark(l, true);
+                let gap = (FOOTER_GAP as f32 * scale).round() as i32;
+                for right in [lang_row(l), line_balance(l, 9_999_999)] {
+                    let left = (line_budget_px(scale) - line_width(&right, scale) - gap).max(0);
+                    let got = fit_to(&mark, left, scale);
+                    report.push(format!(
+                        "       左格 {l:?} @{scale}×：标 {} px / 预算 {left} px（右段「{right}」）",
+                        line_width(&mark, scale)
+                    ));
+                    assert_eq!(
+                        got, mark,
+                        "{l:?} @{scale}×：「不保存」标在 footer 左格里放不下（预算 {left} px，\
+                         右段「{right}」）⇒ 换更短的说法，别把它截成省略号"
+                    );
+                }
                 let mut local = (0i32, String::new());
                 for s in solo.iter().chain(joined.iter()) {
                     let w = measure(s, px);

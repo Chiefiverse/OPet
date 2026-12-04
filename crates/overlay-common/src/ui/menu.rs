@@ -747,7 +747,7 @@ pub fn after_pull(best: Rarity, lines: Vec<String>, motion: Motion) -> MenuAnim 
 /// 条件，不能拿来当省电闸门的判据。真正的闸门是 [`content_sig`]，它混的是画面量。
 ///
 /// `motion` 是**每进程恒定**的量（CLI/配置文件在启动时一次定死，运行中没有 UI 入口能改它，
-/// 与 `dry_run` 同族）⇒ 它不作为字段进 `content_sig`（但**要传进去**算出"此刻画的是哪一帧"，
+/// 与两枚标 `demo`/`dry_run` 同族）⇒ 它不作为字段进 `content_sig`（但**要传进去**算出"此刻画的是哪一帧"，
 /// 见那里的注释），也**必须**进 `advance`：各档的 burst/dwell 边界由它决定，少了这个参数
 /// `off` 档就只是"不白闪"而扩散期照走。
 pub fn advance(anim: &MenuAnim, motion: Motion) -> MenuAnim {
@@ -834,7 +834,8 @@ pub fn white_flash(anim: &MenuAnim, motion: Motion) -> bool {
 /// **读代码的人能不能一眼看出这两条不属于动画量**，所以固定这个位置，并由
 /// `switching_lang_bumps_sig_once_then_is_stable` 与
 /// `a_page_switch_bumps_the_signature_exactly_once_and_a_dwell_never_does` 钉住。
-/// ⚠️ **`motion` 是推导动画量的输入，而不是被混进签名的字段**：它和 `dry_run` 同族 ——
+/// ⚠️ **`motion` 是推导动画量的输入，而不是被混进签名的字段**：它和两枚标（`demo` = 没给
+/// `--db`、`dry_run` = 结果不写盘；㉜ 拆成两件事）同族 ——
 /// 启动时一次定死，运行中没有任何 UI 入口能改它 ⇒ "同一份输入给同一个签名"不会因为少了
 /// 它而失真。但本轮它**必须传进来**：白闪布尔量与扩散半径都由 `anim_spec(rarity, motion)`
 /// 决定，不传就算不出"画面上此刻是什么"。对照 `lang`/`page`：两者**能**在运行中被点着换 ⇒
@@ -2478,6 +2479,10 @@ mod tests {
 
     /// 结果卡逐条文案：词序各随其文（绝不"英文词序 + 本地词表"拼接）、一行一条、
     /// **演示标不占结果卡的行**（它在标题行，`l10n::header_shards`）。
+    /// ㉜ 同族：**「不保存」标也不占行** —— 它在 `paint_footer` 的左格，与错误行同格且让位给它
+    /// （证人 = `card::tests::{unsaved_stamp_changes_the_result_card_pixels,
+    /// error_line_outranks_the_unsaved_mark, no_mark_when_the_pull_is_persisted}`）。
+    /// 下面那句 `contains("演示")` 因此继续成立，而它**不构成「不保存」的证人**（两枚标不是一件事）。
     /// ⚠️ 旧的 `lines.iter().all(is_ascii)` 删了：现在默认中文，那条断言会把交付本身当 bug。
     /// 取而代之的是"每个上都屏的字都在字体里"（`text::missing`），同 §4.2 门禁 ①②③ 那一族。
     #[test]

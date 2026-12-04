@@ -284,7 +284,14 @@ mod win {
         anim: MenuAnim,
         /// 开菜单那一刻读的余额（D14 的事件驱动口径：余额不是每 tick 查库）。
         balance: i64,
+        /// 从 `App` 抄来的「结果不会写进存档」标（每进程恒定，不进 `content_sig` 也精确）。
+        /// 喂 `card::Ctx::unsaved`。
         dry_run: bool,
+        /// 从 `App` 抄来的「没给 `--db`」标，喂 `card::Ctx::demo`（头格那枚「演示」）。
+        ///
+        /// ⚠️ 与上面那枚**不是同一个数**：免费档锁盘时 `dry_run` 为真而 `demo` 为假 ⇒ 屏上只有
+        /// 「不保存」而没有「演示」。抄的时候不许合并（Wayland 母本同一条，㉜）。
+        demo: bool,
         motion: Motion,
         lang: Lang,
         /// **开发态豁免**记号（帽子页标题那个 `*`）。M5e 起它的右值就是 [`App::dress_exempt`]
@@ -309,11 +316,15 @@ mod win {
     impl MenuState {
         /// 建状态。**固定从盲盒页起**（照 Wayland：「右键就想要抽卡」），不记住上一次翻到哪 ——
         /// 真记住就成了一个既不进签名也不进持久化的运行中漂移源。
+        /// ⚠️ 八枚参数 = clippy 上限 7，这里点名放行而不是"把两枚标合成一枚"：㉜ 拆开的正是
+        /// `dry_run`（不写盘）与 `demo`（没给 `--db`）两件事，并为省一个参数而并回去 = 把那句谎留下。
+        #[allow(clippy::too_many_arguments)]
         fn new(
             at_logical: (i32, i32),
             scale: f32,
             balance: i64,
             dry_run: bool,
+            demo: bool,
             motion: Motion,
             lang: Lang,
             dress_mark: bool,
@@ -329,6 +340,7 @@ mod win {
                 anim: MenuAnim::Menu,
                 balance,
                 dry_run,
+                demo,
                 motion,
                 lang,
                 dress_mark,
@@ -400,7 +412,8 @@ mod win {
                 &self.anim,
                 card::Ctx {
                     balance: self.balance,
-                    dry_run: self.dry_run,
+                    demo: self.demo,
+                    unsaved: self.dry_run,
                     error,
                     scale: self.scale,
                     motion: self.motion,
@@ -665,8 +678,18 @@ mod win {
         /// （`baked_lines_keep_the_language_they_were_pulled_in` 同族）。换档走
         /// [`App::apply_lang`]，它一次改齐三处（生效值、菜单副本、面板重算）。
         ui: settings::Settings,
-        /// 演示态 = 无 `--db`（Wayland 同型：内存库 + 卡片右下角 DRYRUN 水印的判据）。
+        /// **这一轮抽卡结果不会写进存档** = 没给 `--db` **或** 免费档锁盘（㉙ 的翻转并进这里）。
+        /// 它同时是五处写抑制唯一吃的条件 ⇒ 合并语义不许拆散，否则锁盘那一档会重新写盘。
+        /// 屏上措辞 = footer 左格的「不保存」标（`Key::Unsaved`）。
+        /// （Wayland 母本同一条字段，㉜。）
         dry_run: bool,
+        /// **没给 `--db`** 这一件事，仅此一件（开发/演示态）。
+        ///
+        /// ⚠️ ㉜ 起它是 `dry_run` 的**子集**且**永不合并**：那个合并值一度直接喂 `card::Ctx`
+        /// 的「演示」标 ⇒ 免费档 + 真 `--db` 那一档屏上打出「演示」= 宣称「你没带 `--db`」，
+        /// 事实是「带了、但不许写」。自本批起这枚只在构造时写一次，`dress.rs` 那条形状测钉住
+        /// 「运行期对它的赋值 = 这一侧 0 次」。
+        demo: bool,
 
         // ── 换装（M5e）──
         /// 启动扫盘交出来的那张表（**元数据，一像素未解**；下标 = [`App::picked`] 的口径）。
@@ -1020,9 +1043,11 @@ mod win {
                 (i32::MIN, i32::MIN)
             };
 
-            // 演示态在**参数落定的这一刻**判一次（Wayland 同型：不给 `--db` 就是 DRYRUN），
-            // 之后所有读取者（卡片水印、M5e 的换装过滤）都问这一个布尔，不在各自分支重算。
-            let dry_run = opts.db.is_none();
+            // 演示态在**参数落定的这一刻**判一次（Wayland 同型），之后所有读取者都问布尔，
+            // 不在各自分支重算。㉜ 起这里判的是**两件事**：`demo` = 没给 `--db`（屏上「演示」
+            // 标只读它），`dry_run` 从它起步、后面还被免费档锁并进过（屏上「不保存」标读合并值）。
+            let demo = opts.db.is_none();
+            let dry_run = demo;
 
             let audio_dir = opts.manifest.as_ref().map(|m| {
                 std::path::Path::new(m)
@@ -1067,6 +1092,7 @@ mod win {
                     ui_error: None,
                     ui,
                     dry_run,
+                    demo,
                     candidates,
                     bodies,
                     worn: None,
@@ -1534,6 +1560,7 @@ mod win {
                 self.scale,
                 balance,
                 self.dry_run,
+                self.demo,
                 self.ui.motion,
                 self.ui.lang,
                 self.dress_exempt(),

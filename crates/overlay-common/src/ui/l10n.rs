@@ -190,6 +190,10 @@ pub enum Key {
     Balance,
     /// 内存库（没给 `--db`）的徽标
     DryRun,
+    /// 「这一轮抽卡结果不会写进存档」的徽标。与 `DryRun` 是**两件事**：`DryRun` 只说
+    /// "没带 `--db`"（开发态），这一枚说的是"结果不落盘"（= 没带 `--db` **或** 免费档锁盘）。
+    /// ㉜ 之前两者被压成同一个字段，于是免费档 + 真 `--db` 那一档屏上打出「演示」= 谎。
+    Unsaved,
     /// 扩散期中央牌上的字
     Burst,
     /// 错误行的前缀（正文来自 `petstore` 的 `Display`，本轮不翻译 ⇒ §7-R9）
@@ -197,7 +201,7 @@ pub enum Key {
 }
 
 impl Key {
-    pub const ALL: [Self; 34] = [
+    pub const ALL: [Self; 35] = [
         Self::PageGacha,
         Self::PageAction,
         Self::PageMisc,
@@ -230,6 +234,7 @@ impl Key {
         Self::Shards,
         Self::Balance,
         Self::DryRun,
+        Self::Unsaved,
         Self::Burst,
         Self::ErrorPrefix,
     ];
@@ -426,6 +431,13 @@ fn translations(k: Key, l: Lang) -> &'static str {
         (Key::DryRun, Lang::Ja) => "デモ",
         (Key::DryRun, Lang::Ko) => "데모",
 
+        // 用户 2026-12-04 拍板「新造一句『不落盘』人话」，明确不许复用「演示」。四语都取
+        // 最短的一口：footer 左格要与错误行共用同一格预算，en 在 16 px 档只剩几 px 余量。
+        (Key::Unsaved, Lang::Zh) => "不保存",
+        (Key::Unsaved, Lang::En) => "UNSAVED",
+        (Key::Unsaved, Lang::Ja) => "未保存",
+        (Key::Unsaved, Lang::Ko) => "미저장",
+
         (Key::Burst, Lang::Zh) => "开箱中…",
         (Key::Burst, Lang::En) => "Opening…",
         (Key::Burst, Lang::Ja) => "開封中…",
@@ -524,6 +536,16 @@ pub fn header_shards(l: Lang, balance: i64, dry_run: bool) -> String {
         format!("{head} {}", l.t(Key::DryRun))
     } else {
         head
+    }
+}
+
+/// footer 左格的「结果不落盘」标。`false` ⇒ **空串**（照 `card.rs` 那条「没错就不画」的既有
+/// 规则：空串不是"画一个空东西"，是那一格留给别人）。
+pub fn footer_mark(l: Lang, unsaved: bool) -> String {
+    if unsaved {
+        l.t(Key::Unsaved).to_string()
+    } else {
+        String::new()
     }
 }
 

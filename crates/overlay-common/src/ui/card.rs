@@ -461,10 +461,22 @@ fn clip_to_plate(canvas: &mut [u8], bw: i32, bh: i32, stride: usize, radius: i32
 #[derive(Clone, Copy)]
 pub struct Ctx<'a> {
     pub balance: i64,
-    pub dry_run: bool,
+    /// **「没给 `--db`」这一件事**（开发/演示态），仅此一件。
+    ///
+    /// ⚠️ ㉜ 之前这枚字段叫 `dry_run`，喂的是 `App::dry_run` = `db.is_none() || 免费档锁盘`
+    /// 那个**合并值** ⇒ 免费档 + 真 `--db` 那一档屏上打出「演示」，宣称"你没带 `--db`"，
+    /// 而事实是"带了、但不许写"。两件不同的事压成一个事实源 = 一句谎。自本批起：
+    /// `demo` 只说 `--db` 缺失，"结果不会保存"另有一枚（[`Ctx::unsaved`]）。
+    pub demo: bool,
+    /// **「这一轮抽卡结果不会写进存档」**= 没给 `--db` **或** 免费档锁盘（= 旧的合并语义）。
+    /// 画在 footer 左格，措辞来自 `Key::Unsaved`。
+    ///
+    /// 与 `demo` 同族 = **每进程恒定** ⇒ 不进 `menu::content_sig`；但**必须被下游读到**
+    /// （`paint_footer`），否则又是一枚"写进字段而屏上没有"的假门禁。
+    pub unsaved: bool,
     pub error: &'a str,
     pub scale: f32,
-    /// 动画强度档。**每进程恒定**（同 `dry_run`）⇒ 它本身**不作为字段**进 `menu::content_sig`，
+    /// 动画强度档。**每进程恒定**（同 `demo`）⇒ 它本身**不作为字段**进 `menu::content_sig`，
     /// 但**要传进去**：burst 半径与白闪都由它定，签名得靠它算出"此刻画的是哪一帧"。不传给
     /// 签名的话，画 burst 与白闪时也没人看它，`--motion reduce/off` 就成了"读出来打印一行"
     /// 的假功能。
@@ -484,8 +496,8 @@ pub struct Ctx<'a> {
     /// **开发态豁免**进行中（`--allow-unowned-accessories` 配真 `--db`）⇒ 帽子页标题带尾随
     /// 一个 ASCII `*` 并染成警示色。
     ///
-    /// 与 `dry_run` 同族 = **每进程恒定**（两个启动参数的函数）⇒ 不进 `content_sig`；但和
-    /// `dry_run` 一样**必须被下游读到**，否则这条记号就是"写进字段而屏上没有"的假门禁。
+    /// 与 `demo` 同族 = **每进程恒定**（两个启动参数的函数）⇒ 不进 `content_sig`；但和
+    /// `demo` 一样**必须被下游读到**，否则这条记号就是"写进字段而屏上没有"的假门禁。
     /// 演示态不点亮它 —— 那一档右端已有「演示」标，同一件事不给两个记号。
     pub unowned_exempt: bool,
 }
@@ -500,8 +512,8 @@ pub struct Ctx<'a> {
 /// 于是"卡片上沿没有线、左右下有线"这种不对称只有出图过眼才看得见。第 5 步同理由：burst
 /// 的扩散块和 SSR 的过白都是整卡方块填充，不统一清一次就会让那几个相位变成方卡片。
 ///
-/// `dry_run` 与 `motion` 都**不作为字段进** `menu::content_sig`：两者都是每进程恒定的量（不给
-/// `--db` 就是内存库；`--motion` 没有运行中的 UI 入口能改），所以签名相等时不可能出现
+/// `demo`/`unsaved` 与 `motion` 都**不作为字段进** `menu::content_sig`：三者都是每进程恒定的量（不给
+/// `--db` 就是内存库；免费档锁只在启动时判一次；`--motion` 没有运行中的 UI 入口能改），所以签名相等时不可能出现
 /// "一次是演示另一次是真档"或"一次闪另一次不闪" ⇒ 漏了它们不会让静止判定错过像素变化。
 /// （`motion` 仍然要**当参数传进**签名 —— 它不区分"哪两次签名该不同"，但它决定
 /// `burst_radius`/`white_flash` 算出来的那一帧是什么。这两件事差别见 `menu::content_sig` 的头。）
@@ -571,13 +583,13 @@ fn paint_menu(canvas: &mut [u8], stride: usize, ctx: Ctx) {
     let scale = ctx.scale;
     let head = menu::header().as_rect();
     // 标题在左、余额在右：两头都贴同一张矩形的边，中间的空隙随内容自然变。
-    let right = l10n::header_shards(ctx.lang, ctx.balance, ctx.dry_run);
+    let right = l10n::header_shards(ctx.lang, ctx.balance, ctx.demo);
     draw_in(
         canvas,
         stride,
         head,
         scale,
-        if ctx.dry_run { WARN } else { FG_DIM },
+        if ctx.demo { WARN } else { FG_DIM },
         &right,
         Align::Right,
     );
@@ -638,7 +650,12 @@ fn row_accent(canvas: &mut [u8], stride: usize, row: RectI, scale: f32) {
     fill(canvas, stride, x, y, w, h, bgra(ACCENT));
 }
 
-/// 底部那一行（`FOOTER_Y..FOOTER_Y+FOOTER_H`）：左＝错误行，右＝**随相位变**的东西。
+/// 底部那一行（`FOOTER_Y..FOOTER_Y+FOOTER_H`）：左＝**错误行，没出错时空出来给「不保存」标**，
+/// 右＝**随相位变**的东西。
+///
+/// 左格只有一个租户，所以优先级是定死的：**错误行赢**。㉜ 那条「结果不会写进存档」的标
+/// （[`l10n::footer_mark`]）只在**没出错**时画 —— 同一格里"失败了"比"没保存"更要紧，
+/// 而两行字挤在同一格会让两边都读不出（右段的挤法见下面预算那句）。
 ///
 /// 静止档右边是语言行（可点 ⇒ 显示"下一次点下去会变成什么"），burst/reveal 档右边是余额行
 /// —— 语言行在这两档**点不到**（[`MenuAnim::is_busy`] 挡住点击），把点不到的东西画上去
@@ -676,6 +693,14 @@ fn paint_footer(canvas: &mut [u8], stride: usize, anim: &MenuAnim, ctx: Ctx) {
             &err,
             Align::Left,
         );
+    } else {
+        // 没出错 ⇒ 这一格归「不保存」标。措辞唯一出口 = [`l10n::footer_mark`]，渲染层
+        // 一个字面量都不写（同标题行那枚徽标的理由：绕过了就是"会渲染的 ⊆ 清单"三条字体
+        // 门禁管不到的字）。`unsaved == false` 时它返回空串 ⇒ 正常存档卡一个像素都不多。
+        let mark = menu::fit_to(&l10n::footer_mark(ctx.lang, ctx.unsaved), budget, scale);
+        if !mark.is_empty() {
+            draw_in_plated(canvas, stride, f.as_rect(), scale, WARN, &mark, Align::Left);
+        }
     }
     draw_in_plated(
         canvas,
@@ -946,15 +971,70 @@ mod tests {
         ) -> Self {
             // 默认页 = 盲盒页：分页之前的全部像素断言画的都是那一页（右键落点也是它），
             // 所以"这一轮没改掉已签收的观感"这条判据继续从这里取。要看别的页走 [`Shot::on_page`]。
+            // `dry` = **没给 `--db`** 那一档 ⇒ 两枚标同时点亮（内存库确实也不保存），
+            // 与生产一致。要单独测"锁盘但带 `--db`"（只有 `unsaved`）走 [`Shot::on_page`]。
             Self::on_page(
                 anim,
                 Ctx {
                     balance,
-                    dry_run: dry,
+                    demo: dry,
+                    unsaved: dry,
                     error: err,
                     scale,
                     motion,
                     lang,
+                    page: MenuPage::Gacha,
+                    unowned_exempt: false,
+                },
+            )
+        }
+
+        /// ㉜ 新增的唯一出图口：**两枚标各给各的**。`paint_at` 那一族把 `dry` 同时喂给两者
+        /// （生产里「没给 `--db`」两件事都成立），而那正是本批要拆开的形状 —— 免费档锁盘 +
+        /// 真 `--db` 那一档必须画得出"只有 `unsaved`、没有 `demo`"。
+        fn marks(
+            scale: f32,
+            anim: &MenuAnim,
+            balance: i64,
+            demo: bool,
+            unsaved: bool,
+            lang: Lang,
+        ) -> Self {
+            Self::on_page(
+                anim,
+                Ctx {
+                    balance,
+                    demo,
+                    unsaved,
+                    error: "",
+                    scale,
+                    motion: Motion::Full,
+                    lang,
+                    page: MenuPage::Gacha,
+                    unowned_exempt: false,
+                },
+            )
+        }
+
+        /// 同一张卡，只是换错误行内容（`marks` 的错误位是空的，优先级那条测要填它）。
+        fn marks_err(
+            scale: f32,
+            anim: &MenuAnim,
+            balance: i64,
+            demo: bool,
+            unsaved: bool,
+            err: &str,
+        ) -> Self {
+            Self::on_page(
+                anim,
+                Ctx {
+                    balance,
+                    demo,
+                    unsaved,
+                    error: err,
+                    scale,
+                    motion: Motion::Full,
+                    lang: Lang::Zh,
                     page: MenuPage::Gacha,
                     unowned_exempt: false,
                 },
@@ -1387,7 +1467,8 @@ mod tests {
                         &MenuAnim::Menu,
                         Ctx {
                             balance: 1200,
-                            dry_run: false,
+                            demo: false,
+                            unsaved: false,
                             error: "",
                             scale,
                             motion: Motion::Full,
@@ -1467,18 +1548,124 @@ mod tests {
     }
 
     #[test]
-    fn dryrun_stamp_changes_the_header_pixels() {
-        // `content_sig` 不含 dry_run（每进程恒定），所以单独钉住"演示标真的画得出来"：
+    fn demo_stamp_changes_the_header_pixels() {
+        // `content_sig` 不含 `demo`/`unsaved`（每进程恒定），所以单独钉住"演示标真的画得出来"：
         // 内存库和真档如果长得一样，用户会把演示当成落库。
+        // ⚠️ 这里 `dry = true` 让**两枚标一起亮**（没给 `--db` ⇒ 确实也不保存，与生产同形）；
+        //   "只有 `unsaved` 而没有演示标"那一档由 `demo_stamp_is_not_the_unsaved_stamp` 单独钉。
         let real = Shot::at(1.5, &MenuAnim::Menu, 1200, false, "");
         let demo = Shot::at(1.5, &MenuAnim::Menu, 1200, true, "");
         assert_ne!(real.canvas, demo.canvas, "DRYRUN 标必须看得见");
         assert!(demo.has_ink((PAD, PAD, CARD_W - 2 * PAD, 10)));
     }
 
+    /// ㉜ 的**说谎绊线**：「演示」只说"没给 `--db`"，「不保存」只说"结果不会写进存档"。
+    /// 免费档锁盘 + 真 `--db` 那一档 = `demo=false, unsaved=true` ⇒ **标题带必须逐像素不变**
+    /// （屏上不许再出现「演示」），而 footer 左格必须变。
+    ///
+    /// 为什么两头都要查：只查 footer = 测"新标画出来了"，测不出旧标还说谎；只查标题带 = 另一
+    /// 个方向。逐 locale 查 = en 那枚 `"DEMO"` 与 `"UNSAVED"` 宽度差得远，中文过了不代表英文没破版。
+    #[test]
+    fn demo_stamp_is_not_the_unsaved_stamp() {
+        for &lang in &Lang::ALL {
+            let plain = Shot::marks(1.5, &MenuAnim::Menu, 1200, false, false, lang);
+            let locked = Shot::marks(1.5, &MenuAnim::Menu, 1200, false, true, lang);
+            let demo = Shot::marks(1.5, &MenuAnim::Menu, 1200, true, true, lang);
+            let head = menu::header().as_rect();
+            let hr = (head.x, head.y, head.w, head.h);
+            assert_eq!(
+                plain.pixels(hr).collect::<Vec<_>>(),
+                locked.pixels(hr).collect::<Vec<_>>(),
+                "{lang:?}：只有锁盘（没给 `--db` = false）也改了标题带 ⇒ 「演示」标还在吃那个合并值"
+            );
+            let foot = menu::footer().as_rect();
+            let fr = (foot.x, foot.y, foot.w, foot.h);
+            assert_ne!(
+                plain.pixels(fr).collect::<Vec<_>>(),
+                locked.pixels(fr).collect::<Vec<_>>(),
+                "{lang:?}：锁盘档的 footer 没变 ⇒ 「不保存」根本没画上"
+            );
+            // 两枚标各管一件事 ⇒ 演示档是**两处都变**，不是"换了个说法"
+            assert_ne!(
+                plain.pixels(hr).collect::<Vec<_>>(),
+                demo.pixels(hr).collect::<Vec<_>>(),
+                "{lang:?}：演示档的标题带没变 ⇒ 头标丢了"
+            );
+        }
+    }
+
+    /// **结果卡上也得有这句话**：`Reveal` 相位（抽取已经发生、正停在那张卡上）才是"这次不会
+    /// 保存"最该被看见的一刻，而它走的是同一张 `paint_footer`。断言形状 = 差异**只在** footer 带里。
+    #[test]
+    fn unsaved_stamp_changes_the_result_card_pixels() {
+        let anim = MenuAnim::Reveal {
+            elapsed: 8,
+            lines: vec!["SR".to_string(), "A".to_string()],
+            best: Rarity::SR,
+        };
+        let saved = Shot::marks(1.5, &anim, 1200, false, false, Lang::Zh);
+        let locked = Shot::marks(1.5, &anim, 1200, false, true, Lang::Zh);
+        assert_ne!(
+            saved.canvas, locked.canvas,
+            "「不保存」标在结果卡上没画上 = 字段写了而屏上没有（假门禁）"
+        );
+        let f = menu::footer().as_rect();
+        let band = (f.x, f.y, f.w, f.h);
+        let inside = saved
+            .pixels(band)
+            .zip(locked.pixels(band))
+            .filter(|(a, b)| a != b)
+            .count();
+        let whole = saved
+            .pixels((0, 0, CARD_W, CARD_H))
+            .zip(locked.pixels((0, 0, CARD_W, CARD_H)))
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(inside > 0, "footer 带里一格都没变 ⇒ 那行字没画在带内");
+        assert_eq!(
+            inside, whole,
+            "新标的像素漏出 footer 带（{whole} ≠ {inside}）⇒ 它挤到了档位色带或明细行"
+        );
+    }
+
+    /// 左格只有一个租户 ⇒ **错误行赢**：出错那一刻"失败了"比"没保存"更要紧，而两行字叠在同一格
+    /// 会让**两边都读不出**。判据 = 带错误与不带标的那两张图**逐字节相同**。
+    #[test]
+    fn error_line_outranks_the_unsaved_mark() {
+        for &scale in &[1.0f32, 1.5, 2.0] {
+            let with = Shot::marks_err(scale, &MenuAnim::Menu, 0, false, true, "DB LOCKED");
+            let without = Shot::marks_err(scale, &MenuAnim::Menu, 0, false, false, "DB LOCKED");
+            assert_eq!(
+                with.canvas, without.canvas,
+                "scale {scale}：错误行旁边又叠了一枚标 ⇒ 同一格里两行字互相压"
+            );
+            let f = menu::footer().as_rect();
+            assert!(
+                with.blends_toward((f.x, f.y, f.w / 2, f.h), BG, ERR_FG) > 20,
+                "scale {scale}：让位让过了头 ⇒ 错误行本身没画出来"
+            );
+        }
+    }
+
+    /// **存得进去就不许有标**。这条是 `no_error_never_prints_the_failure_prefix` 的姊妹：
+    /// 一个管"没错时不画红字"，一个管"会落库时不画黄标"。反了就是把付费用户的名片涂脏。
+    #[test]
+    fn no_mark_when_the_pull_is_persisted() {
+        for &scale in &[1.0f32, 1.5, 2.0] {
+            for &lang in &Lang::ALL {
+                let s = Shot::marks(scale, &MenuAnim::Menu, 1200, false, false, lang);
+                let f = menu::footer().as_rect();
+                assert!(
+                    !s.has_ink((f.x, f.y, f.w / 2, f.h)),
+                    "{lang:?}/{scale}×：结果会写进存档，却在 footer 左格画了东西"
+                );
+            }
+        }
+    }
+
     /// P2 那个豁免标的**像素**读数：开着必须看得见，而它只许出现在帽子页，且只许动标题带。
     ///
-    /// 为什么这条不能拿"文本层测了 `header_text_marked`"顶掉：`unowned_exempt` 与 `dry_run`
+    /// 为什么这条不能拿"文本层测了 `header_text_marked`"顶掉：`unowned_exempt` 与 `demo`
     /// 同族 = **不进 `content_sig`**（每进程恒定）⇒ 签名看不见它，"画面到底读没读到"是另一件事。
     /// 本项目为这件事付过两次账：一次是"签名变了而画师不读"（`69fd158`），一次是反过来的
     /// "字段写了而屏上没有"。这一条同时把第二种与"染色漏出标题带"钉住。
@@ -1490,7 +1677,8 @@ mod tests {
                 &MenuAnim::Menu,
                 Ctx {
                     balance: 1200,
-                    dry_run: false,
+                    demo: false,
+                    unsaved: false,
                     error: "",
                     scale: SCALE,
                     motion: Motion::Full,
@@ -1862,23 +2050,39 @@ mod tests {
         assert!(long.silhouette_ok());
     }
 
-    /// **没有错误 ⇒ footer 左半必须一个像素都不动**（连"抽取失败："这个空前缀都不许出现）。
+    /// **没有错误也没标 ⇒ footer 左半必须一个像素都不动**（连"抽取失败："这个空前缀都不许出现）。
     /// 这条是出图过眼抓到的：`line_error(lang, "")` 只剩前缀，每张正常卡左下角挂一行红字，
     /// 而上面那条 `error_line_is_drawn_and_truncated_not_dropped` 只断言"有错误时 footer 有墨"
     /// ⇒ 它抓不到"没错误时也有墨"。判据①的教科书案例。
+    ///
+    /// ⚠️ **㉜ 订正了判据形状**（不是放宽）：footer 左格自此还住着另一枚标 —— 「不保存」
+    /// （`WARN` 色）。于是"带标的卡左半没墨"不再是可成立的断言。零墨那一档因此**挪到不带标的
+    /// 卡上查**（① 比原断言同样强：真把空前缀画回来，那张卡左半立刻有墨）；带标那一档改查
+    /// "标真的有墨"（② = 新标没被这条测试顺手放宽掉）。第一版在这里写的是"带标卡不许有错误色
+    /// 像素"，实测红 —— `WARN` 的抗锯齿边缘比 `BG` 更靠近 `ERR_FG` ⇒ 那是条测颜色的假门禁，
+    /// 不是判据。
     #[test]
     fn no_error_never_prints_the_failure_prefix() {
         for &scale in &[1.0f32, 1.5, 2.0] {
             for &lang in &Lang::ALL {
-                let clean = Shot::at_lang(scale, &MenuAnim::Menu, 0, true, "", Motion::Full, lang);
                 let f = menu::footer();
+                let left = (f.x, f.y, f.w / 2, f.h);
+                // ① 干净卡（既不演示也不锁盘）：左半一个像素都不许有 ⇒ 空前缀当场红。
+                let clean = Shot::marks(scale, &MenuAnim::Menu, 0, false, false, lang);
                 assert!(
-                    !clean.has_ink((f.x, f.y, f.w / 2, f.h)),
-                    "{lang:?}/{scale}×：没有错误却在 footer 左半画了东西（空前缀）"
+                    !clean.has_ink(left),
+                    "{lang:?}/{scale}×：没有错误也没标，却在 footer 左半画了东西（空前缀）"
                 );
+                // ② 带「不保存」标的卡：那一格**必须**有墨（① 的镜像，防"标被顺手画没了"）。
+                let marked = Shot::marks(scale, &MenuAnim::Menu, 0, false, true, lang);
+                assert!(
+                    marked.has_ink(left),
+                    "{lang:?}/{scale}×：锁盘档的 footer 左半是空的 ⇒ 新标没画上"
+                );
+                // ③ 真出错：错误行画得出来（查错误色而不是"有墨"，理由见函数头）。
                 let bad = Shot::at_lang(scale, &MenuAnim::Menu, 0, true, "x", Motion::Full, lang);
                 assert!(
-                    bad.has_ink((f.x, f.y, f.w / 2, f.h)),
+                    bad.blends_toward(left, BG, ERR_FG) > 20,
                     "{lang:?}/{scale}×：真出错了左半却没画 ⇒ 卡片不会报告失败"
                 );
             }
@@ -1930,7 +2134,8 @@ mod tests {
         let mut tiny = vec![0u8; 4];
         let ctx = Ctx {
             balance: 7,
-            dry_run: true,
+            demo: true,
+            unsaved: true,
             error: "E",
             scale: 1.0,
             motion: Motion::Full,
@@ -2189,7 +2394,8 @@ mod tests {
                 f.anim,
                 Ctx {
                     balance: f.balance,
-                    dry_run: f.dry,
+                    demo: f.dry,
+                    unsaved: f.dry,
                     error: f.err,
                     scale: f.scale,
                     motion: f.motion,
@@ -2248,7 +2454,9 @@ mod tests {
                         // 像坏了"与"帽子页标题正常"只有过眼才分得出来（像素门禁只报"这里变了"）。
                         // 挂在同一个 `page` 循环里而不是另开一段矩阵 ⇒ 四 locale × 两 scale 自动跟上。
                         // ⚠️ `dry: false` 是**必须的**，不是随手：豁免态只在给了 `--db` 时才可能点亮
-                        // （[`App::dress_exempt`] 里那个 `!dry_run`），所以"带 `*` 又带「演示」标"
+                        // （[`App::dress_exempt`] 里那个 `!dry_run`；㉜ 起 `App::dry_run` = `demo || 免费档锁`
+                        // ⇒ 锁盘那一档同样不点亮，而它的 footer 有「不保存」标 = 两枚标各有自己的事实），
+                        // 所以"带 `*` 又带「演示」标"
                         // 是屏上永远不会出现的组合 ⇒ 出那样一张图就是过眼对象和被测对象不是同一张图
                         // （本函数头③那条老账的另一种形状）。代价：这张与上面那张差两个维度，
                         // 它回答的是"星号看不看得见"，不是"改了什么"。
