@@ -19,8 +19,8 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use overlay_common::audio::{
-    AudioTally, NO_AUDIO_FACE_LINE, PingReport, SoundMap, Witness, audio_report_line,
-    ping_candidates,
+    AudioTally, NO_AUDIO_FACE_LINE, PING_LISTEN_WINDOW, PingReport, SoundMap, Witness,
+    audio_report_line, ping_candidates,
 };
 use petcore::behavior::Transition;
 
@@ -161,10 +161,15 @@ impl AudioPlayer {
         }
     }
 
-    /// `--audio-ping`：走**与跳舞同一条 [`submit`]** 投一段真文件，回数试了几段、投了几段。
+    /// `--audio-ping`：走**与跳舞同一条 [`submit`]** 投一段真文件，**等满 [`PING_LISTEN_WINDOW`]**
+    /// （两家同一个窗，㉛），回数试了几段、投了几段。
     ///
     /// "同一条路"是这条开关唯一的存在理由：另开一条投递支路 ⇒ ping 绿而跳舞红时读不出。
     /// 候选序也在共用层（两家问同一段文件）。
+    ///
+    /// `pulled` 这一格本家给 `None` 而不是 `Some(0)`：样本是**播放器子进程**从文件里拉的，
+    /// 我们这一侧没有任何缝能数到它。`None` = "这一家结构上数不到"，与"数到 0 = 投了没人取"
+    /// 必须长两个样子 —— 否则这条旗自己就变成一个新的静默事实源。
     pub fn ping(&self) -> PingReport {
         if self.volume == 0 {
             // 投照投（要证的正是播放器进程起不起来），但**同句说出交出去的是 0 音量**：
@@ -175,7 +180,12 @@ impl AudioPlayer {
         }
         let attempted = ping_candidates(&self.map);
         let played = attempted.iter().filter(|name| self.submit(name)).count() as u64;
-        PingReport { attempted, played }
+        std::thread::sleep(PING_LISTEN_WINDOW);
+        PingReport {
+            attempted,
+            played,
+            pulled: None,
+        }
     }
 
     /// 投递的**唯一入口**（`play_for_tick` 与 `ping` 共用）。三档计数与三档证人都在这里，

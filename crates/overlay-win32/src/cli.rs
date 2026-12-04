@@ -124,14 +124,20 @@ OPTIONS:
                        Default = empty (no extra overlay routing → old behavior).
   --audio-ping         Open the audio output device, hand ONE real file from the
                        manifest's own sounds.json to the mixer (the dance track first),
-                       print what happened and exit. No window is ever created.
+                       wait 4 s so the clip actually plays, then print what happened and
+                       exit. No window is ever created.
                        It goes through the SAME submit path the tick loop uses, so it
                        answers 'can this machine hear us at all' with the very code that
                        plays a dance — a second playback route would make a green ping
                        compatible with a silent dance, which is the bug this reports on.
-                       NOT a verdict on audibility: the judge is a human ear, this line
-                       only says whether the bytes were handed off (and to which device,
-                       with which stream config). Needs --manifest, because that
+                       The line prints two numbers: how many files were handed off, and
+                       how many SAMPLES the mixer pulled in that window. 'handed off but
+                       zero pulled' is a real failure mode (rodio takes the source out of
+                       the mixer when a fresh decoder reports a zero-length span) and
+                       without the second number it looks identical to success.
+                       NOT a verdict on audibility: the judge is a human ear; this line
+                       says which device, which stream config, and whether anyone read.
+                       Needs --manifest, because that
                        manifest's directory is where the files live.
                        Exit 0 = a file was handed off, 1 = the audio surface could not be
                        built or nothing was handed off, 2 = bad arguments.

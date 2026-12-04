@@ -208,6 +208,13 @@ pub struct AudioTally {
     pub decisions: u64,
     /// 真投出去的文件数（win32 = `mixer().add()`；wayland = `spawn()` 成功）。
     pub played: u64,
+    /// **被下游取走的样本数**（㉛）。单位与前几档不同（样本不是文件），所以它**不进**
+    /// 上面那两式恒等，单列在最后。三档读法：
+    /// · `Some(n>0)` = 混音器/播放器真的在拉这条流；
+    /// · `Some(0)` 而 `played>0` = **投了但没人取**（2026-12-04 那枚 rodio `Take{0}` 病的形状）；
+    /// · `None` = 这一家结构上数不到（wayland 交给子进程，样本由 `paplay` 自己拉走）。
+    /// 「数不到」必须与「读到 0」长成两个样子，否则收工行自己就是第二个静默闸。
+    pub pulled: Option<u64>,
     /// 因音量为 0 被吞掉的调用（静默是**行为**，这一档给它名字）。
     pub swallowed_volume0: u64,
     /// 输入非空、但尺子返回空集（这一格没配音效 = 现物的常态，也必须有名 ——
@@ -222,13 +229,19 @@ pub struct AudioTally {
 impl AudioTally {
     /// 收工报表那一行的**唯一措辞出口**（`summary.rs` 与两家 `report()` 都从这里拿；
     /// 别处再手写一遍 = 两个事实源，同一族：`Verdict::gate_name()`）。
-    /// 顺序 = 账的流向：进（taps）→ 决策（decisions）→ 出（played）→ 三档吞掉的原因。
+    /// 顺序 = 账的流向：进（taps）→ 决策（decisions）→ 出（played）→ 被取走（pulled）→
+    /// 三档吞掉的原因。`pulled=?` 那一格是"这一家结构上数不到"，不是"数到 0"。
     pub fn line(&self) -> String {
+        let pulled = match self.pulled {
+            Some(n) => n.to_string(),
+            None => "?".to_string(),
+        };
         format!(
-            "taps={} decisions={} played={} volume0={} unnamed={} file_fail={} submit_fail={}",
+            "taps={} decisions={} played={} pulled={} volume0={} unnamed={} file_fail={} submit_fail={}",
             self.taps,
             self.decisions,
             self.played,
+            pulled,
             self.swallowed_volume0,
             self.nothing_named,
             self.file_fail,
@@ -246,6 +259,16 @@ impl AudioTally {
     pub fn speaks(&self) -> bool {
         self.played > 0
     }
+
+    /// **「投了，但一个样本都没被取走」** = ㉛ 那枚病的名字。
+    ///
+    /// 为什么要有这一格：2026-12-02 与 12-04 两轮真机都是「四闸全绿、`played` 非零、屏上就是
+    /// 没声」——因为在 `submit()` 与"出声"之间还有一整段（谁把样本从源里拉走）从来没人数过。
+    /// `pulled` 把那一段变成读数，`submitted_but_unconsumed()` 给它一个名字。
+    /// `None`（数不到那一臂）**一律判 false**：数不到不是"确认没被取走"，不许伪装成病名。
+    pub fn submitted_but_unconsumed(&self) -> bool {
+        self.played > 0 && self.pulled == Some(0)
+    }
 }
 
 /// 收工报表里 `audio:` 那一行的**唯一措辞出口**（两家共用，㉚）。
@@ -256,7 +279,7 @@ impl AudioTally {
 /// 后面那半句读法是刻意带上的：只有数没有"怎么读"，下一轮还是会被问"投了没响算哪一档"。
 pub fn audio_report_line(via: &str, tally: &AudioTally) -> String {
     format!(
-        "audio: 出口 = {via}；{}｜投了没响看 played/submit_fail，没投看 decisions/unnamed",
+        "audio: 出口 = {via}；{}｜投了没响看 played/submit_fail，投了没人取看 pulled（? = 这一家数不到），没投看 decisions/unnamed",
         tally.line()
     )
 }
@@ -266,32 +289,49 @@ pub fn audio_report_line(via: &str, tally: &AudioTally) -> String {
 pub const NO_AUDIO_FACE_LINE: &str = "audio: 无音频面（sounds.json 或开设备那两闸在启动时已\
      逐条点名）⇒ 无声是事实，不是这一行没数；本进程整轮不会有音效";
 
+/// `--audio-ping` 投完之后**留给耳朵的那扇窗**（两家同一个数，㉛）。
+///
+/// 为什么必须有：㉚ 交付时 ping 是「投完就返回 ⇒ 调用方立刻退进程」。进程一退，混音器与
+/// 子进程一起没 ⇒ 这条旗**结构上不可能让人听见**，而它唯一要回答的问题就是"这台机器响不响"。
+/// 4 s 的取法 = 在册十段真乐都是 7.000 s，半程足够分辨"响 / 不响 / 只响一下"；
+/// 窗口开更长只是让人多等，不增加任何读数。
+pub const PING_LISTEN_WINDOW: std::time::Duration = std::time::Duration::from_millis(4000);
+
 /// `--audio-ping` 的返回：**试过**哪几段，与**投出去**几段。
 ///
 /// 两个数都要在场：「一个候选都没有」与「投了但听不见」是两种病，合成一个数就分不开
 /// —— 而分不开正是 2026-12-02 那一轮的病（四闸全绿 = 一个数说了三件事）。
+/// ㉛ 起第三个数也在场：`pulled` = 那扇窗里**被下游取走的样本数**（`None` = 这一家数不到，
+/// 与"数到 0"是两个不同的答案）。有了它，「ping 绿而听不见」第一次分成两档。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PingReport {
     /// 试过的裸文件名（按候选序）。
     pub attempted: Vec<String>,
     /// 真投出去几段（win32 = 入混音器；wayland = 播放器进程起来）。
     pub played: u64,
+    /// 投递窗里被取走的样本数（`None` = 子进程那家结构上数不到）。
+    pub pulled: Option<u64>,
 }
 
 impl PingReport {
     /// 措辞的**唯一出口**（同 [`AudioTally::line`]）。`via` = 这一家的投递通道：
     /// win32 给设备身份，wayland 给播放器程序名。⚠️ 这一行**不是判据** ——
-    /// 它只证明"交出去了"，响不响由人耳判（D5 同族：Wine 与脚本都判不了耳朵）。
+    /// 它只证明"交出去了、有人在拉"，响不响由人耳判（D5 同族：Wine 与脚本都判不了耳朵）。
     pub fn line(&self, via: &str) -> String {
         let names = if self.attempted.is_empty() {
             "无候选".to_string()
         } else {
             self.attempted.join(",")
         };
+        let pulled = match self.pulled {
+            Some(n) => n.to_string(),
+            None => "?".to_string(),
+        };
         format!(
-            "audio-ping: 已投递 {} 段／试了 {} 段 [{names}]／通道 {via}",
+            "audio-ping: 已投递 {} 段／试了 {} 段／等 {:?}／取走 {pulled} 样本 [{names}]／通道 {via}",
             self.played,
             self.attempted.len(),
+            PING_LISTEN_WINDOW,
         )
     }
 }
@@ -665,6 +705,7 @@ mod tests {
             taps: 20,
             decisions: 12,
             played: 3,
+            pulled: Some(302_400),
             swallowed_volume0: 4,
             nothing_named: 4,
             file_fail: 5,
@@ -672,7 +713,11 @@ mod tests {
         };
         assert_eq!(
             t.line(),
-            "taps=20 decisions=12 played=3 volume0=4 unnamed=4 file_fail=5 submit_fail=4"
+            "taps=20 decisions=12 played=3 pulled=302400 volume0=4 unnamed=4 file_fail=5 submit_fail=4"
+        );
+        assert!(
+            AudioTally::default().line().contains("pulled=?"),
+            "缺省的 `pulled` 是 `None`（数不到那一臂），那一格必须打 `?` 而不是 `0`"
         );
         assert!(
             AudioTally::default().line().starts_with("taps=0"),
@@ -694,6 +739,7 @@ mod tests {
             taps: 10,
             decisions: 6,
             played: 2,
+            pulled: Some(141_744),
             swallowed_volume0: 1,
             nothing_named: 3,
             file_fail: 2,
@@ -719,23 +765,73 @@ mod tests {
         );
     }
 
-    /// ping 那一行必须**同时**带"试了几段"与"投了几段"：只回一个数，「没候选」与
-    /// 「投了没响」就又是同一格（本批要拆开的正是它）。措辞也是唯一出口。
+    /// ping 那一行必须**同时**带"试了几段""投了几段""窗内被取走几个样本"：只回一个数，
+    /// 「没候选」「投了没响」「投了没人取」就又是同一格（本批要拆开的正是它）。措辞也是唯一出口。
+    /// ⚠️ 这一行自己也得防一种漂移：`pulled = None` 打 `?` 而**不许**打 `0` —— wayland 那家
+    /// 结构上数不到，写成 0 就等于对人说"这台机器一个样本都没被取走"。
     #[test]
     fn the_ping_line_names_both_the_try_and_the_hit() {
         let hit = PingReport {
             attempted: vec!["dance_music.ogg".into(), "sfx_jump.ogg".into()],
             played: 2,
+            pulled: Some(353_742),
         };
         assert_eq!(
             hit.line("Speakers (Realtek) @48000/2"),
-            "audio-ping: 已投递 2 段／试了 2 段 [dance_music.ogg,sfx_jump.ogg]／通道 Speakers (Realtek) @48000/2"
+            "audio-ping: 已投递 2 段／试了 2 段／等 4s／取走 353742 样本 [dance_music.ogg,sfx_jump.ogg]／通道 Speakers (Realtek) @48000/2"
         );
         let empty = PingReport::default();
         assert_eq!(
             empty.line("paplay"),
-            "audio-ping: 已投递 0 段／试了 0 段 [无候选]／通道 paplay"
+            "audio-ping: 已投递 0 段／试了 0 段／等 4s／取走 ? 样本 [无候选]／通道 paplay"
         );
+    }
+
+    /// ㉛ 那枚病名必须在账本里数得出来（**投了而一个样本都没被取走**），且三种"数不到"的形态
+    /// 不许混成一格：`pulled = None`（子进程那家）≠ `Some(0)`（本轮抓到的静默投递）≠
+    /// `played = 0`（根本没投）。四格真值表 + 一条"pulled 不进恒等式"：它是**样本**不是**文件**，
+    /// 塞进 `decisions = played + …` 那式会把账本自己弄成假的。
+    #[test]
+    fn submitted_but_unconsumed_is_a_distinct_tier() {
+        let silent_submit = AudioTally {
+            taps: 8,
+            decisions: 2,
+            played: 2,
+            pulled: Some(0),
+            ..Default::default()
+        };
+        assert!(
+            silent_submit.submitted_but_unconsumed(),
+            "投了而零样本被取走 = 本轮的病名，必须数得出来"
+        );
+        let flowing = AudioTally {
+            pulled: Some(353_742),
+            ..silent_submit
+        };
+        assert!(
+            !flowing.submitted_but_unconsumed(),
+            "有样本被取走还报病 ⇒ 这一格以后没人信"
+        );
+        // 数不到那一臂（wayland 的 paplay 自取）不许冒充病名。
+        let unmeasurable = AudioTally {
+            pulled: None,
+            ..silent_submit
+        };
+        assert!(!unmeasurable.submitted_but_unconsumed());
+        // 根本没投出去 = 另一档，不是这一档。
+        let no_submit = AudioTally {
+            played: 0,
+            file_fail: 2,
+            decisions: 2,
+            pulled: Some(0),
+            taps: 8,
+            ..Default::default()
+        };
+        assert!(!no_submit.submitted_but_unconsumed());
+        // pulled 不进恒等式：同一份账多一格样本数，账照旧平。
+        assert!(silent_submit.balances() && flowing.balances());
+        assert!(flowing.line().contains("pulled=353742"));
+        assert!(unmeasurable.line().contains("pulled=?"));
     }
 
     /// 候选序上提到共用层（㉚）：两家的 ping 必须问**同一段文件**，否则"这家绿那家红"读不出
@@ -792,6 +888,7 @@ mod tests {
             taps: 20,
             decisions: 12,
             played: 3,
+            pulled: Some(302_400),
             swallowed_volume0: 4,
             nothing_named: 4,
             file_fail: 5,
@@ -801,10 +898,15 @@ mod tests {
         assert!(line.starts_with("audio: 出口 = Speakers"), "{line}");
         assert!(line.contains(&t.line()), "账本那半句被改写过: {line}");
         assert!(line.contains("投了没响看 played/submit_fail"), "{line}");
+        assert!(
+            line.contains("投了没人取看 pulled"),
+            "㉛ 那一档的读法没了 ⇒ 日志里 pulled=0 又变成没人认得的一格: {line}"
+        );
         assert_eq!(
             audio_report_line("paplay", &AudioTally::default()),
-            "audio: 出口 = paplay；taps=0 decisions=0 played=0 volume0=0 unnamed=0 \
-             file_fail=0 submit_fail=0｜投了没响看 played/submit_fail，没投看 decisions/unnamed"
+            "audio: 出口 = paplay；taps=0 decisions=0 played=0 pulled=? volume0=0 unnamed=0 \
+             file_fail=0 submit_fail=0｜投了没响看 played/submit_fail，投了没人取看 pulled\
+             （? = 这一家数不到），没投看 decisions/unnamed"
         );
         // 缺面那一臂：必须点名"两闸"与"无声是事实"，否则它与"这格没数"同形。
         assert!(NO_AUDIO_FACE_LINE.starts_with("audio: 无音频面"));

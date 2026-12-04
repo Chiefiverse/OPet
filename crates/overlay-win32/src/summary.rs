@@ -152,7 +152,8 @@ pub struct Run<'a> {
 }
 
 /// `audio:` 那一行的两个输入。措辞**不在这里**（唯一出口 = 共用层
-/// [`overlay_common::audio::audio_report_line`]），本结构只带"开到哪台设备"与那七档数。
+/// [`overlay_common::audio::audio_report_line`]），本结构只带"开到哪台设备"与那八档数
+/// （㉛ 起多一格 `pulled` = 混音器真取走了多少样本）。
 #[derive(Clone, Copy, Debug)]
 pub struct Audio<'a> {
     pub device: &'a str,
@@ -708,6 +709,7 @@ mod tests {
             taps: 20,
             decisions: 12,
             played: 3,
+            pulled: Some(302_400),
             swallowed_volume0: 4,
             nothing_named: 4,
             file_fail: 5,
