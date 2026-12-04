@@ -50,7 +50,8 @@ M3 可用（headless，不碰显示服务器）：
   opet redeem --item ID [--db PATH]
       碎片商店自选 SSR（价 = 公示 ssr_redeem_cost）。不掷骰 ⇒ 不进抽取链
   opet starter --db FILE
-      开箱赠送 3 只 N 档本体 + 3 件对应配件（幂等；不掷骰 ⇒ 不进 gacha_pull，也不进审计链）。
+      开箱赠送免费档名单（3 只 N 档本体 + 每宠两件配件 = 6 件，名单见 packs/free_roster.txt）。
+      幂等；不掷骰 ⇒ 不进 gacha_pull，也不进审计链。
       --db 必填：这条路写库存，而写默认存档另有 --allow-default-archive 那道闸
   opet audit verify [--db PATH | --file FILE --seed S] [--expect-head HEX] [--banner ID] [--account NAME]
       链完整性 + 重放。带 --file 时**完全不吃数据库**：第三方只需导出文件 + seed + 公示参数

@@ -27,15 +27,27 @@ pub const AUDIT_LEN_KEY: &str = "audit_len";
 /// 允许在"路径由默认解析得出（= 用户真实存档）"时写库的显式开关。
 pub const ALLOW_DEFAULT_ENV: &str = "OPET_ALLOW_DEFAULT_ARCHIVE";
 
-/// 便携测试版的开箱赠送：3 只 N 档本体 + 3 件对应配件（每宠一件 `head` 槽，`fits` 逐件对上）。
-/// 顺序即打印顺序：常量表本来就确定，不像 [`PackGrant`] 那样需要排序。
-pub const STARTER_ITEMS: [(ItemKind, &str); 6] = [
+/// 免费档的开箱赠送 = **PAID-EDITION §3.4 那格点名的名单**（用户 2026-12-05 原话
+/// 「免费：兔子，熊，太空猫／配件每个对应 2 个」）：3 只 N 档本体 + 6 件配件 = 每宠两件、
+/// 槽位互不撞（rabbit `head`+`back`／bear `head`+`hand`／spacecat `head`+`hand`）。
+///
+/// 顺序即打印顺序：常量表本来就确定，不像 [`PackGrant`] 那样需要排序。⚠️ 前三件配件是
+/// 2026-11 便携测试版的旧六件，新增的三件**追加在尾部**而不是插进中间 —— 那样 `starter`
+/// 那三行日志与任何按顺序读的读数都不用重对。
+///
+/// 这份表与 `packs/free_roster.txt` 是**同一个决定的两份抄本** ⇒ 由
+/// `starter_items_and_the_free_roster_are_the_same_list` 钉成一张嘴（两抄本漂移 = 免费包
+/// 送的件与开局送的件不一样，而两边各自都绿）。
+pub const STARTER_ITEMS: [(ItemKind, &str); 9] = [
     (ItemKind::Pet, "rabbit"),
     (ItemKind::Pet, "bear"),
     (ItemKind::Pet, "spacecat"),
     (ItemKind::Accessory, "skicap"),
     (ItemKind::Accessory, "ballcap"),
     (ItemKind::Accessory, "dragonfly"),
+    (ItemKind::Accessory, "shield"),
+    (ItemKind::Accessory, "flag"),
+    (ItemKind::Accessory, "catflag"),
 ];
 
 #[derive(Debug)]
@@ -1053,15 +1065,15 @@ impl Store {
         self.shards(Currency::Shards)
     }
 
-    /// 开箱赠送 [`STARTER_ITEMS`]（便携测试版"启动即拥有 3 宠 3 配"）。
+    /// 开箱赠送 [`STARTER_ITEMS`]（免费档"启动即拥有 3 宠 6 配"）。
     ///
     /// 与 [`Self::grant_pack_items`] / [`Self::redeem_ssr`] 同族：不掷骰 ⇒ 不进 `gacha_pull`、
     /// 不进审计链（`verify_chain` 只遍历 pull 记录）。三条与装包路径**刻意不同**的地方：
     ///
     /// 1. **不查 `PackItemInGachaPool`**。那道门禁守的是"付费包卖**池内**内容"（§3.11.5），
-    ///    而赠送是确定性开局礼物、六件全在池里；`redeem_ssr` 已有发池内件的先例。
-    ///    ⚠️ 这六件自此是**在册红线**：`edition=free` 的开局礼物必须永远 `in_pool = true`，
-    ///    否则免费用户会"白拿一件抽不到的东西"（翻转日的点名表受它约束，判据 = §6.1.26 ㉚）。
+    ///    而赠送是确定性开局礼物、九件全在池里；`redeem_ssr` 已有发池内件的先例。
+    ///    ⚠️ 这九件自此是**在册红线**：`edition=free` 的开局礼物必须永远 `in_pool = true`，
+    ///    否则免费用户会"白拿一件抽不到的东西"（判据 = §6.1.26 ㉚；名单本身 = ㉝ 点名）。
     /// 2. **逐项校验目录**，缺件或 kind 不符 ⇒ 整笔回滚、库里一个字都不多。
     /// 3. **幂等**：已拥有就进 `already`，不 `count+1`、不发碎片、不插重复行
     ///    （`duplicates` 是碎片的来源账，从这条路 +1 就是刷碎片的机器，同装包第 1 条）。

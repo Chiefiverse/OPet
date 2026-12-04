@@ -1,26 +1,37 @@
-# packs/free_roster.txt — 免费档内容名单（**占位，拍板前不许当真**）
+# packs/free_roster.txt — 免费档内容名单（**已点名**，判据 = DESIGN §6.1.26 ㉝）
 #
-# ⚠️ 本文件是**数据不是决定**。哪 3 只本体、哪 6 件配件进免费档 = 用户尚未回答的卡点
-#    （PAID-EDITION §5 缺口 #2「分包点名表」）。㉚ 落的是**机制**：名单走这一份文件，
-#    `tools/free_pack.sh` 里没有一个 slug 写死 ⇒ 真拍板那天只改本文件的行，产线一字不动。
+# 名单拍板原文（用户 2026-12-05）= 「**免费：兔子，熊，太空猫／配件每个对应 2 个**」
+# 追加两条 = 「**全都留池（改动最小）**」／「**（起手配件）补到 6 件**」。
+# ⇒ 「每个对应 2 个」在 `assets/accessories/*/accessory.json` 的 `fits` 上只有**一种解**：
+#   rabbit → skicap(head) + shield(back)；bear → ballcap(head) + flag(hand)；
+#   spacecat → dragonfly(head) + catflag(hand)。槽位互不撞 ⇒ 一只本体两件同时穿得上。
 #
-# 行形制 = 每行 `<kind> <slug>`（两列，多余列与单列都会被脚本报「行形制不认」而退 1）：
+# 本文件与 `crates/petstore/src/db/store.rs` 的 `STARTER_ITEMS` 是**同一个决定的两份抄本**
+# （那份写库存、这份出包）⇒ 由测例 `starter_items_and_the_free_roster_are_the_same_list`
+# 钉成一张嘴。改名单必须同批改两处，只改一处的那一半会红。
+#
+# 行形制 = 每行 `<kind> <slug>`（两列，多余列与单列都会被 `tools/free_pack.sh` 报
+# 「行形制不认」而退 1）：
 #   pet  走裁剪（排除 frames/dance/ 整支与所有音频 ⇒ 重打 40 行 format-2 单张 + 形制闸）
 #   acc  原样搬运（配件本来就没舞没声 ⇒ 免费与付费同一份字节，名单只决定进不进包）
-# 全注释/空行 = 空名单 ⇒ 退 2 并点名（「成功产出 0 件」是永久绿的假门禁，先例 = pack_cmd.rs
-# 的 Empty = refuse 与 Unknown = refuse 那一对）。
+# 全注释/空行 = 空名单 ⇒ 退 2 并点名（「成功产出 0 件」是永久绿的假门禁）。
+#
+# ⚠️ 两条**没被这份文件表达**的口径，别把它当付费边界：
+#   1) **抽卡池仍是全量 30 件**（`CatalogItem.in_pool` 一枚都没翻）——付费件出池那条 ㉚ 路线
+#      已于 ㉝ 翻向：付费的独占性靠「初始盘所有权 + 抽卡落盘」两条，不靠抽不到。
+#   2) 收费**初始盘** = 这 3 本体 + 这 6 件，再加 bull/horse 两只与它们的
+#      cowboy_hat/lash/sun_hat/wing 四件 = **5 本体 / 10 配件**（D17 那两个数自此是含免费的
+#      总数，不是额外数）。那 6 件怎么落到用户手里 = 载体未拍板（PAID-EDITION §5 缺口表）。
 
-# 下面六件 = 在册红线那组「起手六件」（store.rs:32-39 的起手池，S1 注释钉着永久 in_pool）。
-# 拿它当 smoke 样本的理由 = 它不依赖任何还没拍的名单。⚠️ 它**不是**免费名单。
-pet bear
+# 免费本体（3 只，全 N 档）
 pet rabbit
+pet bear
 pet spacecat
-acc ballcap
-acc skicap
-acc dragonfly
 
-# 待拍板（逐条写明撞哪张卡点）：
-#   1) 免费本体从 3 只扩到几只、收费首发 5 只的点名  = 卡点①分包点名表
-#   2) 免费配件 6 件从在册 20 件里怎么取            = 同一个卡点
-#   3) 「不落盘」对用户的说法（字体账在文案批结）    = 卡点②精确语义
-#   渠道标记与池尺的读法 = DESIGN §6.1.26 ㉚（S1 池成员位 / S2 落标 / S3 license status）
+# 免费配件（6 件 = 每宠两件；N×2 / R×2 / SR×1 / SSR×1）
+acc skicap
+acc ballcap
+acc dragonfly
+acc shield
+acc flag
+acc catflag

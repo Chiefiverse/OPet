@@ -3,13 +3,32 @@
 D2：海外渠道首发 itch.io → Steam → MoR。本目录归商店页文案、截图清单、
 价格档位与 EULA 挂载方式；D17 已拍板付费形态 = **买断制完整版解锁**
 （初始 5 本体/10 配件，上限 10/20/10 舞蹈+音乐；免费版能抽不落盘、写在说明上）。
+⚠️ 那两个初始数是**含免费档的总数**（免费 3/6 + 收费 2/4），不是额外的数（㉝ 用户原话
+「免费的3个，加上牛，马，就是5个，对应的收费版初始盘……不就全了吗？」）。
 
 批2 的用户依赖卡点（判据 = DESIGN.md §9 D17 行 + PAID-EDITION v1.3）：
-- 分包点名表（哪 3 本体/6 配件免费、哪 5/10 首发收费、道具 9 件拆法）；
+- ~~分包点名表（哪 3 本体/6 配件免费、哪 5/10 首发收费、道具 9 件拆法）~~ **已答（㉝，2026-12-05）**：
+  名单见下面"Named roster"那格与 `packs/free_roster.txt`；剩余 15 件 = 抽卡落盘线，不再是点名欠项；
 - EULA 文本；
 - itch / MoR 账号本身。
 
 此 README 是占位：目录先进仓库、内容随批2 落。
+
+## Named roster / 已点名名单（㉝）
+
+拍板原文（用户 2026-12-05）= 「**免费：兔子，熊，太空猫／配件每个对应 2 个**」／
+「**全都留池（改动最小）**」／「**（起手配件）补到 6 件**」。
+
+| 档 | 本体 | 配件 |
+|---|---|---|
+| 免费（起手即拥有） | rabbit · bear · spacecat（全 N 档） | skicap(head) · shield(back) · ballcap(head) · flag(hand) · dragonfly(head) · catflag(hand) |
+| 收费初始盘（在免费之上） | + bull · horse | + cowboy_hat · lash · sun_hat · wing（**载体未拍板** = PAID-EDITION §5 第 13 行） |
+| 其余 | 走抽卡落盘（付费档才落盘） | 同左 |
+
+配件那六件不是挑出来的是**量出来的**：`fits` 字段下"每只免费本体恰好两件、同两件不撞槽"只有这一组解
+（由 `tools/free_roster.txt` 的名单自洽闸 + `starter_items_are_all_in_the_pool_and_the_hats_do_not_collide`
+两半各钉一处）。`STARTER_ITEMS`（写库存）与 `packs/free_roster.txt`（出包）是同一个决定的两份抄本，
+由测例 `starter_items_and_the_free_roster_are_the_same_list` 钉成一张嘴。
 
 ## Free-edition limits / 免费档边界
 
@@ -54,9 +73,13 @@ enforces, so nothing here needs a disclaimer.
 两枚标是**两件事**，这一点是 ㉜ 批修掉的：合并值一度让免费档 + 真存档的卡面写
 「演示」，而事实是「带了 `--db`、但不许写」。
 
-⚠️ **上线前必须落实地的两句**（上面那两段引文里唯一带产品事实的两行）：
-「3 bodies and 6 accessories / 3 只本体与 6 件配件」= D17 公示的**数字**，而**哪几件**
-仍未点名（`in_pool` 全员 `true` = 尺已就位、名单未落 = PAID-EDITION §5 缺口 9）。
-名单落地那天这两句才成为事实，点名之前**不许把这段贴进商店页**。
+⚠️ **那两句现在可以贴了**（㉝ 已点名，见上面"Named roster"格）：「3 bodies and 6 accessories /
+3 只本体与 6 件配件」自此是产物事实 = `tools/free_pack.sh` 首跑 `free.petpack` 里确实装着这 9 件
+（`packs/free_roster.txt` 与 `STARTER_ITEMS` 同名单，测例钉住）。
+
+⚠️ **但新添一条"不许写"**：**不许**写「付费内容不出现在免费抽卡里 / paid items never appear in
+the free gacha」—— ㉝ 拍板「全都留池」⇒ 免费档的抽卡演示**会**抽出付费件的卡面（那只是"没保存"的
+一次性演示）。分界线在**落盘权**不在**抽样**，所以商店页只能写"结果不保存"，不能写"抽不到"。
+判据与这条边界的原文 = PAID-EDITION §6 红线 3 的 ㉝ 第二读法。
 
 

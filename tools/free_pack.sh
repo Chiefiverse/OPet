@@ -6,8 +6,13 @@
 # 全程只写 scratch 与 packs/；**仓库的 assets/ 一个字节都不动**（下面那道边界闸钉着）。
 #
 # 名单形制 = 每行 `<kind> <slug>`，kind ∈ pet / acc，`#` 起注释。名单走**数据**不走代码：
-#   点名表（哪 3 本体 / 哪 6 配件）= 用户未答的卡点（PAID-EDITION §5 缺口 #2）⇒ 真拍板那天
-#   只换 packs/free_roster.txt 那几行，本脚本一字不动。
+#   点名表 = packs/free_roster.txt（㉝ 已点名：rabbit/bear/spacecat + 每宠两件配件）。
+#   本脚本里没有一枚 slug 写死 ⇒ 换名单只改那份文件，本脚本一字不动。
+#
+# ⚠️ **名单自洽闸**归本脚本而不是 cargo 测例：`fits` 住在 `assets/accessories/*/accessory.json`，
+#   而素材树走 D9 gitignore ⇒ 测例读不到它（能读的只有目录 JSON 里的 `slot`）。两半各守一处：
+#   测例 `starter_items_are_all_in_the_pool_and_the_hats_do_not_collide` 钉"九件全在池 + head=3"，
+#   本脚本下面那段钉"每件 fits 对上一只名单本体、每宠恰好两件、同两件不撞槽"（判据 §6.1.26 ㉝）。
 #
 # 为什么不给 pack.py 加 `--no-dance`（plan S6 明写不做）：
 #   舞蹈本来就是**纯追加轨**，需要 `frames/dance/` 目录与 `--dance-frames` **两半同时在场**
@@ -24,8 +29,8 @@ ROSTER="$REPO/packs/free_roster.txt"
 WORK="${OPET_FREE_WORK:-$HOME/.local/share/opet/scratch/free_pack}"
 FREE_PACK="free.petpack"
 PACK_ID="opet_free_starter"
-PACK_TITLE="免费档内容（机制演示，非拍板名单）"
-PACK_NOTES="㉚ S6 产线骨架：裁剪链与签名链跑通，名单 = packs/free_roster.txt 占位"
+PACK_TITLE="免费档内容（兔子 · 熊 · 太空猫 + 六件配件）"
+PACK_NOTES="㉝ 点名名单：3 只 N 档本体 + 每宠两件配件（fits 逐件对上），裁剪掉舞蹈与音频"
 SIGN=1
 
 while [ $# -gt 0 ]; do
@@ -34,7 +39,7 @@ while [ $# -gt 0 ]; do
     --work)      WORK="$2"; shift 2 ;;
     --pack)      FREE_PACK="$2"; shift 2 ;;
     --no-sign)   SIGN=0; shift ;;
-    -h|--help)   sed -n '1,26p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    -h|--help)   sed -n "1,24p" "${BASH_SOURCE[0]}"; exit 0 ;;
     *) echo "FREE_PACK 参数不认: $1（可用：--roster FILE / --work DIR / --pack NAME / --no-sign）" >&2; exit 2 ;;
   esac
 done
@@ -73,10 +78,38 @@ fi
 [ "$raw" -eq "${#ROWS[@]}" ] || fail "名单里有 $((raw - ${#ROWS[@]})) 行不是「<kind> <slug>」两列形制（$ROSTER）"
 
 echo "FREE_PACK roster=${ROSTER#$REPO/} items=${#ROWS[@]}"
-echo "FREE_PACK ⚠️ 名单是占位、这是机制演示，非拍板 —— 免费 3/6 的点名表 = 用户未答的卡点"
 echo "FREE_PACK work=${WORK#$HOME/} pack=${PACK_PATH#$REPO/} log=${LOG#$HOME/}"
 
 fail() { echo "FREE_PACK 退 1：$1" >&2; exit 1; }
+
+# 名单自洽闸（拍板「配件每个对应 2 个」在产物上的读法）：每件名单配件的 `fits` 必须命中
+# 一只名单本体、每只本体恰好两件、同两件槽位互不相同（撞槽 = 领了穿不上，而这在屏上
+# 只表现为"那件是死的"）。为什么立在这里而不是 cargo 测例：`fits` 住在 gitignore 的
+# assets/accessories/ 里（D9），测例读不到 ⇒ 这一半只能由吃得到素材树的产线量。
+python3 -c '
+import json, os, sys
+acc_src, pet_src = sys.argv[1], sys.argv[2]
+rows = [ln.split() for ln in sys.stdin.read().splitlines() if ln.strip()]
+pets = [s for k, s in rows if k == "pet"]
+accs = [s for k, s in rows if k == "acc"]
+assert pets and accs, "名单里 pet 或 acc 一支是空的 ⇒ 包会缺一整类"
+per = {p: [] for p in pets}
+for a in accs:
+    m = json.load(open(os.path.join(acc_src, a, "accessory.json")))
+    fits = m.get("fits") or []
+    hit = sorted(set(fits) & set(pets))
+    assert hit, "%s 的 fits=%r 里没有任何名单本体 ⇒ 送出去的配件没人穿得上" % (a, fits)
+    for p in hit:
+        per[p].append((a, m["slot"]))
+for p in sorted(per):
+    got = per[p]
+    assert len(got) == 2, "%s 命中 %d 件名单配件，拍板是「每个对应 2 个」: %r" % (p, len(got), got)
+    slots = [s for _, s in got]
+    assert len(set(slots)) == 2, "%s 那两件撞槽（同槽穿不上两件）: %r" % (p, got)
+    assert os.path.isdir(os.path.join(pet_src, p, "frames")), p
+    print("  pair %s: %s" % (p, " + ".join("%s(%s)" % (a, s) for a, s in got)))
+' "$ACC_SRC" "$PETS_SRC" <<< "$(printf '%s\n' "${ROWS[@]}")" \
+  || fail "名单不自洽（fits 没对上 / 每宠不是恰好两件 / 两件撞槽）⇒ 改名单前先读 §6.1.26 ㉝"
 
 rm -rf "$STAGE"
 mkdir -p "$STAGE/pets" "$STAGE/accessories"
@@ -189,4 +222,4 @@ else
   echo "FREE_PACK 未签（--no-sign 明写的，不是漏的）"
 fi
 
-echo "FREE_PACK 完成 pet=$npet acc=$nacc ⇒ ${PACK_PATH#$REPO/}（⚠️ 机制演示，非拍板名单）"
+echo "FREE_PACK 完成 pet=$npet acc=$nacc ⇒ ${PACK_PATH#$REPO/}（名单 = packs/free_roster.txt，㉝ 已点名）"

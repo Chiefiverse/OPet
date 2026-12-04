@@ -417,22 +417,23 @@ fn the_default_archive_refuses_writes_unless_explicitly_allowed() {
     assert!(err2.to_string().contains("绝对路径"), "{err2}");
 }
 
-// ---- starter 赠送（便携测试版的开箱礼物）----
+// ---- starter 赠送（免费档的开箱礼物 = ㉝ 点名的那份名单）----
 //
 // 这一族与 `redeem_ssr_is_deterministic_and_outside_the_chain` 同形：不掷骰 ⇒ 不进链。
-// 六件全在抽卡池里，所以**刻意**不查 `PackItemInGachaPool`（那道门禁只守付费包）。
+// 九件全在抽卡池里（名单拍板 = 「全都留池」），所以**刻意**不查 `PackItemInGachaPool`
+// （那道门禁只守付费包）。名单的第二份抄本在 `packs/free_roster.txt` ⇒ 同源闸见文件末尾。
 
 #[test]
 fn starter_is_idempotent_and_never_bumps_count_or_shards() {
     let (_d, mut s) = store(SEED);
     let cat = catalog();
     let first = s.grant_starter(&cat).unwrap();
-    assert_eq!(first.added.len(), 6, "首跑六件全新增: {first:?}");
+    assert_eq!(first.added.len(), 9, "首跑九件全新增: {first:?}");
     assert!(first.already.is_empty());
 
     let second = s.grant_starter(&cat).unwrap();
     assert!(second.added.is_empty(), "二跑一件都不该新增: {second:?}");
-    assert_eq!(second.already.len(), 6);
+    assert_eq!(second.already.len(), 9);
 
     for (_, id) in STARTER_ITEMS {
         assert_eq!(s.item_count(id).unwrap(), 1, "{id} 的 count 不许被赠送累加");
@@ -442,11 +443,11 @@ fn starter_is_idempotent_and_never_bumps_count_or_shards() {
         .conn()
         .query_row("SELECT COUNT(*) FROM inventory", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(rows, 6, "幂等靠主键，不许插重复行");
+    assert_eq!(rows, 9, "幂等靠主键，不许插重复行");
 }
 
 #[test]
-fn starter_grants_three_pets_and_three_accessories_all_marked_starter() {
+fn starter_grants_three_pets_and_six_accessories_all_marked_starter() {
     let (_d, mut s) = store(SEED);
     s.grant_starter(&catalog()).unwrap();
     let mut stmt = s
@@ -458,10 +459,10 @@ fn starter_grants_three_pets_and_three_accessories_all_marked_starter() {
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    assert_eq!(rows.len(), 6);
+    assert_eq!(rows.len(), 9);
     let pets = rows.iter().filter(|(k, _, _)| k == "pet").count();
     let accs = rows.iter().filter(|(k, _, _)| k == "accessory").count();
-    assert_eq!((pets, accs), (3, 3), "3 只本体 + 3 件配件: {rows:?}");
+    assert_eq!((pets, accs), (3, 6), "3 只本体 + 每宠两件配件: {rows:?}");
     for (_, id, from) in &rows {
         assert_eq!(from, "starter", "{id} 的来源要写清楚，不能混进 gacha");
     }
@@ -471,6 +472,112 @@ fn starter_grants_three_pets_and_three_accessories_all_marked_starter() {
             "{want} 没进库存: {rows:?}"
         );
     }
+}
+
+/// 名单有两份抄本：`STARTER_ITEMS`（开局赠送写进库存的那份）与
+/// `packs/free_roster.txt`（`tools/free_pack.sh` 拿来出免费包的那份）。
+/// 两份各自都绿而互不相同 = 「免费包里的件」与「免费用户手里拥有的件」不是同一批，
+/// 而这条漂移在屏上没有任何症状 ⇒ 同源钉（不是"两份都要改"的提醒，是让它红）。
+#[test]
+fn starter_items_and_the_free_roster_are_the_same_list() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace 根");
+    let path = root.join("packs/free_roster.txt");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        panic!(
+            "读不到 {} ⇒ 挪动文件或改名单落点时连同本门禁一起改",
+            path.display()
+        );
+    };
+    let mut roster: Vec<(ItemKind, String)> = Vec::new();
+    for (no, line) in text.lines().enumerate() {
+        let body = line.split('#').next().unwrap_or("").trim();
+        if body.is_empty() {
+            continue;
+        }
+        let mut cols = body.split_whitespace();
+        let (Some(kind), Some(id), None) = (cols.next(), cols.next(), cols.next()) else {
+            panic!("roster 第 {} 行不是「<kind> <slug>」两列: {body:?}", no + 1);
+        };
+        let kind = match kind {
+            "pet" => ItemKind::Pet,
+            "acc" => ItemKind::Accessory,
+            other => panic!("roster 第 {} 行 kind = {other:?}，只认 pet / acc", no + 1),
+        };
+        roster.push((kind, id.to_string()));
+    }
+    assert!(!roster.is_empty(), "空名单 = 假门禁（产线自己也会退 2）");
+
+    let want: Vec<(ItemKind, String)> = STARTER_ITEMS
+        .iter()
+        .map(|(k, i)| (*k, (*i).to_string()))
+        .collect();
+    assert_eq!(
+        roster.len(),
+        want.len(),
+        "件数不同 ⇒ roster={roster:?} starter={want:?}"
+    );
+    for (kind, id) in &want {
+        assert!(
+            roster.iter().any(|(k, i)| k == kind && i == id),
+            "{id} 在 STARTER_ITEMS 里而 roster 里没有（或 kind 对不上）: {roster:?}"
+        );
+    }
+    for (kind, id) in &roster {
+        assert!(
+            want.iter().any(|(k, i)| k == kind && i == id),
+            "{id} 在 roster 里而不送进库存 ⇒ 包给了像素、开局没给所有权: {want:?}"
+        );
+    }
+}
+
+/// 名单的另一半：**九件全在抽卡池里**（拍板「全都留池」）。
+/// 出池件当开局礼物 = 免费用户白拿一件抽不到的东西 ⇒ 那条在册红线在这里钉着，
+/// 而不是靠"目录 30 件恰好全在池内"这个当前事实顺带成立。
+///
+/// 顺带量两件配件的槽位形状：起手六件 = 3 `head`（每宠一顶）+ 2 `hand` + 1 `back`
+/// ⇒ 同一只本体身上两件配件永不撞槽。**"每件 fits 哪只本体"这半在目录里没有**
+/// （`fits` 只在 `accessory.json`，而素材不入库）⇒ 那半归 `tools/free_pack.sh` 的运行时闸。
+#[test]
+fn starter_items_are_all_in_the_pool_and_the_hats_do_not_collide() {
+    let cat = catalog();
+    let mut slots: Vec<(&'static str, usize)> = Vec::new();
+    let mut heads = 0;
+    let mut bodies = 0;
+    for (kind, id) in STARTER_ITEMS {
+        assert!(
+            cat.is_pool_item(id),
+            "{id} 是免费档开局礼物而不在池里 ⇒ 白拿一件抽不到的东西"
+        );
+        let item = cat.find(id).expect("起手件必须在册目录里");
+        assert_eq!(item.kind, kind, "{id} 的 kind 与清单不符");
+        match kind {
+            ItemKind::Pet => bodies += 1,
+            ItemKind::Accessory => {
+                let slot = item
+                    .slot
+                    .map(|s| s.as_str())
+                    .unwrap_or_else(|| panic!("{id} 在目录里没有 slot ⇒ 挂点缺失"));
+                if slot == "head" {
+                    heads += 1;
+                }
+                match slots.iter_mut().find(|(s, _)| *s == slot) {
+                    Some((_, n)) => *n += 1,
+                    None => slots.push((slot, 1)),
+                }
+            }
+        }
+    }
+    assert_eq!(bodies, 3, "起手本体 = 3 只");
+    assert_eq!(heads, 3, "每宠一顶帽子 ⇒ head 恰好 3 件");
+    slots.sort();
+    assert_eq!(
+        slots,
+        [("back", 1), ("hand", 2), ("head", 3)],
+        "槽位分布变了就是名单变了 ⇒ 先看这份表再改断言"
+    );
 }
 
 #[test]
@@ -521,7 +628,11 @@ fn starter_skips_an_already_owned_item_without_rewriting_it() {
         .unwrap();
     let g = s.grant_starter(&cat).unwrap();
     assert_eq!(g.already, vec!["pet/rabbit".to_string()]);
-    assert_eq!(g.added.len(), 5, "其余五件照发: {g:?}");
+    assert_eq!(
+        g.added.len(),
+        STARTER_ITEMS.len() - 1,
+        "除已拥有那件外照发: {g:?}"
+    );
     assert_eq!(s.item_count("rabbit").unwrap(), 1);
     let from: String = s
         .conn()
