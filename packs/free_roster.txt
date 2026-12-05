@@ -21,7 +21,8 @@
 #      已于 ㉝ 翻向：付费的独占性靠「初始盘所有权 + 抽卡落盘」两条，不靠抽不到。
 #   2) 收费**初始盘** = 这 3 本体 + 这 6 件，再加 bull/horse 两只与它们的
 #      cowboy_hat/lash/sun_hat/wing 四件 = **5 本体 / 10 配件**（D17 那两个数自此是含免费的
-#      总数，不是额外数）。那 6 件怎么落到用户手里 = 载体未拍板（PAID-EDITION §5 缺口表）。
+#      总数，不是额外数）。载体已拍板（㉞）= `opet starter` 渠道感知赠送，抄本 =
+#      `packs/full_starter_roster.txt` + `PAID_STARTER_ITEMS`。
 
 # 免费本体（3 只，全 N 档）
 pet rabbit

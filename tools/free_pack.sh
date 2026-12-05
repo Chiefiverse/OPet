@@ -6,8 +6,14 @@
 # 全程只写 scratch 与 packs/；**仓库的 assets/ 一个字节都不动**（下面那道边界闸钉着）。
 #
 # 名单形制 = 每行 `<kind> <slug>`，kind ∈ pet / acc，`#` 起注释。名单走**数据**不走代码：
-#   点名表 = packs/free_roster.txt（㉝ 已点名：rabbit/bear/spacecat + 每宠两件配件）。
+#   点名表 = packs/free_roster.txt（㉝ 已点名：rabbit/bear/spacecat + 每宠两件配件）
+#            packs/full_starter_roster.txt（㉞ 已点名：full 初始盘 5 本体 + 10 配件，**只量不出包**）
 #   本脚本里没有一枚 slug 写死 ⇒ 换名单只改那份文件，本脚本一字不动。
+#
+# `--gate-only`（㉞）：只跑名单解析 + 名单自洽闸（fits/件数/撞槽/盘上在场），**不裁帧、
+#   不打 zip、不签、仓库 assets/ 与 packs/ 零写入**。存在理由 = 付费初始盘的载体是代码赠送
+#   而不是包（§3.11.5 挡着），可 `fits` 那一半只有吃得到素材树的进程量得动 ⇒ 闸复用这一处，
+#   产物那一段整条跳过。
 #
 # ⚠️ **名单自洽闸**归本脚本而不是 cargo 测例：`fits` 住在 `assets/accessories/*/accessory.json`，
 #   而素材树走 D9 gitignore ⇒ 测例读不到它（能读的只有目录 JSON 里的 `slot`）。两半各守一处：
@@ -32,6 +38,7 @@ PACK_ID="opet_free_starter"
 PACK_TITLE="免费档内容（兔子 · 熊 · 太空猫 + 六件配件）"
 PACK_NOTES="㉝ 点名名单：3 只 N 档本体 + 每宠两件配件（fits 逐件对上），裁剪掉舞蹈与音频"
 SIGN=1
+GATE_ONLY=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -39,8 +46,9 @@ while [ $# -gt 0 ]; do
     --work)      WORK="$2"; shift 2 ;;
     --pack)      FREE_PACK="$2"; shift 2 ;;
     --no-sign)   SIGN=0; shift ;;
-    -h|--help)   sed -n "1,24p" "${BASH_SOURCE[0]}"; exit 0 ;;
-    *) echo "FREE_PACK 参数不认: $1（可用：--roster FILE / --work DIR / --pack NAME / --no-sign）" >&2; exit 2 ;;
+    --gate-only) GATE_ONLY=1; shift ;;
+    -h|--help)   sed -n "1,31p" "${BASH_SOURCE[0]}"; exit 0 ;;
+    *) echo "FREE_PACK 参数不认: $1（可用：--roster FILE / --work DIR / --pack NAME / --no-sign / --gate-only）" >&2; exit 2 ;;
   esac
 done
 case "$ROSTER" in /*) ;; *) ROSTER="$PWD/$ROSTER" ;; esac
@@ -110,6 +118,24 @@ for p in sorted(per):
     print("  pair %s: %s" % (p, " + ".join("%s(%s)" % (a, s) for a, s in got)))
 ' "$ACC_SRC" "$PETS_SRC" <<< "$(printf '%s\n' "${ROWS[@]}")" \
   || fail "名单不自洽（fits 没对上 / 每宠不是恰好两件 / 两件撞槽）⇒ 改名单前先读 §6.1.26 ㉝"
+
+# --gate-only（㉞）：闸绿到此为止。补一遍"盘上在场"（fits 闸只覆盖名单配件的 fits 与槽位，
+# 本体清单与配件 meta 在 pack 段才查）⇒ 名单抄本对不上盘上实物也照样红，不会因为
+# "只量不打包"而漏掉那一半。packs/ 与 assets/ 自此一个字节都不写。
+if [ "$GATE_ONLY" -eq 1 ]; then
+  for row in "${ROWS[@]}"; do
+    set -- $row
+    case "$1" in
+      pet)
+        [ -d "$PETS_SRC/$2/frames" ] || fail "$2 没有帧树（gate-only 也要件真在盘上）"
+        [ -f "$PETS_SRC/$2/pet.json" ] || fail "$2 没有在册清单 pet.json"
+        ;;
+      acc) [ -f "$ACC_SRC/$2/accessory.json" ] || fail "$2 不是在册配件（accessory.json 不在）" ;;
+    esac
+  done
+  echo "FREE_PACK gate-only 完成 items=${#ROWS[@]}（未裁剪、未打 zip、未签 ⇒ packs/ 零写入；出包请去掉 --gate-only）"
+  exit 0
+fi
 
 rm -rf "$STAGE"
 mkdir -p "$STAGE/pets" "$STAGE/accessories"

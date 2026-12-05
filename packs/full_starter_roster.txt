@@ -1,0 +1,38 @@
+# packs/full_starter_roster.txt — 付费档（full）初始盘名单（**已点名**，判据 = DESIGN §6.1.26 ㉞）
+#
+# 名单拍板原文（用户 2026-12-05）= 「**花钱买 full 初始库里应该有 5 个本体 10 个配件**」与
+# 「**牛马各两个配件共四个，没差，6+4=10 个配件，5 个宠物，不是正好吗？**」
+# ⇒ full = 免费 9 件（free_roster.txt 那一份，**是子集**）+ bull/horse 两本体 + 各两件配件。
+#   fits 唯一解（同 ㉝ 免费三只的量法）：bull → cowboy_hat(head) + lash(hand)；
+#   horse → sun_hat(head) + wing(back)。
+#
+# 本文件与 `store.rs` 的 `PAID_STARTER_ITEMS` 是**同一个决定的两份抄本**
+# （那份写库存、这份给产线量名单自洽）⇒ 由测例
+# `paid_starter_items_and_the_full_roster_are_the_same_list` 钉成一张嘴。
+#
+# ⚠️ **这份名单不出包**：全员留池（㉝）之后 §3.11.5「付费包带池内件 = 整包拒收」挡死走包的
+#   路 ⇒ 载体 = `opet starter` 的渠道感知赠送（PAID-EDITION §5 #13 已拍板）。本文件的用途 =
+#   `tools/free_pack.sh --roster packs/full_starter_roster.txt --gate-only` 跑名单自洽闸
+#   （fits 命中 / 每宠恰好两件 / 撞槽必退）——那一半住在 gitignore 的 accessory.json 里，
+#   cargo 测例结构上读不到。
+#
+# 行形制同 free_roster.txt：每行 `<kind> <slug>` 两列，`#` 起注释。
+
+# 本体（5 只 = 免费 3 + 牛 + 马）
+pet rabbit
+pet bear
+pet spacecat
+pet bull
+pet horse
+
+# 配件（10 件 = 免费 6 + 牛马各 2；N×4 / R×3 / SR×1 / SSR×2；本体 5 只 = N×3 / R×2）
+acc skicap
+acc ballcap
+acc dragonfly
+acc shield
+acc flag
+acc catflag
+acc cowboy_hat
+acc lash
+acc sun_hat
+acc wing

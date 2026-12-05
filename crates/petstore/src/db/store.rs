@@ -50,6 +50,38 @@ pub const STARTER_ITEMS: [(ItemKind, &str); 9] = [
     (ItemKind::Accessory, "catflag"),
 ];
 
+/// 付费档（full）的开箱赠送 = 用户 2026-12-05 拍板原文
+/// 「free 和 full 是两套程序，花钱买 full 初始库里应该有 5 个本体 10 个配件」与
+/// 「牛马各两个配件共四个，没差，6+4=10 个配件，5 个宠物，不是正好吗？」：
+/// 免费 9 件（= [`STARTER_ITEMS`]，是子集）+ 2 本体 + 4 配件 = 5 本体 + 10 配件。
+///
+/// 那 4 件不是挑的是量的：`accessory.json` 的 `fits` 下 bull → `cowboy_hat`(head)+`lash`(hand)、
+/// horse → `sun_hat`(head)+`wing`(back)，每宠恰好两件且不撞槽（同 ㉝ 免费三只的唯一解）。
+/// `fits` 那半住在 gitignore 的素材树 ⇒ cargo 读不到，由 `tools/free_pack.sh --gate-only` 量
+/// （判据 §6.1.26 ㉞）；`slot` 与在册性由
+/// `paid_starter_items_and_the_full_roster_are_the_same_list` 钉。
+///
+/// ⚠️ 这份名单**不进任何 `.petpack`**：全员留池（㉝）之后 §3.11.5 那道"付费包带池内件 = 整包
+/// 拒收"挡死走包的路 ⇒ 载体 = 代码赠送（`opet starter` 按渠道选名单，PAID-EDITION §5 #13 已拍板）。
+/// 顺序 = 免费 9 件原样在前、付费追加 6 件在后：先领免费礼物的库再领这份 ⇒ 幂等逐件，净 +6。
+pub const PAID_STARTER_ITEMS: [(ItemKind, &str); 15] = [
+    (ItemKind::Pet, "rabbit"),
+    (ItemKind::Pet, "bear"),
+    (ItemKind::Pet, "spacecat"),
+    (ItemKind::Pet, "bull"),
+    (ItemKind::Pet, "horse"),
+    (ItemKind::Accessory, "skicap"),
+    (ItemKind::Accessory, "ballcap"),
+    (ItemKind::Accessory, "dragonfly"),
+    (ItemKind::Accessory, "shield"),
+    (ItemKind::Accessory, "flag"),
+    (ItemKind::Accessory, "catflag"),
+    (ItemKind::Accessory, "cowboy_hat"),
+    (ItemKind::Accessory, "lash"),
+    (ItemKind::Accessory, "sun_hat"),
+    (ItemKind::Accessory, "wing"),
+];
+
 #[derive(Debug)]
 pub enum StoreError {
     Sqlite(String),
@@ -1065,7 +1097,8 @@ impl Store {
         self.shards(Currency::Shards)
     }
 
-    /// 开箱赠送 [`STARTER_ITEMS`]（免费档"启动即拥有 3 宠 6 配"）。
+    /// 开箱赠送 [`STARTER_ITEMS`]（免费档"启动即拥有 3 宠 6 配"）。付费档那份见
+    /// [`Self::grant_paid_starter`]，两档怎么选见 [`Self::starter_items_for`]。
     ///
     /// 与 [`Self::grant_pack_items`] / [`Self::redeem_ssr`] 同族：不掷骰 ⇒ 不进 `gacha_pull`、
     /// 不进审计链（`verify_chain` 只遍历 pull 记录）。三条与装包路径**刻意不同**的地方：
@@ -1078,8 +1111,35 @@ impl Store {
     /// 3. **幂等**：已拥有就进 `already`，不 `count+1`、不发碎片、不插重复行
     ///    （`duplicates` 是碎片的来源账，从这条路 +1 就是刷碎片的机器，同装包第 1 条）。
     pub fn grant_starter(&mut self, catalog: &Catalog) -> Result<StarterGrant, StoreError> {
-        let mut items = Vec::with_capacity(STARTER_ITEMS.len());
-        for (kind, id) in STARTER_ITEMS {
+        self.grant_from_roster(catalog, &STARTER_ITEMS)
+    }
+
+    /// 付费档开箱赠送 [`PAID_STARTER_ITEMS`]（5 本体 + 10 配件）。语义与
+    /// [`Self::grant_starter`] 完全同族（不掷骰、不进链、幂等逐件），差别只在名单：
+    /// 已拥有免费 9 件的库跑这一条 ⇒ `added` = 净追加的 6 件。
+    pub fn grant_paid_starter(&mut self, catalog: &Catalog) -> Result<StarterGrant, StoreError> {
+        self.grant_from_roster(catalog, &PAID_STARTER_ITEMS)
+    }
+
+    /// 该送哪份名单 = **落盘锁的同一把尺**（㉞ 拍板「载体 = A. edition 感知赠送」）：
+    /// `pull_persist_locked` 判锁（显式 `edition=free` 且无 active `opet_full`）⇒ 免费 9 件，
+    /// 否则 ⇒ full 15 件。fail-open 与锁同族：无标记的开发机/Wine/CI 走 full 名单，
+    /// 而真免费渠道装机吃的是免费名单。判定只吃账本两枚事实，不看墙钟。
+    pub fn starter_items_for(&self) -> &'static [(ItemKind, &'static str)] {
+        if crate::licenses::pull_persist_locked(&self.conn).unwrap_or(false) {
+            &STARTER_ITEMS
+        } else {
+            &PAID_STARTER_ITEMS
+        }
+    }
+
+    fn grant_from_roster(
+        &mut self,
+        catalog: &Catalog,
+        roster: &[(ItemKind, &'static str)],
+    ) -> Result<StarterGrant, StoreError> {
+        let mut items = Vec::with_capacity(roster.len());
+        for &(kind, id) in roster {
             let item = catalog
                 .find(id)
                 .ok_or_else(|| StoreError::UnknownItem(id.into()))?;

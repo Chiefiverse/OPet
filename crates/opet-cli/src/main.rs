@@ -39,7 +39,7 @@ M3 可用（headless，完整参数：`opet gacha-sim --usage`）：
   opet redeem --item ID
       碎片商店自选 SSR（不掷骰 ⇒ 不进审计链）
   opet starter --db FILE
-      开箱赠送免费档名单（3 只本体 + 每宠两件配件 = 6 件；幂等；不掷骰 ⇒ 不进审计链）
+      开箱赠送（渠道感知）：免费档 9 件（3 本体 + 6 配件），否则 full 15 件（5 本体 + 10 配件）；幂等；不掷骰 ⇒ 不进审计链
   opet audit verify|export
       审计链校验与导出（第三方只需导出文件 + seed + 公示参数）
   opet license status --db FILE

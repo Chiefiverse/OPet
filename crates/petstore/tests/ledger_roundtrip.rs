@@ -10,7 +10,7 @@
 //! 全部走 `tempfile` 里的库：这些测试会真写数据。
 
 use petcore::gacha::{Catalog, Currency, GachaParams, ItemKind, PullState, Rarity};
-use petstore::db::{AUDIT_HEAD_KEY, AUDIT_LEN_KEY, SEED_KEY, STARTER_ITEMS};
+use petstore::db::{AUDIT_HEAD_KEY, AUDIT_LEN_KEY, PAID_STARTER_ITEMS, SEED_KEY, STARTER_ITEMS};
 use petstore::ledger::{PullRow, ledger_items_outside_catalog};
 use petstore::{DbPath, Store};
 use tempfile::TempDir;
@@ -474,24 +474,17 @@ fn starter_grants_three_pets_and_six_accessories_all_marked_starter() {
     }
 }
 
-/// 名单有两份抄本：`STARTER_ITEMS`（开局赠送写进库存的那份）与
-/// `packs/free_roster.txt`（`tools/free_pack.sh` 拿来出免费包的那份）。
-/// 两份各自都绿而互不相同 = 「免费包里的件」与「免费用户手里拥有的件」不是同一批，
-/// 而这条漂移在屏上没有任何症状 ⇒ 同源钉（不是"两份都要改"的提醒，是让它红）。
-#[test]
-fn starter_items_and_the_free_roster_are_the_same_list() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("workspace 根");
-    let path = root.join("packs/free_roster.txt");
+/// 名单抄本的公共读法（`packs/*.txt`）：去注释、两列形制、kind 只认 pet/acc。
+/// 两份抄本各钉一条测例 ⇒ 解析只有一张嘴，报错措辞也共用。
+fn read_roster(root: &std::path::Path, file: &str) -> Vec<(ItemKind, String)> {
+    let path = root.join(file);
     let Ok(text) = std::fs::read_to_string(&path) else {
         panic!(
             "读不到 {} ⇒ 挪动文件或改名单落点时连同本门禁一起改",
             path.display()
         );
     };
-    let mut roster: Vec<(ItemKind, String)> = Vec::new();
+    let mut roster = Vec::new();
     for (no, line) in text.lines().enumerate() {
         let body = line.split('#').next().unwrap_or("").trim();
         if body.is_empty() {
@@ -509,28 +502,192 @@ fn starter_items_and_the_free_roster_are_the_same_list() {
         roster.push((kind, id.to_string()));
     }
     assert!(!roster.is_empty(), "空名单 = 假门禁（产线自己也会退 2）");
+    roster
+}
 
+fn workspace_root() -> &'static std::path::Path {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace 根")
+}
+
+/// 同 (kind, id) 双向包含 + 顺序无关的集合相等断言，失败时把两份表都打出来。
+fn assert_same_list(a: &[(ItemKind, String)], b: &[(ItemKind, String)], what: &str) {
+    assert_eq!(a.len(), b.len(), "{what} 件数不同: a={a:?} b={b:?}");
+    for (kind, id) in a {
+        assert!(
+            b.iter().any(|(k, i)| k == kind && i == id),
+            "{what}: {id} 在 a 里而 b 里没有（或 kind 对不上）: b={b:?}"
+        );
+    }
+    for (kind, id) in b {
+        assert!(
+            a.iter().any(|(k, i)| k == kind && i == id),
+            "{what}: {id} 在 b 里而 a 里没有: a={a:?}"
+        );
+    }
+}
+
+/// 免费名单的同源钉（㉝）：`STARTER_ITEMS` 与 `packs/free_roster.txt` 双向同表。
+#[test]
+fn starter_items_and_the_free_roster_are_the_same_list() {
+    let roster = read_roster(workspace_root(), "packs/free_roster.txt");
     let want: Vec<(ItemKind, String)> = STARTER_ITEMS
         .iter()
         .map(|(k, i)| (*k, (*i).to_string()))
         .collect();
-    assert_eq!(
-        roster.len(),
-        want.len(),
-        "件数不同 ⇒ roster={roster:?} starter={want:?}"
+    assert_same_list(
+        &roster,
+        &want,
+        "免费名单（STARTER_ITEMS vs free_roster.txt）",
     );
-    for (kind, id) in &want {
+}
+
+/// 付费名单的同源钉（㉞）：`PAID_STARTER_ITEMS` 与 `packs/full_starter_roster.txt` 双向同表，
+/// 且**免费 9 件是它的子集**（拍板「6+4=10、3+2=5」= full 初始盘含免费全部）。
+/// 两份抄本各钉各的：漂移 = "送进库存的件"与"产线量的件"不是一批，而两边各自都绿。
+#[test]
+fn paid_starter_items_and_the_full_roster_are_the_same_list() {
+    let roster = read_roster(workspace_root(), "packs/full_starter_roster.txt");
+    let want: Vec<(ItemKind, String)> = PAID_STARTER_ITEMS
+        .iter()
+        .map(|(k, i)| (*k, (*i).to_string()))
+        .collect();
+    assert_same_list(
+        &roster,
+        &want,
+        "付费名单（PAID_STARTER_ITEMS vs full_starter_roster.txt）",
+    );
+    let free: Vec<(ItemKind, String)> = STARTER_ITEMS
+        .iter()
+        .map(|(k, i)| (*k, (*i).to_string()))
+        .collect();
+    for (kind, id) in &free {
         assert!(
             roster.iter().any(|(k, i)| k == kind && i == id),
-            "{id} 在 STARTER_ITEMS 里而 roster 里没有（或 kind 对不上）: {roster:?}"
+            "免费起手件 {id} 不在 full 名单里 ⇒ 拍板「full 含免费全部」被破坏"
         );
     }
-    for (kind, id) in &roster {
+}
+
+/// full 名单的目录侧形状（㉞）：15 件全在册、kind 对得上、全在池（「全都留池」同 ㉝ 的红线），
+/// 本体恰 5 只，配件槽位 histogram = head 5 / hand 3 / back 2（每宠恰好两件且不撞槽在
+/// 目录里不可见 —— `fits` 那半归 `tools/free_pack.sh --gate-only`）。
+#[test]
+fn paid_starter_items_are_catalogued_in_pool_and_shapes_are_five_by_two() {
+    let cat = catalog();
+    let mut heads = 0;
+    let mut hands = 0;
+    let mut backs = 0;
+    let mut bodies = 0;
+    for (kind, id) in PAID_STARTER_ITEMS {
         assert!(
-            want.iter().any(|(k, i)| k == kind && i == id),
-            "{id} 在 roster 里而不送进库存 ⇒ 包给了像素、开局没给所有权: {want:?}"
+            cat.is_pool_item(id),
+            "{id} 是 full 开局礼物而不在池里 ⇒ 付费用户白拿一件抽不到的东西（白拿红线同 ㉝）"
         );
+        let item = cat.find(id).unwrap_or_else(|| panic!("{id} 不在册目录"));
+        assert_eq!(item.kind, kind, "{id} 的 kind 与清单不符");
+        match kind {
+            ItemKind::Pet => bodies += 1,
+            ItemKind::Accessory => match item.slot.map(|s| s.as_str()) {
+                Some("head") => heads += 1,
+                Some("hand") => hands += 1,
+                Some("back") => backs += 1,
+                other => panic!("{id} 的槽位 = {other:?}，名单预期 head/hand/back"),
+            },
+        }
     }
+    assert_eq!(bodies, 5, "full 初始盘 = 5 本体（拍板原文）");
+    assert_eq!(
+        (heads, hands, backs),
+        (5, 3, 2),
+        "10 配件的槽位分布 = 每只本体一顶 head×5 + 三只 hand + 两只 back"
+    );
+}
+
+/// 付费赠送的行为面（㉞）：新库跑 `grant_paid_starter` ⇒ 15 件全新增、全标 `starter`、
+/// 不发碎片；**先领过免费 9 件的库**再领 ⇒ 净 +6、幂等二跑 +0、库里恰 15 行。
+/// 顺序敏感的那半拍在这条里 = 追加不插入的名单形状。
+#[test]
+fn paid_starter_adds_six_to_a_free_granted_db_and_is_idempotent() {
+    let (_d, mut s) = store(SEED);
+    let cat = catalog();
+    let free = s.grant_starter(&cat).unwrap();
+    assert_eq!(free.added.len(), 9);
+    let paid = s.grant_paid_starter(&cat).unwrap();
+    assert_eq!(
+        paid.added.len(),
+        6,
+        "免费 9 件已拥有 ⇒ full 只净追加牛马六件: {paid:?}"
+    );
+    assert_eq!(paid.already.len(), 9);
+    let again = s.grant_paid_starter(&cat).unwrap();
+    assert!(again.added.is_empty(), "二跑幂等: {again:?}");
+    let rows: i64 = s
+        .conn()
+        .query_row("SELECT COUNT(*) FROM inventory", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 15, "不许插重复行");
+    let shards = s.shards(Currency::Shards).unwrap();
+    assert_eq!(shards, 0, "赠送不发碎片");
+    let from_starter: i64 = s
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM inventory WHERE obtained_from = 'starter'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(from_starter, 15);
+}
+
+/// 渠道选名单 = 落盘锁的同一把尺（㉞ 载体 A 的判定面）：
+/// 裸内存库（打不了标 = fail-open）⇒ full 表；写 `edition=free` 且无权益 ⇒ 免费表；
+/// `free` + active `opet_full` ⇒ 解回 full；别的包权益**解不开**（解锁源点名）。
+#[test]
+fn starter_list_dispatch_follows_the_persist_lock() {
+    let mem = Store::in_memory().unwrap();
+    assert_eq!(
+        mem.starter_items_for().len(),
+        PAID_STARTER_ITEMS.len(),
+        "无标记 = fail-open ⇒ full 名单（开发机/Wine/CI 档）"
+    );
+
+    let (_d, s) = store(SEED);
+    // 权益行的外键事实源：content_packs 先有这两行（形制同 licenses.rs 的 d17 真值表测）。
+    s.conn()
+        .execute(
+            "INSERT INTO content_packs(id, title, kind, store, pack_path) VALUES
+             ('opet_full','完整版','pets','free','license/opet_full'),
+             ('starter_01','入门包','pets','itch','packs/starter_01.petpack')",
+            [],
+        )
+        .unwrap();
+    petstore::licenses::license_state_set(s.conn(), petstore::licenses::EDITION_KEY, "free")
+        .unwrap();
+    assert_eq!(s.starter_items_for().len(), STARTER_ITEMS.len());
+
+    petstore::licenses::record_entitlement(s.conn(), "starter_01", "free", None, 1).unwrap();
+    assert_eq!(
+        s.starter_items_for().len(),
+        STARTER_ITEMS.len(),
+        "别包权益解不开完整版 ⇒ 名单也不许跟着解"
+    );
+
+    petstore::licenses::record_entitlement(
+        s.conn(),
+        petstore::licenses::FULL_EDITION_PACK,
+        "redeem:code",
+        None,
+        2,
+    )
+    .unwrap();
+    assert_eq!(
+        s.starter_items_for().len(),
+        PAID_STARTER_ITEMS.len(),
+        "opet_full 到手 ⇒ 抽卡落盘与 full 名单同时解（同一把尺）"
+    );
 }
 
 /// 名单的另一半：**九件全在抽卡池里**（拍板「全都留池」）。
