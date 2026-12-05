@@ -218,14 +218,15 @@ impl Body {
             return;
         }
         self.pos.x += self.vel.x * dt;
-        let lo = world.left_wall() + self.half_width;
-        let hi = world.right_wall() - self.half_width;
-        if hi <= lo {
-            // 舞台比宠物还窄：钉在中间，不给墙接触事件（否则会在墙上抖）
-            self.pos.x = (world.left_wall() + world.right_wall()) * 0.5;
-            self.vel.x = 0.0;
-            return;
-        }
+        let (lo, hi) = match world.wall_anchor_x(self.half_width) {
+            Some(p) => p,
+            None => {
+                // 舞台比宠物还窄：钉在中间，不给墙接触事件（否则会在墙上抖）
+                self.pos.x = (world.left_wall() + world.right_wall()) * 0.5;
+                self.vel.x = 0.0;
+                return;
+            }
+        };
         if self.pos.x <= lo {
             self.pos.x = lo;
             if self.vel.x < 0.0 {

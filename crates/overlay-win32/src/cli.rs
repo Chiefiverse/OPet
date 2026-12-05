@@ -70,8 +70,9 @@ OPTIONS:
   --panel-bottom N      same override rule at the bottom. Measuring alone is not
                         enough here - a third-party dock often takes no work-area
                         reservation, so this inset still has to be sayable.
-  --seed N              seed for the behavioural core (default 24, same as the
-                        Wayland client). Same seed replays the same frames bit for bit.
+  --seed N              seed for the behavioural core. Not given = a fresh
+                        clock-derived seed per launch (bare runs no longer replay
+                        one fixed show). Pass N to replay the same frames bit for bit.
   --lang CODE           UI language: zh / en / ja / ko. Not given = the chain decides:
                         [ui] lang in config.toml -> LC_ALL/LANG -> en. An unrecognised
                         code is an ERROR and exits - never a silent fall back to the
@@ -342,7 +343,7 @@ impl Args {
             monitor: self.monitor.clone(),
             panel_top: self.panel_top,
             panel_bottom: self.panel_bottom,
-            seed: self.seed.unwrap_or(24),
+            seed: overlay_common::seed::resolve_seed(self.seed, std::time::SystemTime::now()),
             lang: self.lang.clone(),
             motion: self.motion.clone(),
             volume: self.volume.clone(),
@@ -674,22 +675,28 @@ mod tests {
         );
     }
 
-    /// 与 Wayland 那份**同一个数**（`app.rs` 的 `Opts::default()` 也同值）：两家裸跑看的是
-    /// 同一齣戏。挪到 24 的理由 = 真机舞台 300 s 探针里 seed 1 只升空 1 次 / 飞 6 s，24 是
-    /// 7 次 / 首飞 3 s（读数 = DESIGN §6.1.26 ⑭）。**分佈一字未动** ⇒ 基线指纹不受影响。
+    /// ㊱ 口径翻向（用户拍板「一上来就往屏幕上方冲…看上去不像随机的」）：缺省 = 每次启动吃
+    /// 时钟纳秒，两平台同口径而不再同值；24 的读数史（7 次升空/首飞 3 s）留在 DESIGN §6.1.26
+    /// ⑭/㊱。判定对象因此是**决议形状**而不是那个数：显式必胜、裸跑能出值、USAGE 与实现同词、
+    /// 写死的 24 不许复活（needle 先例 = dress.rs 的 `the_starter_grant_has_exactly_one_mouth_in_app`）。
     #[test]
-    fn the_default_seed_is_the_showcase_value_and_usage_agrees() {
-        let a = parse(&v(&["--test-rect"])).unwrap();
-        assert_eq!(
-            a.options().unwrap().seed,
-            24,
-            "缺省 seed 必须与 overlay-wayland 那份同值（两家裸跑看同一齣戏）"
-        );
+    fn the_default_seed_follows_the_clock_and_usage_agrees() {
         let b = parse(&v(&["--test-rect", "--seed", "1"])).unwrap();
-        assert_eq!(b.options().unwrap().seed, 1, "挪缺省不许让显式 --seed 失效");
+        assert_eq!(b.options().unwrap().seed, 1, "翻缺省不许让显式 --seed 失效");
+        let a = parse(&v(&["--test-rect"])).unwrap();
+        // 随机值不可断言，断言"能出值"与"两次裸解析各走一次决议"（同刻可能同值 ⇒ 不赌）。
+        let _ = a.options().unwrap().seed;
         assert!(
-            USAGE.contains("default 24"),
-            "USAGE 里的缺省数与实现漂移（帮助写完就没人回头看过 = `--cell` 那一族）"
+            USAGE.contains("clock-derived seed"),
+            "USAGE 里的缺省措辞与实现漂移（帮助写完就没人回头看过 = `--cell` 那一族）"
+        );
+        assert_eq!(
+            // concat 拆写：needle 若以字面量同形出现在本文件里，这条测会数到自己 = 永久红。
+            include_str!("cli.rs")
+                .matches(concat!("unwrap_or(", "24)"))
+                .count(),
+            0,
+            "写死的 24 复活 ⇒ 缺省种子不再由 overlay_common::seed 一处决议"
         );
     }
 
@@ -733,16 +740,29 @@ mod tests {
 
     /// `--db` 转真（第二批 M4）后的三条：两种写法在**最后一层**也相等、空值是拒绝而不是
     /// "开了一个空档"、不给是兜底档。与 Wayland 侧 `cli.rs` 那组同形，样本换成 Windows 拼法。
+    /// ㊱：两次 `options()` 各取一次时钟 ⇒ 缺省 seed 天然不等，这里显式钉同一枚种籽
+    /// （被钉住的恰是本测要判的那两写法的其余字段）。
     #[test]
     fn db_is_accepted_and_an_empty_value_is_refused() {
-        let eq = parse(&v(&["--test-rect", r"--db=C:\Users\jun\opet_test.db"]))
-            .unwrap()
-            .options()
-            .unwrap();
-        let sp = parse(&v(&["--test-rect", "--db", r"C:\Users\jun\opet_test.db"]))
-            .unwrap()
-            .options()
-            .unwrap();
+        let eq = parse(&v(&[
+            "--test-rect",
+            "--seed",
+            "7",
+            r"--db=C:\Users\jun\opet_test.db",
+        ]))
+        .unwrap()
+        .options()
+        .unwrap();
+        let sp = parse(&v(&[
+            "--test-rect",
+            "--seed",
+            "7",
+            "--db",
+            r"C:\Users\jun\opet_test.db",
+        ]))
+        .unwrap()
+        .options()
+        .unwrap();
         assert_eq!(eq.db.as_deref(), Some(r"C:\Users\jun\opet_test.db"));
         assert_eq!(eq, sp, "内联与分开两种写法必须在 options() 之后仍相等");
         // 空值 = 最坏的"看起来开了档"：报错点名 --db，而不是静默退回兜底档。
@@ -801,7 +821,7 @@ mod tests {
         .options()
         .unwrap();
         assert!(two.allow_unowned_accessories);
-        assert_eq!(two.seed, 7, "下一旗被吃成值的话，种子会退回默认 24");
+        assert_eq!(two.seed, 7, "下一旗被吃成值的话，种子会退回缺省（时钟档）");
     }
 
     /// 两根旗**各自独立**（Wayland 侧 `cli.rs` 同一条拍板④的 Windows 版）。

@@ -186,7 +186,7 @@ ACC_WIN=$(winepath -w "$ROOT/assets/accessories" 2>/dev/null)
 [ -n "$DB_WIN" ] || { bad "winepath 转不出绝对路径"; }
 OPET_PETS="$PETS_WIN" OPET_ACCESSORIES="$ACC_WIN" \
   run_wine "live" "$EXE" --manifest assets/pets/tiger/pet.json \
-  --seconds "$LIVE_SECONDS" --db "$DB_WIN" --allow-unowned-pets
+  --seconds "$LIVE_SECONDS" --db "$DB_WIN" --allow-unowned-pets --seed 24
 [ $? = 0 ] && ok "live：exit 0（自己到点退出 = report() 跑过了）" || bad "live 退出码非 0 ⇒ 摘要没落盘，这一轮不算数"
 check "live" "未拥有本体放行=是" yes
 check "live" "← cli --db（schema 已建/验" yes

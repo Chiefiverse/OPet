@@ -187,6 +187,15 @@ impl World {
         self.stage().rect.right()
     }
 
+    /// 贴左/右墙时锚点 x 的两个钳位位。与物理的水平钳位、`near_any_wall` 同一把尺
+    /// （锚点 = 脚底中点，两侧各让半个格宽）⇒ 三份换算自此一份出处。
+    /// 舞台退化（比本体还窄 ⇒ 没有合法的 `hi`）给 `None`，调用方不许把它当"有墙"。
+    pub fn wall_anchor_x(&self, half_width: f32) -> Option<(f32, f32)> {
+        let lo = self.left_wall() + half_width;
+        let hi = self.right_wall() - half_width;
+        (hi > lo).then_some((lo, hi))
+    }
+
     pub fn monitor_named(&self, name: &str) -> Option<usize> {
         self.monitors.iter().position(|m| m.name == name)
     }

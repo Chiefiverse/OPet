@@ -20,6 +20,49 @@
 /// ⇒ 现在由这里当出处，那两处引用它。
 pub const ALPHA_HIT_THRESHOLD: u32 = 8;
 
+/// 格内剪影的水平留白（逻辑 px，从格的左/右边量起到第一根"看得见"的列）。
+/// 全透明格 = `None`（它没有可贴的边）。爬墙贴边（§6.1.26 ㊱）读这个，不读像素。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CellPad {
+    pub left: u16,
+    pub right: u16,
+}
+
+/// 逐格量 [`CellPad`]：从两侧往中间找首根含 alpha > [`ALPHA_HIT_THRESHOLD`] 像素的列。
+/// 比较式与命中判定同形（严格大于，见 `overlay-win32/src/stage.rs` 的 `scan_bands` 注释）。
+fn scan_pads(
+    pixels: &[u8],
+    width: u32,
+    cell_w: u32,
+    cell_h: u32,
+    cols: u32,
+    rows: u32,
+) -> Vec<Option<CellPad>> {
+    let stride = (width * 4) as usize;
+    let hit = |x: u32, y: u32| -> bool {
+        pixels
+            .get((y as usize) * stride + (x as usize) * 4 + 3)
+            .is_some_and(|a| *a > ALPHA_HIT_THRESHOLD as u8)
+    };
+    let mut out = vec![None; (cols * rows) as usize];
+    for r in 0..rows {
+        for c in 0..cols {
+            let (x0, y0) = (c * cell_w, r * cell_h);
+            let left = (0..cell_w).find(|x| (0..cell_h).any(|dy| hit(x0 + x, y0 + dy)));
+            let right = (0..cell_w)
+                .rev()
+                .find(|x| (0..cell_h).any(|dy| hit(x0 + x, y0 + dy)));
+            if let (Some(l), Some(rr)) = (left, right) {
+                out[(r * cols + c) as usize] = Some(CellPad {
+                    left: l as u16,
+                    right: (cell_w - 1 - rr) as u16,
+                });
+            }
+        }
+    }
+    out
+}
+
 use std::io::Read;
 use std::time::Instant;
 
@@ -93,6 +136,9 @@ pub struct Atlas {
     pub decode_ms: u128,
     /// 编码后的字节数（磁盘侧门禁）
     pub encoded_bytes: usize,
+    /// 逐格水平留白（idx = row*cols+col），与像素同源现量。写入点只有 `load`/`reload`
+    /// 换像素完成之后的那一处 ⇒ "换像素必换留白"由结构成立，测例再钉一遍。
+    pads: Vec<Option<CellPad>>,
 }
 
 impl Atlas {
@@ -137,8 +183,10 @@ impl Atlas {
         }
 
         premultiply_in_place(&mut rgba);
+        // decode_ms 先落表再量 pads：M4 的解码耗时读数不含这一趟扫描（它是呈现侧的尺）。
+        let decode_ms = t0.elapsed().as_millis();
 
-        Ok(Atlas {
+        let mut atlas = Atlas {
             pixels: rgba,
             width,
             height,
@@ -146,9 +194,12 @@ impl Atlas {
             cell_h: grid_h,
             cols,
             rows,
-            decode_ms: t0.elapsed().as_millis(),
+            pads: Vec::new(),
+            decode_ms,
             encoded_bytes,
-        })
+        };
+        atlas.refresh_pads();
+        Ok(atlas)
     }
 
     /// **原地**换一张 sheet（P5 换本体唯一的那次解码），峰值 = **一份** sheet。
@@ -210,6 +261,9 @@ impl Atlas {
         self.height = height;
         self.decode_ms = t0.elapsed().as_millis();
         self.encoded_bytes = encoded_bytes;
+        // 像素换完才量：上面任何一条早退都没碰过 self.pixels，pads 自然还是原图那份
+        // （"坏件留下原来那只"对留白同样成立）。
+        self.refresh_pads();
         Ok(())
     }
 
@@ -378,6 +432,30 @@ impl Atlas {
     pub fn decoded_bytes(&self) -> usize {
         self.pixels.len()
     }
+
+    /// 该格剪影的水平留白；全透明格与出格坐标都是 `None`。
+    pub fn pad(&self, row: u32, col: u32) -> Option<CellPad> {
+        if row >= self.rows || col >= self.cols {
+            return None;
+        }
+        self.pads
+            .get((row * self.cols + col) as usize)
+            .copied()
+            .flatten()
+    }
+
+    /// 按当前像素重算全部格的留白。生产里唯一的调用点 = `load`/`reload` 换像素完成之后；
+    /// fixture 自调它 ⇒ 合成图集与真装载走同一把尺，不是手填期望表。
+    pub fn refresh_pads(&mut self) {
+        self.pads = scan_pads(
+            &self.pixels,
+            self.width,
+            self.cell_w,
+            self.cell_h,
+            self.cols,
+            self.rows,
+        );
+    }
 }
 
 /// 一只本体的**全部像素**：N 张 sheet 的集合，取格只有一个口。
@@ -500,6 +578,13 @@ impl AtlasSet {
             });
         }
         Ok((sheet, local as u32, col))
+    }
+
+    /// **全局行号**的格内水平留白：换算只走 [`Self::at`] 那张唯一嘴（分段本体 ⇒ 段与段内行
+    /// 由 `Manifest::locate` 回答）。取不到格 = `None`，与全透明格同形。
+    pub fn pad(&self, manifest: &Manifest, row: u32, col: u32) -> Option<CellPad> {
+        let (sheet, local, col) = self.at(manifest, row, col).ok()?;
+        sheet.pad(local, col)
     }
 
     /// 按**段序**原地重载那一张（P5 换本体是整只换、走 [`Self::load`]；这一档留给"同一段的
@@ -847,7 +932,7 @@ pub mod fixture {
         let mut pixels = vec![0u8; dec.output_buffer_size().unwrap()];
         dec.read_image(&mut pixels).expect("read");
         premultiply_in_place(&mut pixels);
-        Atlas {
+        let mut atlas = Atlas {
             pixels,
             width: COLS * CELL,
             height: ROWS * CELL,
@@ -855,9 +940,12 @@ pub mod fixture {
             cell_h: CELL,
             cols: COLS,
             rows: ROWS,
+            pads: Vec::new(),
             decode_ms: 0,
             encoded_bytes: 0,
-        }
+        };
+        atlas.refresh_pads();
+        atlas
     }
 }
 
@@ -930,7 +1018,7 @@ mod tests {
         for px in rgba.chunks_exact(4) {
             pixels.extend_from_slice(&premultiplied_bgra(px[0], px[1], px[2], px[3]));
         }
-        Atlas {
+        let mut atlas = Atlas {
             pixels,
             width: 8,
             height: 8,
@@ -938,9 +1026,43 @@ mod tests {
             cell_h: 4,
             cols: 2,
             rows: 2,
+            pads: Vec::new(),
             decode_ms: 0,
             encoded_bytes: 0,
+        };
+        atlas.refresh_pads();
+        atlas
+    }
+
+    /// 一格左半不透明、右半全透明的图集 —— 叠加路径唯一有意义的形状（帽实体 + 透明背景）。
+    ///
+    /// 像素已是 BGRA **预乘**，所以透明那半是四个 0 而不是"颜色 + a=0"。
+    fn half_transparent_atlas() -> Atlas {
+        let (w, h) = (8u32, 8u32);
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        for y in 0..4u32 {
+            for x in 0..4u32 {
+                if x >= 2 {
+                    continue; // 右半保持全 0 = 全透明
+                }
+                let i = ((y * w + x) * 4) as usize;
+                pixels[i..i + 4].copy_from_slice(&[30, 20, 10, 255]);
+            }
         }
+        let mut atlas = Atlas {
+            pixels,
+            width: w,
+            height: h,
+            cell_w: 4,
+            cell_h: 4,
+            cols: 2,
+            rows: 2,
+            pads: Vec::new(),
+            decode_ms: 0,
+            encoded_bytes: 0,
+        };
+        atlas.refresh_pads();
+        atlas
     }
 
     #[test]
@@ -1001,34 +1123,6 @@ mod tests {
             dst.chunks_exact(4).all(|p| p == [0, 255, 0, 255]),
             "缩小取样必须留在自己格内"
         );
-    }
-
-    /// 一格左半不透明、右半全透明的图集 —— 叠加路径唯一有意义的形状（帽实体 + 透明背景）。
-    ///
-    /// 像素已是 BGRA **预乘**，所以透明那半是四个 0 而不是"颜色 + a=0"。
-    fn half_transparent_atlas() -> Atlas {
-        let (w, h) = (8u32, 8u32);
-        let mut pixels = vec![0u8; (w * h * 4) as usize];
-        for y in 0..4u32 {
-            for x in 0..4u32 {
-                if x >= 2 {
-                    continue; // 右半保持全 0 = 全透明
-                }
-                let i = ((y * w + x) * 4) as usize;
-                pixels[i..i + 4].copy_from_slice(&[30, 20, 10, 255]);
-            }
-        }
-        Atlas {
-            pixels,
-            width: w,
-            height: h,
-            cell_w: 4,
-            cell_h: 4,
-            cols: 2,
-            rows: 2,
-            decode_ms: 0,
-            encoded_bytes: 0,
-        }
     }
 
     /// 空底子上"叠加"必须逐字节等于"拷贝" ⇒ 一次性钉住两条路径共用同一套几何
@@ -1213,6 +1307,7 @@ mod tests {
 
         let mut atlas = Atlas::load(&s("good.webp"), 2, 2, 4, 4).expect("起点图集");
         let pixels_before = atlas.pixels.clone();
+        let pads_before = atlas.pads.clone();
         let meta_before = (atlas.width, atlas.height, atlas.encoded_bytes);
         assert_eq!(
             pixels_before.len(),
@@ -1239,6 +1334,10 @@ mod tests {
             assert_eq!(
                 atlas.pixels, pixels_before,
                 "reload 失败之后像素必须还是原来那一只（{why}）"
+            );
+            assert_eq!(
+                atlas.pads, pads_before,
+                "像素没换 ⇒ 留白也不许动：坏件之后 snap 读的仍是原图那把尺（{why}）"
             );
             assert_eq!(
                 (atlas.width, atlas.height, atlas.encoded_bytes),
@@ -1272,6 +1371,88 @@ mod tests {
             &atlas.pixels[..4],
             &[0, 0, 128, 128],
             "reload 之后第 0 格必须是**预乘**的 BGRA"
+        );
+
+        // 正向那半的第二击：换一张**带内缩**的同档 sheet ⇒ pads 必须随像素一起换
+        // （P5 换本体后 snap 读旧尺 = 屏上继续悬空，而这没有任何症状）。
+        let mut padded = vec![0u8; (8 * 8 * 4) as usize];
+        for y in 0..8u32 {
+            // 两列 x∈{1,5} = 每个 4px 格各自的相对列 1 ⇒ 四格同形 left=1/right=2
+            for x in [1u32, 5] {
+                let i = ((y * 8 + x) * 4) as usize;
+                padded[i..i + 4].copy_from_slice(&[7, 8, 9, 255]);
+            }
+        }
+        write(
+            "padded.webp",
+            &encode_lossless_rgba(&padded, 8, 8).expect("encode"),
+        );
+        atlas.reload(&s("padded.webp")).expect("同档内缩件必须成功");
+        assert_eq!(
+            atlas.pad(0, 0),
+            Some(CellPad { left: 1, right: 2 }),
+            "reload 成功 ⇒ 留白随新像素现量"
+        );
+        assert_eq!(
+            atlas.pad(1, 1),
+            Some(CellPad { left: 1, right: 2 }),
+            "每一格都要重算，不是只有第一格"
+        );
+    }
+
+    /// CellPad 直测：左 3 右 2 内缩 ⇒ 读数从**格边**量起；同张里的空行格 = None；出格 = None。
+    #[test]
+    fn cell_pad_measures_both_edges_of_a_synthetic_cell() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // 16×8 两张格（cols=2, cell 8×8）：格 0 内缩 left=3/right=2，格 1 全透明。
+        let mut rgba = vec![0u8; (16 * 8 * 4) as usize];
+        for y in 0..8u32 {
+            for x in 3..6u32 {
+                let i = ((y * 16 + x) * 4) as usize;
+                rgba[i..i + 4].copy_from_slice(&[1, 2, 3, 255]);
+            }
+        }
+        let webp = encode_lossless_rgba(&rgba, 16, 8).expect("encode");
+        let path = dir.path().join("pad.webp");
+        std::fs::write(&path, webp).expect("write");
+        let atlas = Atlas::load(&path.to_string_lossy(), 2, 1, 8, 8).expect("load");
+        assert_eq!(
+            atlas.pad(0, 0),
+            Some(CellPad { left: 3, right: 2 }),
+            "剪影 x∈[3,5] ⇒ 左边量 3、右边量 8-1-5=2"
+        );
+        assert_eq!(atlas.pad(0, 1), None, "全透明格没有可贴的边");
+        assert_eq!(atlas.pad(9, 0), None, "出格坐标与全透同形 = None");
+    }
+
+    /// 阈值一把尺：**等于** 8 不算看得见（与命中判定/产线同一比较式），9 才算。
+    /// 没有这组配对，改 `>=` 的"顺手一修"不会有任何测试变红。
+    #[test]
+    fn cell_pad_counts_alpha_above_the_hit_threshold_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // 8×8 单格：列 0 只有 a=8（不许算），列 2..=5 a=9（算），列 7 只有 a=8（不算）。
+        let mut rgba = vec![0u8; (8 * 8 * 4) as usize];
+        for y in 0..8u32 {
+            for (x, a) in [
+                (0u32, 8u8),
+                (2u32, 9u8),
+                (3u32, 9u8),
+                (4, 9),
+                (5, 9),
+                (7u32, 8u8),
+            ] {
+                let i = ((y * 8 + x) * 4) as usize;
+                rgba[i..i + 4].copy_from_slice(&[255, 255, 255, a]);
+            }
+        }
+        let webp = encode_lossless_rgba(&rgba, 8, 8).expect("encode");
+        let path = dir.path().join("thr.webp");
+        std::fs::write(&path, webp).expect("write");
+        let atlas = Atlas::load(&path.to_string_lossy(), 1, 1, 8, 8).expect("load");
+        assert_eq!(
+            atlas.pad(0, 0),
+            Some(CellPad { left: 2, right: 2 }),
+            "a=8 的列必须留在 pad 外：比较式是 > {ALPHA_HIT_THRESHOLD}，不是 >="
         );
     }
 
@@ -1346,6 +1527,54 @@ mod tests {
         let webp = encode_lossless_rgba(&solid_segment(colors), 8 * 4, colors.len() as u32 * 4)
             .expect("编码");
         std::fs::write(dir.join(name), webp).expect("写临时段");
+    }
+
+    /// P5 换本体整链（[`AtlasSet::reload_segments`] ⇒ 逐段 [`Atlas::reload`]）之后
+    /// **留白必须跟着新像素走**：snap 读旧尺没有任何屏上症状（只是继续按旧素材悬空），
+    /// 所以这一条是"换像素必换 pads"在换本体路径上的唯一证人。
+    #[test]
+    fn a_segmented_body_reloads_with_fresh_pads() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let old = split_manifest("pad_a.webp", "pad_b.webp");
+        // 段形与 split_manifest 相同（2+2 行、格 4×4、8 列），像素带内缩：每格相对列 1 可见。
+        let inset = || {
+            let (w, h) = (32u32, 8u32);
+            let mut rgba = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    if x % 4 == 1 {
+                        let i = ((y * w + x) * 4) as usize;
+                        rgba[i..i + 4].copy_from_slice(&[4, 5, 6, 255]);
+                    }
+                }
+            }
+            rgba
+        };
+        let webp = encode_lossless_rgba(&inset(), 32, 8).expect("编码");
+        std::fs::write(dir.path().join("pad_a.webp"), &webp).expect("写段 a");
+        std::fs::write(dir.path().join("pad_b.webp"), &webp).expect("写段 b");
+        let mut set = AtlasSet::load(dir.path(), &old).expect("装载起点");
+        assert_eq!(
+            set.pad(&old, 0, 0),
+            Some(CellPad { left: 1, right: 2 }),
+            "起点读数先钉住（fixture 前提）"
+        );
+
+        let new = split_manifest("swap_a.webp", "swap_b.webp");
+        // 换体件：整格不透明 ⇒ pads 应翻成 (0,0)；若 reload_segments 漏重算，这里读到 (1,2)。
+        write_segment(dir.path(), "swap_a.webp", &ROW_RGBA[..2]);
+        write_segment(dir.path(), "swap_b.webp", &ROW_RGBA[2..]);
+        set.reload_segments(dir.path(), &new).expect("同段形整只换");
+        assert_eq!(
+            set.pad(&new, 0, 0),
+            Some(CellPad { left: 0, right: 0 }),
+            "段 0 换新像素 ⇒ 留白现量"
+        );
+        assert_eq!(
+            set.pad(&new, 2, 7),
+            Some(CellPad { left: 0, right: 0 }),
+            "段 1 也要现量（reload 是按段各自刷的）"
+        );
     }
 
     /// 走 `AtlasSet::blit` 真路径取全局 `(row, col)` 格的第 0 个像素（预乘 BGRA）。

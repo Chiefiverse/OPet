@@ -180,9 +180,9 @@ impl Default for Options {
             monitor: None,
             panel_bottom: 0.0,
             panel_top: 0.0,
-            // 24 = 按 300 s 窗口实测挑的（首飞 3 s、5 min 内 7 次升空）；旧的 1 是样本里最稀的一出
-            // （5 min 只 1 次、飞 6 s）⇒ 裸跑看不见升空，读数见 DESIGN §6.1.26 ⑭。
-            seed: 24,
+            // ㊱ 前 = 写死的 24（300 s 窗口实测挑的展示档，读数史 = DESIGN §6.1.26 ⑭）；
+            // 本批翻向「裸跑不再重放同一齣戏」⇒ 缺省吃启动时钟，重放走显式 `--seed`。
+            seed: overlay_common::seed::resolve_seed(None, std::time::SystemTime::now()),
             db: None,
             test_rect: false,
             no_cursor: false,
@@ -3757,7 +3757,21 @@ impl App {
         }
         self.last_intent = Some(intent.clone());
         let cell = intent.sprite.map(|s| (s.row as u32, s.col as u32));
-        let moved = self.apply_margin(intent.surface.pos);
+        // ㊱ 爬墙贴边：物理把格子钳到贴墙，而爬墙素材格内有 43–61 px 透明留白 ⇒ 可见身体
+        // 悬空。平移只发生在这里（intent 下游），格像素与 input region 随窗口一起走。
+        let snap = match self.sim.as_ref() {
+            Some(sim) => overlay_common::wall_snap::climb_snap_dx(
+                intent,
+                self.atlas.as_ref(),
+                self.manifest,
+                &sim.world,
+            ),
+            None => 0.0,
+        };
+        let moved = self.apply_margin(petcore::geom::Vec2::new(
+            intent.surface.pos.x + snap,
+            intent.surface.pos.y,
+        ));
         let new_cell = cell.is_some() && (cell != self.drawn_cell || self.force_draw);
 
         let outcome = match classify_tick(new_cell, moved, self.frame_pending) {
@@ -5363,6 +5377,22 @@ mod tests {
             1,
             "台账口在 tick 环里恰好一次调用（实际 {} 处）；成 0 = 缝被拆了，成 2 = 有第二条台账",
             code.matches("note_frame").count()
+        );
+    }
+
+    /// ㊱ 爬墙贴边的两家用同一把尺：换算唯一住在 `overlay_common::wall_snap`，
+    /// 本客户端只许有一个调用点（needle 先例 = win32 dress.rs 同名测）。
+    /// 第二个调用点 = 屏上有了两份窗口位置口径，而贴边量是同一个intent的两把尺。
+    #[test]
+    fn the_climb_snap_has_exactly_one_mouth_in_app() {
+        let code = include_str!("app.rs")
+            .split("\nmod tests {")
+            .next()
+            .expect("本文件有 `mod tests`，切不出来说明结构变了");
+        assert_eq!(
+            code.matches("climb_snap_dx(").count(),
+            1,
+            "贴边平移出现第二个调用点 ⇒ present 之外又有人改窗口位置"
         );
     }
 

@@ -26,7 +26,8 @@ opet overlay [--probe | --seconds N] …（独立二进制 opet-overlay-wayland 
   --panel-bottom N   底边面板高度（逻辑像素，默认 0；决定地面往上抬多少）
   --panel-top N      顶边栏高度（逻辑像素，默认 0）。layer-shell 的 margin 从可用区量起，
                      顶部有栏时不给这个值 ⇒ 宠物整体下移一个栏高、脚掉到屏幕外
-  --seed N           内核随机种子（默认 24）
+  --seed N           内核随机种子（不给 = 每次启动吃时钟纳秒，裸跑不再重放同一齣戏；
+                     要逐位重放就显式给 N。§6.1.26 ㊱ 翻向前缺省 = 写死的 24）
   --db PATH          抽取落库的 sqlite 存档（绝对路径）。**不给就是内存库**：菜单与结果卡
                      一律打 DRYRUN 标、不产生任何文件 —— 与 `opet pull` 的默认存档红线同族，
                      别让一条随手起的 overlay 写脏用户真存档
@@ -208,7 +209,7 @@ impl Args {
             monitor: self.monitor.clone(),
             panel_bottom: pb,
             panel_top: pt,
-            seed: self.seed.unwrap_or(24),
+            seed: overlay_common::seed::resolve_seed(self.seed, std::time::SystemTime::now()),
             db: self.db.clone(),
             test_rect: self.test_rect,
             no_cursor: self.no_cursor,
@@ -420,21 +421,30 @@ mod tests {
         assert_eq!(b.options().unwrap().seconds, Some(3.0));
     }
 
-    /// 缺省内核种子 = **24**，且帮助行写的数必须与实现同值（两平台各钉一遍 ⇒ `--seed` 缺省
-    /// 漂移会红）。为什么不是 1：真机舞台几何下 300 s 探针里 seed 1 只升空 1 次、飞 6 s，
-    /// 24 是 7 次、首飞 3 s ⇒ 裸跑就得看得见"偶尔升空"。**只挪演示起点，不动分佈**
-    /// （`BehaviorConfig` 一字未改 ⇒ 基线指纹 `ed2a7a7df379e3c8` 不受影响）。
+    /// ㊱ 口径翻向（用户拍板「看上去不像随机的」）：缺省 = 启动时钟纳秒，与 win32 同口径而
+    /// **不再同值**；24 的读数史（300 s 探针 7 次升空/首飞 3 s）留在 DESIGN §6.1.26 ⑭/㊱。
+    /// 判定对象 = 决议形状：显式必胜、裸跑能出值、USAGE 同词、写死的 24 不许复活
+    /// （needle 用 concat 拆写，否则这条测数到自己 = 永久红）。
     #[test]
-    fn the_default_seed_is_the_showcase_value_and_usage_agrees() {
-        let a = parse(&v(&["--test-rect"])).unwrap();
-        assert_eq!(
-            a.options().unwrap().seed,
-            24,
-            "缺省 seed 必须与 overlay-win32 那份同值（两家裸跑看同一齣戏）"
-        );
+    fn the_default_seed_follows_the_clock_and_usage_agrees() {
         let b = parse(&v(&["--test-rect", "--seed", "1"])).unwrap();
-        assert_eq!(b.options().unwrap().seed, 1, "挪缺省不许让显式 --seed 失效");
-        assert!(USAGE.contains("默认 24"), "USAGE 里的缺省数与实现漂移");
+        assert_eq!(b.options().unwrap().seed, 1, "翻缺省不许让显式 --seed 失效");
+        let a = parse(&v(&["--test-rect"])).unwrap();
+        let _ = a.options().unwrap().seed;
+        assert!(
+            USAGE.contains("每次启动吃时钟纳秒"),
+            "USAGE 里的缺省措辞与实现漂移（帮助写完就没人回头看过 = `--cell` 那一族）"
+        );
+        assert_eq!(
+            include_str!("cli.rs")
+                .split("\nmod tests {")
+                .next()
+                .unwrap_or_else(|| panic!("本文件有 `mod tests`，切不出来说明结构变了"))
+                .matches(concat!("unwrap_or(", "24)"))
+                .count(),
+            0,
+            "写死的 24 复活 ⇒ 缺省种子不再由 overlay_common::seed 一处决议"
+        );
     }
 
     #[test]

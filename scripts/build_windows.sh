@@ -419,6 +419,8 @@ opet-overlay-win32 --manifest __MANIFEST__ --seconds 300 --seed 1 --db opet-sess
 
 echo.
 echo ==== 4/4  language and motion from the command line (60s) ====
+REM No --seed here on purpose: since batch 31 the default seed comes from the
+REM clock, so every bare launch plays a different show. Pass --seed N to replay.
 opet-overlay-win32 --manifest __MANIFEST__ --seconds 60 --lang ja --motion off
 
 echo.

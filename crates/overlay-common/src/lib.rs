@@ -62,7 +62,9 @@ pub mod audio;
 pub mod dress;
 pub mod gesture;
 pub mod region;
+pub mod seed;
 pub mod ui;
+pub mod wall_snap;
 pub mod zone;
 
 /// 再导出：搬进来的六个模块内部互引全走 `crate::menu::…` 这类**根路径**，把它们钉在 crate

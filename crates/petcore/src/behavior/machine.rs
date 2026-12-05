@@ -856,9 +856,10 @@ impl BehaviorMachine {
 
     /// 锚点是否贴在任何一面墙上（含舞台左右边；退化舞台不成立）。
     fn near_any_wall(world: &World, body: &Body) -> bool {
-        let lo = world.left_wall() + body.half_width;
-        let hi = world.right_wall() - body.half_width;
-        hi > lo && (body.pos.x <= lo + SUPPORT_EPS || body.pos.x >= hi - SUPPORT_EPS)
+        match world.wall_anchor_x(body.half_width) {
+            Some((lo, hi)) => body.pos.x <= lo + SUPPORT_EPS || body.pos.x >= hi - SUPPORT_EPS,
+            None => false,
+        }
     }
 
     /// 巡线到达点正下方/上方是否就有可站的支撑面（地面 / 平台顶，**不含天花板** ——

@@ -89,6 +89,8 @@ pub struct Options {
     /// 所以这一格是"现量打底、旗覆盖"，两个来源都真。
     pub panel_bottom: Option<f32>,
     /// 行为内核的种子。同种子必须逐位重放（硬约束 #8）。
+    /// ㊱ 起缺省 = 启动时刻的时钟纳秒（`overlay_common::seed::resolve_seed`），
+    /// 要"这一齣戏明天再看一遍"就显式给 `--seed N`。
     pub seed: u64,
     /// `--lang` 的**原始字符串**（M7-e 转真）。解释不在这里：合法性由
     /// [`crate::settings::validate_cli`] 判（`cli.rs` 据此报错退出），语义由
@@ -136,9 +138,9 @@ impl Default for Options {
             monitor: None,
             panel_top: None,
             panel_bottom: None,
-            // 与 Wayland 那份同值（含"为什么是 24"那条注释，见 overlay-wayland/src/app.rs）
-            // ⇒ 两平台裸跑看到的是同一齣戏。
-            seed: 24,
+            // ㉟ 前这里是写死的 24（两家同值 = 裸跑重放同一齣戏）；㊱ 用户拍板「看上去不像
+            // 随机的」⇒ 缺省翻成随启动时钟。两平台同口径而**不再同值**，重放走显式 `--seed`。
+            seed: overlay_common::seed::resolve_seed(None, std::time::SystemTime::now()),
             lang: None,
             motion: None,
             volume: None,
@@ -1248,7 +1250,22 @@ mod win {
             let sprite = intent.sprite.map(|s| ((s.row as u32, s.col as u32), s.key));
             let cell = sprite.map(|(c, _)| c);
             self.last_intent = Some(intent.clone());
-            let (x, y, _, _) = self.frame.window_rect(&intent.surface);
+            // ㊱ 爬墙贴边：物理把格子钳到贴墙，而爬墙素材格内有 43–61 px 透明留白 ⇒
+            // 可见身体悬空。平移只发生在这里（intent 下游），缓冲内容与命中像素一起走。
+            let snap = match self.sim.as_ref() {
+                Some(sim) => overlay_common::wall_snap::climb_snap_dx(
+                    intent,
+                    self.atlas.as_ref(),
+                    self.manifest,
+                    &sim.world,
+                ),
+                None => 0.0,
+            };
+            let surf = petcore::geom::Rect {
+                pos: petcore::geom::Vec2::new(intent.surface.pos.x + snap, intent.surface.pos.y),
+                size: intent.surface.size,
+            };
+            let (x, y, _, _) = self.frame.window_rect(&surf);
             let at = (x, y);
             let moved = at != self.last_at;
             let new_cell = cell.is_some() && (cell != self.drawn_cell || self.force_draw);

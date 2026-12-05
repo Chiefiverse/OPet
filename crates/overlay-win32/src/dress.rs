@@ -1561,4 +1561,16 @@ mod tests {
             "首启赠送出现第二个调用点 ⇒ 名单分流不再是单一事实源"
         );
     }
+
+    /// ㊱ 爬墙贴边的 win32 侧证人：换算唯一住在 `overlay_common::wall_snap`，app.rs 对它的
+    /// 调用点**恰好一处**（present 的窗口定位前）。第二处 = "窗口画在哪"分了家，而窗口外的
+    /// 缓冲/命中仍读同一块像素 ⇒ 症状恰好是点得到而看不见（或反之）。
+    #[test]
+    fn the_climb_snap_has_exactly_one_mouth_in_app() {
+        assert_eq!(
+            app_code().matches("climb_snap_dx(").count(),
+            1,
+            "贴边平移出现第二个调用点 ⇒ present 里有了两份窗口位置口径"
+        );
+    }
 }
