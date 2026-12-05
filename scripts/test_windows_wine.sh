@@ -13,7 +13,9 @@
 # ⚠️ 三条边界（每条都对应回报表里"要真机"的那几格）：
 #   * **Wine 读数不是 Win11 判据**（D5）。本脚本判得动的只有：类型与逻辑在真 Win32 API
 #     上自洽（轮 3）、启动链与摘要 token 齐（轮 6/7）、拒绝路径给理由（轮 2/8/9）、
-#     安装包的磁盘面与 HKCU 面（轮 10 = 静默装/装出来的树/静默卸载留数据，独立临时 prefix）。
+#     安装包的磁盘面与 HKCU 面（轮 10 = 全勾包静默装/装出来的树/静默卸载留数据，独立临时
+#     prefix；轮 11 = ㊼ 免费包磁盘面：素材件数 / 零 *.ogg / 渠道标 / 卸载留数据，另一枚独立
+#     prefix —— 渠道标首写者赢，两轮的 prefix 绝不共享）。
 #     PrivateWorkingSet 恒 0 ⇒ ≤340 MiB 那条在这里**无量**；PER_MONITOR_AWARE_V2 标签
 #     判的是 SetProcessDpiAwarenessContext 的返回值，Wine 的 TRUE ≠ Win11 的 TRUE。
 #   * **交互四件（菜单/换装/抽卡/面板）不在此脚本内** —— HTTRANSPARENT 窗外不投递事件，
@@ -44,7 +46,7 @@ note() { echo "== $*"; }
 ok()   { PASS_COUNT=$((PASS_COUNT + 1)); echo "   ✅ $*" | tee -a "$LOG"; }
 bad()  { FAILURES=$((FAILURES + 1)); echo "   ❌ $*" | tee -a "$LOG"; }
 # 「这一格没跑」与「这一格绿了」是两个不同的事实，汇总必须打得出来（build_windows.sh 第 7 步
-# 的 SKIP 同口径）。第 9/10 轮都依赖盘上样本（账本 / 安装包），缺样本时点名而不是默默少判。
+# 的 SKIP 同口径）。第 9/10/11 轮都依赖盘上样本（账本 / 两枚安装包），缺样本时点名而不是默默少判。
 skipped() { SKIPPED+=("$*"); echo "   ⚠️ SKIP $*" | tee -a "$LOG"; }
 
 # 一条 Wine 调用：$1 = 日志段名，其余 = argv。stdout+stderr 全进 $LOG，退出码单独拿。
@@ -106,15 +108,15 @@ if [ "${#TEST_EXES[@]}" = 0 ]; then
   shopt -u nullglob
 fi
 
-# ── 1/10 --help：参数面文本 ────────────────────────────────────────────────
-note "1/10 --help"
+# ── 1/11 --help：参数面文本 ────────────────────────────────────────────────
+note "1/11 --help"
 run_wine "help" "$EXE" --help || bad "--help 退出码非 0"
 check "help" "USAGE: opet-overlay-win32" yes
 check "help" "no --ipc" yes
 check "help" "no --no-cursor" yes
 
-# ── 2/10 三条 REFUSED 点名拒绝：拒绝必须有理由、有 USAGE、退 2 ─────────────
-note "2/10 REFUSED 开关（--ipc / --ipc-path / --no-cursor）"
+# ── 2/11 三条 REFUSED 点名拒绝：拒绝必须有理由、有 USAGE、退 2 ─────────────
+note "2/11 REFUSED 开关（--ipc / --ipc-path / --no-cursor）"
 for flag in --ipc --ipc-path --no-cursor; do
   run_wine "refused:$flag" "$EXE" "$flag"
   code=$?
@@ -125,8 +127,8 @@ done
 run_wine "refused:--ipc-path X" "$EXE" --ipc-path /tmp/x.sock
 [ $? = 2 ] && ok "--ipc-path 带值同样 exit 2" || bad "--ipc-path 带值退出码非 2"
 
-# ── 3/10 交叉测试 exe 在 Wine 里真跑（M7-g 轮①的固化）────────────────────
-note "3/10 交叉 lib 测试 exe（overlay-win32；petstore 族一并）"
+# ── 3/11 交叉测试 exe 在 Wine 里真跑（M7-g 轮①的固化）────────────────────
+note "3/11 交叉 lib 测试 exe（overlay-win32；petstore 族一并）"
 # 同名多份 = 历史 hash 残留，一律取最新那份，否则测的是旧代码。
 for base in $(printf '%s\n' "${TEST_EXES[@]}" | sed 's|.*/||; s|-[^-]*\.exe$||' | sort -u); do
   newest=$(ls -t target/$TARGET/debug/deps/${base}-*.exe 2>/dev/null | head -1)
@@ -142,8 +144,8 @@ for base in $(printf '%s\n' "${TEST_EXES[@]}" | sed 's|.*/||; s|-[^-]*\.exe$||' 
   fi
 done
 
-# ── 4/10 --probe：五节全有数、exit 0（M7-g 轮②）──────────────────────────
-note "4/10 --probe（期望 PASS / exit 0）"
+# ── 4/11 --probe：五节全有数、exit 0（M7-g 轮②）──────────────────────────
+note "4/11 --probe（期望 PASS / exit 0）"
 run_wine "probe" "$EXE" --probe
 [ $? = 0 ] && ok "--probe：exit 0" || bad "--probe：exit 非 0 ⇒ 这台 Wine 的分层窗口符号或监视器枚举坏了"
 check "probe" "UpdateLayeredWindow 解析得到" yes
@@ -157,8 +159,8 @@ check "probe" "解析不到" no
 check "probe" "== 托盘（shell32）" yes
 check "probe" "Shell_NotifyIconW 解析得到" yes
 
-# ── 5/10 --probe --monitor DISPLAY9：拒绝要有理由（M7-g 轮③）──────────────
-note "5/10 --probe --monitor DISPLAY9（期望 FAIL / exit 1）"
+# ── 5/11 --probe --monitor DISPLAY9：拒绝要有理由（M7-g 轮③）──────────────
+note "5/11 --probe --monitor DISPLAY9（期望 FAIL / exit 1）"
 run_wine "probe-miss" "$EXE" --probe --monitor DISPLAY9
 [ $? = 1 ] && ok "--probe --monitor DISPLAY9：exit 1" || bad "点名不存在的监视器居然退 0"
 check "probe-miss" "点名未命中" yes
@@ -167,8 +169,8 @@ check "probe-miss" "⇒ FAIL" yes
 run_wine "probe-inline" "$EXE" --probe=0
 [ $? = 2 ] && ok "--probe=0：exit 2（本平台是裸旗）" || bad "--probe=0 退出码非 2"
 
-# ── 6/10 --test-rect：第一批冻结行为逐字不变 ──────────────────────────────
-note "6/10 --test-rect --seconds $RECT_SECONDS"
+# ── 6/11 --test-rect：第一批冻结行为逐字不变 ──────────────────────────────
+note "6/11 --test-rect --seconds $RECT_SECONDS"
 run_wine "test-rect" "$EXE" --test-rect --seconds "$RECT_SECONDS"
 [ $? = 0 ] && ok "--test-rect：exit 0（自己到点退出）" || bad "--test-rect 退出码非 0"
 check "test-rect" "矩形档=是" yes
@@ -176,8 +178,8 @@ check "test-rect" "windows overlay 摘要：" yes
 check "test-rect" "scale 1.00×（PER_MONITOR_AWARE_V2）" yes
 check "test-rect" "buffer 错误 0" yes
 
-# ── 7/10 live：本体 + --db + OPET_PETS/OPET_ACCESSORIES + --allow-unowned-pets（M7-g 轮④）
-note "7/10 live --seconds $LIVE_SECONDS（tiger + 新库 + 库根注入）"
+# ── 7/11 live：本体 + --db + OPET_PETS/OPET_ACCESSORIES + --allow-unowned-pets（M7-g 轮④）
+note "7/11 live --seconds $LIVE_SECONDS（tiger + 新库 + 库根注入）"
 mkdir -p "$ROOT/scratch"
 DB_WIN=$(winepath -w "$ROOT/scratch/wine_m8.db" 2>/dev/null)
 rm -f "$ROOT/scratch/wine_m8.db"
@@ -210,24 +212,24 @@ else
   bad "live：配置来源行两档都没打 ⇒ M7-e 那条链断了"
 fi
 
-# ── 8/10 --db 相对路径：落笔前拒绝（源级门禁之外的运行时面）───────────────
-note "8/10 --db 相对路径（期望 exit 2 且点名绝对路径）"
+# ── 8/11 --db 相对路径：落笔前拒绝（源级门禁之外的运行时面）───────────────
+note "8/11 --db 相对路径（期望 exit 2 且点名绝对路径）"
 run_wine "db-relative" "$EXE" --manifest assets/pets/tiger/pet.json --seconds 2 --db scratch/relative.db
 code=$?
 [ "$code" = 2 ] && ok "相对 --db：exit 2" || bad "相对 --db 没被拒（退出码 $code）"
 check "db-relative" "存档路径必须是绝对路径" yes
 
-# ── 9/10 跨平台账本回归：Linux 的 opet 读 Windows 二进制写下的库（M6 那格的固化）
+# ── 9/11 跨平台账本回归：Linux 的 opet 读 Windows 二进制写下的库（M6 那格的固化）
 # 样本 = m6 那轮 Wine 真跑写下的 m6.db（12 条抽取）。⚠️ 第 7 轮的新库**不能**当样本：
 # banner 惰性到开菜单那一刻才装，无人点击的库上 audit verify 必然报「库里没有 banner」——
 # 那是正确结果，不是病（11-25 实测）。head 哈希钉死 = 整条重放链不许悄悄漂移。
-note "9/10 opet audit verify --db <Wine 写下的 m6.db>"
+note "9/11 opet audit verify --db <Wine 写下的 m6.db>"
 M6_DB="$WINEPREFIX/drive_c/users/jun/AppData/Local/opet/m6.db"
 HOST_BIN="target/release/opet"
 if [ ! -f "$M6_DB" ]; then
-  skipped "9/10（$M6_DB 不在 ⇒ M6 那轮的账本样本被清过）"
+  skipped "9/11（$M6_DB 不在 ⇒ M6 那轮的账本样本被清过）"
 elif [ ! -f "$HOST_BIN" ]; then
-  skipped "9/10（没有 target/release/opet ⇒ cargo build --release 后重跑）"
+  skipped "9/11（没有 target/release/opet ⇒ cargo build --release 后重跑）"
 else
   "$HOST_BIN" audit verify --db "$M6_DB" >>"$LOG" 2>&1
   code=$?
@@ -236,17 +238,17 @@ else
   check "audit" "head=9913a0648dbd26985a1cbbf3b64660d3b51f865e08d05e2966f73c2f64ff819f" yes
 fi
 
-# ── 10/10 NSIS 安装包：静默装 → 磁盘与 HKCU 实测 → 静默卸载留数据（㉗）──────
+# ── 10/11 NSIS 安装包：静默装 → 磁盘与 HKCU 实测 → 静默卸载留数据（㉗）──────
 # 为什么单开一个临时 prefix：这一轮要**真跑卸载器**，而卸载段的判据正是"用户数据没被删"。
 # 拿共享 prefix（$WINEPREFIX）试 = 拿第 9 轮那份唯一的跨平台账本样本
 # （…/Local/opet/m6.db）当赌注，赌输丢证人、赌赢什么也不多 ⇒ 破坏面关进自己的沙盒。
 # 另：本机 Wine 拒在 /tmp 下建 prefix（`'/tmp' is not owned by you`，/tmp = drwxrwxrwt）
 # ⇒ 落 scratch。构建脚本第 7 步探不到 makensis 时是 SKIP 并打红字，这里同理：没跑就点名。
-note "10/10 NSIS 安装包（静默装 / 树与注册表实测 / 静默卸载）"
+note "10/11 NSIS 安装包（静默装 / 树与注册表实测 / 静默卸载）"
 SETUP="$ROOT/dist/opet-win32-setup.exe"
 IPFX="$LOG_DIR/wine_installer_prefix"
 if [ ! -f "$SETUP" ]; then
-  skipped "10/10（盘上没有 $SETUP ⇒ 安装包这一面本轮无量；先看构建脚本第 7 步是不是 SKIP）"
+  skipped "10/11（盘上没有 $SETUP ⇒ 安装包这一面本轮无量；先看构建脚本第 7 步是不是 SKIP）"
 else
   iwine() { local seg="$1"; shift; echo "--- $seg ---" >>"$LOG"; WINEPREFIX="$IPFX" wine "$@" >>"$LOG" 2>&1; local c=$?; echo "[$seg exit=$c]" >>"$LOG"; return $c; }
   # reg 的读数一律收到变量里自己判，不靠整份日志 grep —— 同一 token 在别的轮次可能出现（假绿）。
@@ -264,7 +266,7 @@ else
   rm -rf "$IPFX"
   iwine "installer:wineboot" wineboot -u
   if [ $? != 0 ]; then
-    bad "10/10 临时 prefix 建不起来（wineboot 非 0）⇒ 这一轮没有读数"
+    bad "10/11 临时 prefix 建不起来（wineboot 非 0）⇒ 这一轮没有读数"
   else
     # NSIS 的 /D= 硬规则：**必须**是命令行最后一个参数，且路径不带引号（引号会进路径本身）。
     iwine "installer:install" "$SETUP" /S "/D=$INST_WIN"
@@ -371,6 +373,77 @@ else
     [ -f "$MARK" ] && ok "静默卸载保留渠道标记（$MARK 还在，复装/复用账本的事实不丢）" ||
       bad "静默卸载删掉了渠道标记 ⇒ 复装会当新装重写，「安装期事实」变成安装器每次的心情"
     echo "   临时 prefix 留在 $IPFX（439 MB 量级，下一轮开头自己 rm -rf 重建）" >&2
+  fi
+fi
+
+# ── 11/11 免费安装包（㊼ 产线产物）：磁盘面专判 ────────────────────────────
+# 判的是"免费包装的确实是免费内容集"这一格——第 10 轮吃同一份 installer.nsi 的逻辑（渠道标
+# 分支、卸载留数据、快捷方式参数），本轮不重复；本轮独有的只有素材面：件数/零音频/包身份。
+# prefix 必须与第 10 轮隔离：edition 是**首写者赢**，混用会互相污染（L338 那格种 full 的
+# 反证判的就是"标记不被复装改写"，两轮共 prefix 会让它判到上一轮的残留）。
+note "11/11 免费安装包（3 本体 + 6 配件 / 零 *.ogg / 渠道标 / 卸载留数据）"
+FSETUP="$ROOT/dist/opet-win32-free-setup.exe"
+FIPFX="$LOG_DIR/wine_installer_free_prefix"
+if [ ! -f "$FSETUP" ]; then
+  skipped "11/11（盘上没有 $FSETUP ⇒ 免费装机面本轮无量；先跑 EDITION=free bash scripts/build_windows.sh）"
+else
+  fwine() { local seg="$1"; shift; echo "--- $seg ---" >>"$LOG"; WINEPREFIX="$FIPFX" wine "$@" >>"$LOG" 2>&1; local c=$?; echo "[$seg exit=$c]" >>"$LOG"; return $c; }
+  freg() { WINEPREFIX="$FIPFX" wine reg query "$@" 2>/dev/null | tr -d '\r' | grep -E 'REG_(SZ|DWORD|EXPAND_SZ|MULTI_SZ)'; }
+  FUNK='HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\OPet'
+  FINST_WIN='C:\opet-finst'
+  FINST="$FIPFX/drive_c/opet-finst"
+  FWHO=$(id -un)
+  FAPPLOCAL="$FIPFX/drive_c/users/$FWHO/AppData/Local/opet"
+
+  rm -rf "$FIPFX"
+  fwine "finstaller:wineboot" wineboot -u
+  if [ $? != 0 ]; then
+    bad "11/11 临时 prefix 建不起来（wineboot 非 0）⇒ 这一轮没有读数"
+  else
+    fwine "finstaller:install" "$FSETUP" /S "/D=$FINST_WIN"
+    [ $? = 0 ] && ok "免费包静默安装：exit 0" || bad "免费包静默安装退出码非 0（见日志 finstaller:install 段）"
+    for f in opet-overlay-win32.exe run.bat help.bat README-win32-test.txt uninstall.exe; do
+      [ -f "$FINST/$f" ] && ok "免费包装进了 $f" || bad "免费包没装进 $f（$FINST 里找不到）"
+    done
+    # 件数判据 = 源目录与装出**相等**（源从 dist/opet-win32-free 动态拿，不写死 3/6——
+    # 名单将来若按渠道拆表，这里红的是"没装全"，不是"计划变了"）。9+18 的文件数是打印。
+    FSRC_PETS=$(ls -d "$ROOT/dist/opet-win32-free/assets/pets"/*/ 2>/dev/null | wc -l)
+    FSRC_ACCS=$(ls -d "$ROOT/dist/opet-win32-free/assets/accessories"/*/ 2>/dev/null | wc -l)
+    FINST_PETS=$(ls -d "$FAPPLOCAL"/pets/*/ 2>/dev/null | wc -l)
+    FINST_ACCS=$(ls -d "$FAPPLOCAL"/accessories/*/ 2>/dev/null | wc -l)
+    printf '   实测：$INSTDIR 文件 %s 个 / 本体库 %s→%s 只 / 配件库 %s→%s 件\n' \
+      "$(find "$FINST" -type f 2>/dev/null | wc -l)" "$FSRC_PETS" "$FINST_PETS" "$FSRC_ACCS" "$FINST_ACCS"
+    [ "$FINST_PETS" = "$FSRC_PETS" ] && [ "$FINST_PETS" -gt 0 ] &&
+      ok "免费本体库整段落地（$FINST_PETS/$FSRC_PETS 只）" ||
+      bad "免费本体库装了 $FINST_PETS/$FSRC_PETS 只 ⇒ File /r 静默少收（或 staging 与 dist 分叉）"
+    [ "$FINST_ACCS" = "$FSRC_ACCS" ] && [ "$FINST_ACCS" -gt 0 ] &&
+      ok "免费配件库整段落地（$FINST_ACCS/$FSRC_ACCS 件）" ||
+      bad "免费配件库装了 $FINST_ACCS/$FSRC_ACCS 件 ⇒ File /r 静默少收"
+    # D17 免费矩阵的定义判据：**零音频**。装机树 + 素材根一起扫，一枚 *.ogg 都不许有
+    #（⑨-⑥① 那格"全量内容冒充免费包"要挡的正是这个；sounds.json 同判）。
+    FOGG=$(find "$FINST" "$FAPPLOCAL" \( -name '*.ogg' -o -name '*.oga' -o -name '*.mp3' -o -name 'sounds.json' \) 2>/dev/null | wc -l)
+    [ "$FOGG" = 0 ] && ok "免费包装机面零音频件（ogg/oga/mp3/sounds.json 全树 $FOGG 枚）" ||
+      bad "免费包装机面出现 $FOGG 枚音频/拍点件 ⇒ 裁净链断了，这枚包不是 D17 免费档"
+    # 渠道标记：免费包写完必须是 free（与第 10 轮同一条 NSIS 分支，这里吃的是免费包自己的事实）。
+    FMARK_RAW=$(tr -d '\r\n' <"$FAPPLOCAL/edition" 2>/dev/null)
+    [ "$FMARK_RAW" = "free" ] && ok "免费包装机写了渠道标记 edition=free（实测=「$FMARK_RAW」）" ||
+      bad "免费包没写出 free 标记（实测=「$FMARK_RAW」）⇒ 装机不会锁抽卡落盘，商店页那句承诺没了"
+    # DisplayVersion 带档（㊼ VER=free-…）= 控制面板能分清装的是哪一枚包。
+    freg "$FUNK" /v DisplayVersion | grep -qF "free" &&
+      ok "控制面板身份行带档（DisplayVersion 含 free）" ||
+      bad "DisplayVersion 没带上 free 档标 ⇒ 两枚包在控制面板里无法区分"
+    # 静默卸载：程序文件删净（有界轮询，同第 10 轮的纪律），素材与标记留盘。
+    fwine "finstaller:uninstall" "${FINST_WIN}\\uninstall.exe" /S
+    for _ in $(seq 20); do [ ! -f "$FINST/opet-overlay-win32.exe" ] && break; sleep 0.5; done
+    [ ! -f "$FINST/opet-overlay-win32.exe" ] && ok "免费包静默卸载：程序文件已删" ||
+      bad "免费包卸载后 exe 还在 ⇒ 卸载段没跑（或轮询窗口太短，看日志 finstaller:uninstall）"
+    # 免费档没有 tiger（⑪-补 同位替换）：留证判 bear。
+    [ -f "$FAPPLOCAL/pets/bear/pet.json" ] &&
+      ok "免费包静默卸载保留素材（%LOCALAPPDATA%\\opet\\pets\\bear 还在）" ||
+      bad "免费包卸载删掉了素材根 ⇒ 那句「默认不删」在免费档上没落在分支上"
+    [ -f "$FAPPLOCAL/edition" ] && ok "免费包静默卸载保留渠道标记" ||
+      bad "免费包卸载删掉了渠道标记 ⇒ 复装会当新装重写"
+    echo "   免费包临时 prefix 留在 $FIPFX（下一轮开头自己 rm -rf 重建）" >&2
   fi
 fi
 

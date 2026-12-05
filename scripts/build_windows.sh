@@ -6,22 +6,27 @@
 #   2. 交叉 clippy + 交叉测试**编译**（--no-run）；
 #   3. 交叉 release 构建 `opet-overlay-win32.exe`；
 #   4. exe 的 DLL 导入表对白名单核一遍（判据在下面，多一个名字就让构建失败）；
-#   5. 摊开 dist/opet-win32/ = exe + 资产三件套 + README（含报告表）+ run.bat（CRLF，
+#   5. 摊开 dist/opet-win32/（EDITION=free ⇒ dist/opet-win32-free/）= exe + 资产三件套 + README（含报告表）+ run.bat（CRLF，
 #      **一份正文 + 一张替换表**：这里的 run.bat 是解压版，装机版另摊在 dist/.installer/）；
 #   6. 打成单个 zip（带 CRC 自检 + sha256）—— 要跨机器拷的东西，目录树少一个文件不会报错；
 #   7. NSIS 安装包（㉗）= 同一份正文编两个包：全勾交付包 + 引擎档判据样本（-DNO_ASSETS）。
 #      内容数**不数 makensis 日志**（这份 3.13 连 /V5 都不打 `File:` 行）⇒ 编之前核素材源
-#      目录非空、编之后核"交付包严格大于判据样本"，装机后的实测文件数归 Wine 第 10 轮。
+#      目录非空、编之后核"交付包严格大于判据样本"，装机后的实测文件数归 Wine 第 10/11 轮。
 #      探不到 makensis 就 **SKIP 并打红字**，"没跑"不当"绿了"。
+#      ㊼ 起 EDITION=free 只出免费交付包（素材源 = free_pack 裁剪 staging，引擎档不编）。
 #
 # 用法：
 #   bash scripts/build_windows.sh                 # 完整流程（默认本体 = assets/pets/tiger）
 #   PET=spacecat bash scripts/build_windows.sh    # 换一份本体
+#   EDITION=free bash scripts/build_windows.sh    # ㊼ 免费档产线：素材源换 tools/free_pack.sh
+#     #   的裁剪 staging（3 本体 + 6 配件、无 sounds.json、零 *.ogg），产物落
+#     #   dist/opet-win32-free/ + opet-win32-free_*.zip + opet-win32-free-setup.exe，
+#     #   不编引擎档；免费 staging 缺失 = fail 点名先跑 free_pack.sh，本脚本不代产
 #   bash scripts/build_windows.sh --quick         # 跳过宿主门禁（只交叉 + 打包）
 #   bash scripts/build_windows.sh --clean         # 删掉产物目录与该 target 的构建目录后退出
 #
 # ⚠️ 三条硬边界：
-#   * **本机的 Windows 面 = Wine 11.22**（`bash scripts/test_windows_wine.sh` 十轮全判据化）。
+#   * **本机的 Windows 面 = Wine 11.22**（`bash scripts/test_windows_wine.sh` 十一轮全判据化）。
 #     交叉这几层证明"能编、能链、导入表干净"，Wine 那一套证明"逻辑在真 Win32 API 上自洽"；
 #     但 **Wine 读数不是 Win11 判据**（D5）⇒ 屏上对不对、内存线、DPI 档位只有第 10 步用户
 #     那台真机回答，README 里那张报告表就是为这一格写的。
@@ -39,8 +44,11 @@ ROOT="$PWD"
 TARGET="x86_64-pc-windows-gnu"
 BIN="opet-overlay-win32"
 LINKER="x86_64-w64-mingw32-gcc"
-OUT="dist/opet-win32"
-PET="${PET:-tiger}"
+# ㊼ 渠道档：full = 现行为逐字不变（11 本体/20 配件全量素材，装机版由 NSIS 写免费渠道标 =
+# 渠道分界在落盘权不在抽样）；free = 素材源换成 tools/free_pack.sh 的裁剪 staging（D17 矩阵
+# 的免费内容形态 = 3 本体 + 6 配件、无 sounds.json、零 *.ogg）。OUT/PET 在 fail() 之后随档决议。
+EDITION="${EDITION:-full}"
+FREE_STAGE="$HOME/.local/share/opet/scratch/free_pack/stage"
 QUICK=0
 DO_CLEAN=0
 
@@ -118,7 +126,7 @@ for arg in "$@"; do
     --quick) QUICK=1 ;;
     --clean) DO_CLEAN=1 ;;
     -h | --help)
-      sed -n '1,33p' "$0"
+      sed -n '1,39p' "$0"
       exit 0
       ;;
     *)
@@ -133,6 +141,28 @@ fail() {
   echo "❌ $*" >&2
   exit 1
 }
+
+# EDITION 决议必须 fail-closed：`*)` 落 full = 拼错 EDITION=fre 会静默出一枚冒充免费档的
+# 全勾包（内容面全量），那正是 ⑨-⑥① 判死的东西 ⇒ 拒绝猜测，当场退。
+# 免费档 PET 缺省 = bear（在 ㉝ 名单内）；误给 tiger 不在这改，留给 L325 那把「开机本体不在
+# 产物里」闸当场红 = 好闸的实证（⑪(b)②）。
+case "$EDITION" in
+  full)
+    OUT="dist/opet-win32"
+    PET="${PET:-tiger}"
+    ;;
+  free)
+    OUT="dist/opet-win32-free"
+    PET="${PET:-bear}"
+    echo "   渠道档 = free（产物目录 $OUT；开机本体 = $PET；素材源 = $FREE_STAGE）"
+    ;;
+  *)
+    fail "EDITION=$EDITION 不在 full|free ⇒ 拒绝猜测（拼错静默走全勾 = 出错误渠道的包）"
+    ;;
+esac
+# setup 包名一处决议（README 正文吃 __SETUP_NAME__ 占位符 = run.bat 那张替换表同族做法：
+# 一份正文，档位差异走替换表，不抄两份）。
+SETUP_NAME="$(basename "$OUT")-setup.exe"
 
 if [ "$DO_CLEAN" = 1 ]; then
   step "清理 $OUT 与 target/$TARGET"
@@ -171,12 +201,24 @@ if ! rustup target list --installed 2>/dev/null | grep -qx "$TARGET"; then
     rustup target add "$TARGET" || fail "rustup target add $TARGET 失败"
 fi
 
-for f in pet.json polygon.json; do
-  [ -f "assets/pets/$PET/$f" ] || fail "assets/pets/$PET/$f 不存在 ⇒ 用 PET=<id> 换一份本体"
-done
-# 开机本体的像素档：单张 sheet.webp 或分段 sheet_N.webp 任一即算齐（format-3 起两类并存）。
-ls assets/pets/$PET/sheet*.webp >/dev/null 2>&1 ||
-  fail "assets/pets/$PET 没有任何 sheet*.webp ⇒ 用 PET=<id> 换一份本体"
+if [ "$EDITION" = free ]; then
+  # 免费档的开机事实源 = 裁剪 staging，不是 repo assets/（产线解耦：staging 缺 = fail 点名
+  # 先跑 tools/free_pack.sh，本脚本不代产——代产会把 free_pack 的名单自洽闸绕进打包路径）。
+  [ -d "$FREE_STAGE/pets" ] && [ -d "$FREE_STAGE/accessories" ] ||
+    fail "免费 staging 缺失（$FREE_STAGE 下没有 pets/ 或 accessories/）⇒ 先跑 bash tools/free_pack.sh（本脚本不代产）"
+  for f in pet.json polygon.json; do
+    [ -f "$FREE_STAGE/pets/$PET/$f" ] || fail "免费 staging 里 $PET 缺 $f ⇒ EDITION=free 的 PET 必须在 ㉝ 名单（rabbit/bear/spacecat）"
+  done
+  ls "$FREE_STAGE"/pets/$PET/sheet*.webp >/dev/null 2>&1 ||
+    fail "免费 staging 里 $PET 没有 sheet*.webp ⇒ run.bat 开机必读虚空"
+else
+  for f in pet.json polygon.json; do
+    [ -f "assets/pets/$PET/$f" ] || fail "assets/pets/$PET/$f 不存在 ⇒ 用 PET=<id> 换一份本体"
+  done
+  # 开机本体的像素档：单张 sheet.webp 或分段 sheet_N.webp 任一即算齐（format-3 起两类并存）。
+  ls assets/pets/$PET/sheet*.webp >/dev/null 2>&1 ||
+    fail "assets/pets/$PET 没有任何 sheet*.webp ⇒ 用 PET=<id> 换一份本体"
+fi
 
 # 门禁日志一律留在这里（不在 /tmp、不删）：报出来的总数必须能被二次核对，见下面那一行注释。
 LOG_DIR="$HOME/.local/share/opet/scratch"
@@ -300,6 +342,30 @@ cp "$EXE" "$OUT/$BIN.exe" || fail "拷 exe 失败"
 # 零配件，而收藏册与换装读的是**库根**（`$OPET_PETS` → `%LOCALAPPDATA%\opet\pets`）⇒
 # 真机上两条 `打不开（os error 3）`，换装/换本体的行点了根本没有东西可点。
 # 所以整库入库：十只本体 + 全部在册配件，run.bat 再用环境变量把库根指到包内。
+if [ "$EDITION" = free ]; then
+  # ㊼ 免费档素材源 = free_pack 裁剪 staging（布局差异在此落位：stage 的 pets/ → dist 的
+  # assets/pets/）。只迭代 pets/ 与 accessories/ 两子目录 ⇒ staging 里的 manifest.toml、
+  # free_pack.log、src/、free/ 等非交付物天然排除。
+  for d in "$FREE_STAGE"/pets/*/; do
+    id="$(basename "$d")"
+    [ -f "$d/pet.json" ] && [ -f "$d/polygon.json" ] || continue
+    sh=( "$d"/sheet*.webp )
+    [ -e "${sh[0]}" ] || continue
+    # 反向尺：免费档的定义就是没有音频面（D17 矩阵）⇒ staging 带 sounds.json = 没裁净，
+    # 这枚包就不该叫免费包。宁可停线，不许渠道内容靠运气。
+    [ -e "$d/sounds.json" ] && fail "免费 staging 里 $id 带 sounds.json ⇒ 没裁净（free_pack 的裁剪链断了）"
+    mkdir -p "$OUT/assets/pets/$id" || fail "建不出 $OUT"
+    cp "$d"/pet.json "$d"/polygon.json "${sh[@]}" "$OUT/assets/pets/$id/" ||
+      fail "拷免费本体 $id 失败"
+  done
+  for d in "$FREE_STAGE"/accessories/*/; do
+    id="$(basename "$d")"
+    [ -f "$d/accessory.json" ] && [ -f "$d/sheet.webp" ] || continue
+    mkdir -p "$OUT/assets/accessories/$id" || fail "建不出 $OUT"
+    cp "$d"/{accessory.json,sheet.webp,polygon.json} "$OUT/assets/accessories/$id/" ||
+      fail "拷免费配件 $id 失败"
+  done
+else
 for d in assets/pets/*/; do
   id="$(basename "$d")"
   [ -f "$d/pet.json" ] && [ -f "$d/polygon.json" ] || continue
@@ -322,6 +388,7 @@ for d in assets/accessories/*/; do
   cp "$d"/{accessory.json,sheet.webp,polygon.json} "$OUT/assets/accessories/$id/" ||
     fail "拷配件 $id 失败"
 done
+fi
 [ -f "$OUT/assets/pets/$PET/pet.json" ] ||
   fail "开机本体 $PET 不在产物里 ⇒ run.bat 的 --manifest 指向虚空"
 
@@ -446,6 +513,27 @@ README="$OUT/README-win32-test.txt"
 {
   cat <<'TXT'
 OPet for Windows —— M5/M6/M7 测试包（宠物 + 菜单 + 换装 + 抽卡卡面 + 收藏面板）
+TXT
+  # ⑪-补 教训转正：回报表按全量库写，起舞/切歌/--audio-ping 那几格在免费包上**结构上**
+  # 判不了 ⇒ 免费档必须随档出一份措辞，不许让真机用户去判一格不存在的面。
+  if [ "$EDITION" = free ]; then
+    cat <<'TXT'
+
+【免费版（㊼ 产线产物）】本包 = D17 免费档内容矩阵：3 本体（rabbit/bear/spacecat，
+format-2 单张）+ 6 配件（skicap/shield/ballcap/flag/dragonfly/catflag），
+**无 sounds.json、全包零 *.ogg** = 没有舞蹈与音乐面（回报表 40 的「跳舞」行与 43 那格
+本档不适用，不是缺陷）。抽卡演示**会**抽出付费件卡面但不落盘（屏上「不保存」=
+分界在落盘权不在抽样，㉝「全都留池」）。
+⚠️ 渠道标首写者赢：装机只在 %LOCALAPPDATA%\opet\edition **不存在**时写 free ⇒
+同一台机器同一用户先装过任何一版，渠道判定都不会被后装的包改写（要换档 = 删那枚文件）。
+
+这个目录里
+  opet-overlay-win32.exe   交叉编译出的 64 位程序。不装、不要管理员权限
+  assets/pets/             免费三本体（每只一个目录：pet.json + polygon.json + sheet.webp 单张）
+  assets/accessories/      免费六配件（每件一个目录：accessory.json + sheet.webp + polygon.json）
+TXT
+  else
+    cat <<'TXT'
 
 这个目录里
   opet-overlay-win32.exe   交叉编译出的 64 位程序。不装、不要管理员权限
@@ -453,6 +541,9 @@ OPet for Windows —— M5/M6/M7 测试包（宠物 + 菜单 + 换装 + 抽卡�
                            bear/horse 是 format-3 分段档 = 三张 sheet_N + sounds.json + ogg，
                            它们是 zip 面上唯一的"多 sheet 真机装载"判卷样本）
   assets/accessories/      **整册配件库**（每件一个目录：accessory.json + sheet.webp + polygon.json）
+TXT
+  fi
+  cat <<'TXT'
   run.bat                  双击 = 四段：矩形档 20s → 本体演示态 300s → 带 --db 与豁免旗 300s → 语言/动效 60s，
                            各自到点自己退。开头两行 set 把 OPET_PETS / OPET_ACCESSORIES
                            指到本目录 ⇒ 收藏册与换装行是**活的**（第一轮 zip 不带库根，
@@ -465,7 +556,7 @@ OPet for Windows —— M5/M6/M7 测试包（宠物 + 菜单 + 换装 + 抽卡�
 上面那些开关会被**点名拒绝并给理由**（--ipc / --ipc-path / --no-cursor），
 不会出现"接受了但没有任何作用"。
 ⚠️ 托盘与 NSIS 安装包**已经在 ㉗ 落地**：这一份是**解压版**（run.bat 头两行 set 库根，
-因为解压位置不在程序自己会找的根上）；`opet-win32-setup.exe` 是**装机版**（素材装进
+因为解压位置不在程序自己会找的根上）；`__SETUP_NAME__` 是**装机版**（素材装进
 %LOCALAPPDATA%\opet\{pets,accessories}，run.bat 一个 set 都没有）。两份正文是同一份，
 差别只在构建脚本那张替换表里。
 ㉟ 起**装机版**的快捷方式/开机自启统一带 `--db %LOCALAPPDATA%\opet\opet.db`：首次启动
@@ -515,7 +606,7 @@ TXT
   cat <<'TXT'
 ──── 报告表（填这一页，别凭印象口述）──────────────────────────────────
 ★ = 这一格 Wine 判不了、只有真 Win11 的回答算数（D5 口径：Wine 的内存口径无量、
-DPI 档位只到返回值、叠帧行为与真合成器不同。本机 Wine 十轮绿的都不是这些格）。
+DPI 档位只到返回值、叠帧行为与真合成器不同。本机 Wine 十一轮绿的都不是这些格）。
 
  1. Windows 版本与构建号            ：        （winver 回车，抄那一行）
  2. 分辨率与缩放百分比              ：        （设置 → 显示 → 缩放与布局，两个都抄）
@@ -576,15 +667,41 @@ DPI 档位只到返回值、叠帧行为与真合成器不同。本机 Wine 十�
 38. 托盘图标在 125%/150% 下发虚吗         ：★      （边长取 SM_CXSMICON，.ico 带 16/24/32/48 四层；
                                                 发虚 = 只剩一层被放大）
 39. 托盘点击：左键/右键开菜单、开在指针旁 ：★     （**双击不办事是设计**，别当缺陷报）
+TXT
+  # 行 40/43 是回报表里仅有的两格吃"音频面在场"的判词 ⇒ 免费档随档改措辞；
+  # **编号不重排**（44 行的序号是 daily/DESIGN 的交叉引用位，删行 = 断链）。
+  if [ "$EDITION" = free ]; then
+    cat <<'TXT'
+40. 托盘菜单五行各自真办事吗              ：★      （跳舞/收藏册/语言/设置/退出；"设置"打开的
+                                                应与屏上菜单同一个面板；菜单打开期间画面暂停是
+                                                原生菜单的固有形状。免费档注：「跳舞」行结构上
+                                                无声可判 = 本包无音频，点了不算缺陷）
+TXT
+  else
+    cat <<'TXT'
 40. 托盘菜单五行各自真办事吗              ：★      （跳舞/收藏册/语言/设置/退出；"设置"打开的
                                                 应与屏上菜单同一个面板；菜单打开期间画面暂停是
                                                 原生菜单的固有形状）
+TXT
+  fi
+  cat <<'TXT'
 41. 退出后不留鬼图标                    ：★      （托盘菜单「退出」与 taskkill 各试一次；
                                                 鼠标划过那一格不该还弹 "opet <id>"）
-42. 装完与卸载                          ：★      （双击 opet-win32-setup.exe：组件页三档、
+42. 装完与卸载                          ：★      （双击 __SETUP_NAME__：组件页三档、
                                                 装完 %LOCALAPPDATA%\opet\pets 有东西、开始菜单
                                                 图标点得开且不用设任何环境变量；卸载后
                                                 opet.db 与 config.toml 应**仍在**）
+TXT
+  if [ "$EDITION" = free ]; then
+    cat <<'TXT'
+── 43 在免费档 = 本档无音频面（㊼ 产线：包内零 *.ogg、无 sounds.json）──
+43. 跳舞到底有没有声音                  ：        （本档无舞蹈与音乐可判，写"本档无音频"即可；
+                                                没有可投的音效 = 不是缺陷。全勾档才有这一格，
+                                                读法见 ㉚/㉛ 的仪器口径）
+44. 这一版你最想让我先修的           ：
+TXT
+  else
+    cat <<'TXT'
 ── 43 是 ㉚ 加的一格、㉛ 改了它的读法：那四道闸（清单读不出 / 空表 / 开设备逐台败 / 文件或解码
    失败）今天每一道都会点名，而**投递之后**那一格第一次也有了读数（"取走 N 样本"）──
 43. 跳舞到底有没有声音                  ：★      （先跑一行不带窗的诊断：
@@ -602,6 +719,9 @@ DPI 档位只到返回值、叠帧行为与真合成器不同。本机 Wine 十�
                                                 file_fail/submit_fail）整段抄回来 —— 要那行数字
                                                 就得**让进程自己到点退出**（关控制台 = 读不到账））
 44. 这一版你最想让我先修的           ：
+TXT
+  fi
+  cat <<'TXT'
 
 填不出的格子写"没测"，不要留空 —— 留空我会当成"你测过、没问题"，
 "没测"我才知道下一轮该补哪一格。
@@ -613,9 +733,10 @@ TXT
   printf 'DLL 导入表（本机实测）：\n'
   printf '%s\n' "$DLLS" | sed 's/^/  /'
 } >"$README" || fail "写 README 失败"
-# 正文里那两处 __PET__ 是占位符（用带引号的 heredoc 写正文 ⇒ 反斜杠与 % 都是字面量，
-# 而 $ 展开会咬人，所以路径不插值、事后统一替换）。
+# 正文里那两处 __PET__ 与两处 __SETUP_NAME__ 是占位符（用带引号的 heredoc 写正文 ⇒ 反斜杠
+# 与 % 都是字面量，而 $ 展开会咬人，所以路径不插值、事后统一替换；㊼ 起包名也走这张表）。
 sed -i "s|__PET__|$PET|g" "$README" "$OUT/run.bat"
+sed -i "s|__SETUP_NAME__|$SETUP_NAME|g" "$README"
 
 # ── 自检：目录里该有的都有，且 git 不认识这里 ────────────────────────
 step "产物目录自检"
@@ -626,14 +747,20 @@ done
 ls "$OUT"/assets/pets/$PET/sheet*.webp >/dev/null 2>&1 ||
   fail "产物目录里 $PET 没有任何 sheet*.webp ⇒ run.bat 开机必读虚空"
 # 合并舞包的两只是**分段档判卷样本**（format-3 三张 + 声音件），丢了它们 zip 面就退回只测单张。
-for b in bear horse; do
-  for s in sheet_0 sheet_1 sheet_2; do
-    [ -f "$OUT/assets/pets/$b/$s.webp" ] ||
-      fail "产物目录里 $b 缺 $s.webp ⇒ format-3 分段装载在真机上没有测试面"
+# ㊼：这闸**随档生效、不是删闸**——免费档的 bear 是 format-2 单张且按 D17 定义没有声音面，
+# 硬判必红而红的是正确结果（那两个证人本来就只存在于全勾档）；全勾档照旧一枚不让。
+if [ "$EDITION" = full ]; then
+  for b in bear horse; do
+    for s in sheet_0 sheet_1 sheet_2; do
+      [ -f "$OUT/assets/pets/$b/$s.webp" ] ||
+        fail "产物目录里 $b 缺 $s.webp ⇒ format-3 分段装载在真机上没有测试面"
+    done
+    [ -f "$OUT/assets/pets/$b/sounds.json" ] ||
+      fail "产物目录里 $b 缺 sounds.json ⇒ 拍点/声音面在真机上没有测试面"
   done
-  [ -f "$OUT/assets/pets/$b/sounds.json" ] ||
-    fail "产物目录里 $b 缺 sounds.json ⇒ 拍点/声音面在真机上没有测试面"
-done
+else
+  echo "   ℹ 免费档：无分段/声音测试面（bear = format-2 单张，D17 免费矩阵无音频）⇒ 本闸随档跳过"
+fi
 # 库不空是本轮反馈 1/2 的**打包面判据**：zip 里只有一只 tiger 时，换装与换本体在真机上
 # 根本没有测试面（`打不开` 那两行日志就是证据），所以这里断言的是"库存在且非空"。
 N_PETS=$(ls -d "$OUT"/assets/pets/*/ 2>/dev/null | wc -l)
@@ -730,6 +857,8 @@ if [ "${#NSIS_CMD[@]}" = 0 ]; then
 else
   # 版本号与构建时间一起进 DisplayVersion（控制面板那一行是它唯一的屏上出口）。
   VER="$(git -C "$ROOT" describe --tags --always 2>/dev/null || echo dev)"
+  # ㊼：免费档身份行带档（控制面板那行不许与全勾包混读；试装件 VER=free-trial-… 同族形）。
+  if [ "$EDITION" = free ]; then VER="free-$VER"; fi
   NSIS_LOG="$LOG_DIR/nsis_$(date +%FT%H-%M-%S)_all.log"
   NSIS_LOG_ENGINE="$LOG_DIR/nsis_$(date +%FT%H-%M-%S)_engine.log"
   if [ "$NSIS_VIA_WINE" = 1 ]; then
@@ -744,7 +873,7 @@ else
   #   `grep -c "File:"` = 0）⇒ 那把尺不存在，拿它当门禁就是"永远绿的假门禁"。
   #   换成两段真尺：**编之前**源目录必须非空（空的 `File /r` 是静默的 = "少拷一个文件不报错、
   #   到 Windows 才炸"的同族病），**编之后**交付包必须严格大于引擎档判据样本（挡"素材段
-  #   压根没进包"）。"装完到底有几个文件"归 Wine 第 10 轮实测 —— 那才是装机事实。
+  #   压根没进包"）。"装完到底有几个文件"归 Wine 第 10/11 轮实测 —— 那才是装机事实。
   PETS_SRC=$(find "$OUT/assets/pets" -type f 2>/dev/null | wc -l)
   ACCS_SRC=$(find "$OUT/assets/accessories" -type f 2>/dev/null | wc -l)
   [ "$PETS_SRC" -gt 0 ] || fail "dist 里 assets/pets 一个文件都没有 ⇒ 安装包那段 File /r 会静默收空目录"
@@ -760,36 +889,54 @@ else
   [ "$SETS_INST" = 0 ] || fail "摊出来的装机版 run.bat 带 $SETS_INST 行 OPET_PETS= ⇒ 库根拐杖没撤"
   REL_INST=$(grep -c 'assets\\pets' "$INSTALL_STAGE/run.bat")
   [ "$REL_INST" = 0 ] || fail "摊出来的装机版 run.bat 还有 $REL_INST 处相对 assets\\pets ⇒ --manifest 指向虚空的解压目录树"
-  SETUP="$ROOT/dist/opet-win32-setup.exe"
-  SETUP_PROBE="$ROOT/dist/opet-win32-engine-probe.exe"
-  rm -f "$SETUP" "$SETUP_PROBE"
+  # 包名从 $OUT 派生：full → opet-win32-setup.exe（逐字不变），free → opet-win32-free-setup.exe
+  # （与 ⑪-补 试装件同名 = 渠道一眼可读）。引擎档判据样本**只在全勾档编**（拍板③：它量的是
+  # "同一份正文不勾素材"，与渠道无关；免费档的交付面 = setup + zip 两件）。
+  SETUP="$ROOT/dist/$SETUP_NAME"
+  SETUP_PROBE=""
+  if [ "$EDITION" = full ]; then SETUP_PROBE="$ROOT/dist/opet-win32-engine-probe.exe"; fi
+  rm -f "$SETUP" ${SETUP_PROBE:+"$SETUP_PROBE"}
   MK_COMMON=(-DVER="$VER" -DPET_ID="$PET" -DSRC_DIST="$(os_path "$ROOT/$OUT")"
              -DRUNBAT="$(os_path "$INSTALL_STAGE/run.bat")")
   "${NSIS_CMD[@]}" "${MK_COMMON[@]}" -DOUTFILE="$(os_path "$SETUP")" "$(os_path "$NSI")" \
-    >"$NSIS_LOG" 2>&1 || { tail -20 "$NSIS_LOG" >&2; fail "makensis 全勾包失败（日志 = $NSIS_LOG）"; }
+    >"$NSIS_LOG" 2>&1 || { tail -20 "$NSIS_LOG" >&2; fail "makensis 交付包（$EDITION）失败（日志 = $NSIS_LOG）"; }
+  [ -f "$SETUP" ] || fail "makensis 退 0 却没产出 $SETUP"
   # 引擎档判据样本 = 同一份正文编的第二遍（只把两段素材的 File 挡在外面）。
   # 它是**仪器**不是交付物：素材在安装包里"不勾"是运行期选择，磁盘上没有"不勾素材的那个包"，
   # 所以那句 ≤ 8 MB 只能拿这一遍的字节量。两个数并排打印，不许互相冒充。
-  "${NSIS_CMD[@]}" "${MK_COMMON[@]}" -DNO_ASSETS=1 -DOUTFILE="$(os_path "$SETUP_PROBE")" "$(os_path "$NSI")" \
-    >"$NSIS_LOG_ENGINE" 2>&1 || { tail -20 "$NSIS_LOG_ENGINE" >&2; fail "makensis 引擎档判据样本失败（日志 = $NSIS_LOG_ENGINE）"; }
-  [ -f "$SETUP" ] || fail "makensis 退 0 却没产出 $SETUP"
-  [ -f "$SETUP_PROBE" ] || fail "makensis 退 0 却没产出 $SETUP_PROBE（引擎档判据样本）"
+  # ㊼：这一遍只属于全勾档（免费档不编、不判、不打印 = 风险点里 set -u 那格，一处引用都不留）。
+  if [ "$EDITION" = full ]; then
+    "${NSIS_CMD[@]}" "${MK_COMMON[@]}" -DNO_ASSETS=1 -DOUTFILE="$(os_path "$SETUP_PROBE")" "$(os_path "$NSI")" \
+      >"$NSIS_LOG_ENGINE" 2>&1 || { tail -20 "$NSIS_LOG_ENGINE" >&2; fail "makensis 引擎档判据样本失败（日志 = $NSIS_LOG_ENGINE）"; }
+    [ -f "$SETUP_PROBE" ] || fail "makensis 退 0 却没产出 $SETUP_PROBE（引擎档判据样本）"
+  fi
   PAYLOAD_FILES=$(find "$OUT" -type f | wc -l)
   printf '   产物目录实测 = %s 个文件（安装包收了这些 + staging 那份 run.bat 顶掉 $OUT 那份）\n' "$PAYLOAD_FILES"
-  SIZE_ENG=$(du -b "$SETUP_PROBE" | cut -f1)
   SIZE_ALL=$(du -b "$SETUP" | cut -f1)
-  # 反向尺：素材真进了包。全勾交付包必须**严格大于**引擎档样本，否则说明那两段 File
-  # 要么被 NO_ASSETS 一起挡了（交付包没素材 = 装机看不到收藏册），要么根本没编进去。
-  [ "$SIZE_ALL" -gt "$SIZE_ENG" ] ||
-    fail "全勾包 $SIZE_ALL B 不比引擎档样本 $SIZE_ENG B 大 ⇒ 素材没进交付包（或两遍编的是同一份载荷）"
-  printf '   引擎档（不勾素材，判据样本）= %s B（%s）  ⇒ 判据 ≤ 8 MiB\n' "$SIZE_ENG" "$(du -h "$SETUP_PROBE" | cut -f1)"
-  printf '   全勾档（交付物）        = %s B（%s）  ⇒ 不与 8 MiB 比对（素材另有口径）\n' "$SIZE_ALL" "$(du -h "$SETUP" | cut -f1)"
-  if [ "$SIZE_ENG" -gt $((8 * 1024 * 1024)) ]; then
-    fail "引擎安装包 $SIZE_ENG B > 8 MiB ⇒ 走 §0.1 第 7 条'破线不默越'流程（判据 = §6.1.26 ㉗），不许默默放宽"
+  if [ "$EDITION" = full ]; then
+    SIZE_ENG=$(du -b "$SETUP_PROBE" | cut -f1)
+    # 反向尺：素材真进了包。全勾交付包必须**严格大于**引擎档样本，否则说明那两段 File
+    # 要么被 NO_ASSETS 一起挡了（交付包没素材 = 装机看不到收藏册），要么根本没编进去。
+    [ "$SIZE_ALL" -gt "$SIZE_ENG" ] ||
+      fail "全勾包 $SIZE_ALL B 不比引擎档样本 $SIZE_ENG B 大 ⇒ 素材没进交付包（或两遍编的是同一份载荷）"
+    printf '   引擎档（不勾素材，判据样本）= %s B（%s）  ⇒ 判据 ≤ 8 MiB\n' "$SIZE_ENG" "$(du -h "$SETUP_PROBE" | cut -f1)"
+    printf '   全勾档（交付物）        = %s B（%s）  ⇒ 不与 8 MiB 比对（素材另有口径）\n' "$SIZE_ALL" "$(du -h "$SETUP" | cut -f1)"
+    if [ "$SIZE_ENG" -gt $((8 * 1024 * 1024)) ]; then
+      fail "引擎安装包 $SIZE_ENG B > 8 MiB ⇒ 走 §0.1 第 7 条'破线不默越'流程（判据 = §6.1.26 ㉗），不许默默放宽"
+    fi
+  else
+    # ㊼ 免费档自己的反向尺（⑪-补 同形，当时 15.9 MB > 2.1 MB）：免费 setup 必须严格大于
+    # 裸 exe，否则 = 素材段压根没进包。引擎档参照物不存在，这条尺不冒充它。
+    SIZE_EXE=$(du -b "$OUT/$BIN.exe" | cut -f1)
+    [ "$SIZE_ALL" -gt "$SIZE_EXE" ] ||
+      fail "免费包 $SIZE_ALL B 不比裸 exe $SIZE_EXE B 大 ⇒ 素材没进交付包"
+    printf '   免费档（交付物）        = %s B（%s）  ⇒ 反向尺：严格大于裸 exe %s B\n' "$SIZE_ALL" "$(du -h "$SETUP" | cut -f1)" "$SIZE_EXE"
   fi
   echo "   ✅ 安装包：$SETUP"
   echo "   sha256 ：$(sha256sum "$SETUP" | cut -d' ' -f1)"
-  echo "   判据样本 sha256 ：$(sha256sum "$SETUP_PROBE" | cut -d' ' -f1)"
+  if [ "$EDITION" = full ]; then
+    echo "   判据样本 sha256 ：$(sha256sum "$SETUP_PROBE" | cut -d' ' -f1)"
+  fi
   echo "   日志   ：$NSIS_LOG"
 fi
 
@@ -801,4 +948,4 @@ echo "   单文件包：$ZIP（$(du -h "$ZIP" | cut -f1)）"
 echo "   sha256 ：$(sha256sum "$ZIP" | cut -d' ' -f1)"
 echo "   ⇒ 到 Windows 上先 certutil -hashfile <包名> SHA256 对一眼，再解压、双击 run.bat。"
 echo "   整个目录拷到 Windows 11 x64，双击 run.bat，把 README 末尾那张表填回来。"
-echo "   交叉层只证明\"能编/能链/导入表干净\"；Wine 十轮（scripts/test_windows_wine.sh）只证明逻辑与启动链；屏上对不对要真机。"
+echo "   交叉层只证明\"能编/能链/导入表干净\"；Wine 十一轮（scripts/test_windows_wine.sh）只证明逻辑与启动链；屏上对不对要真机。"
