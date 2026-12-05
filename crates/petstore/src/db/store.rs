@@ -135,6 +135,12 @@ pub enum StoreError {
     /// 不掷骰、不进审计链）。`UnknownItem` 那句"目录里没有"在这里会说谎：目录认识它，
     /// 只是它不在池里，两件事必须分开写，否则排查方向从第一句就被带歪。
     RedeemItemNotInPool(String),
+    /// 渠道标落账 / 落盘锁判定失败（㉟ `auto_grant_starter` 吃下这两段的错误）。
+    ///
+    /// 赠送路径**不 fail-open**：判定失败整笔报错，下次启动重试即可 ——
+    /// 与抽卡路径（`Gacha::connect` 判定失败按未锁处理）方向刻意不同，
+    /// 判据 = DESIGN §6.1.26 ㉟①。
+    License(String),
     /// 导出文件的格式问题（schema 版本、hex、seq 连续性）。
     Export(super::export::ExportError),
 }
@@ -199,6 +205,7 @@ impl std::fmt::Display for StoreError {
                 "「{id}」不在抽卡池里 ⇒ 碎片自选只收**池内** SSR（D17 ㉚：出池的件是商品，\
                  不该有一条免费确定性路径通到它）"
             ),
+            License(why) => write!(f, "渠道判定失败：{why}"),
         }
     }
 }
@@ -262,6 +269,17 @@ pub struct StarterGrant {
     pub added: Vec<String>,
     /// 库里已有同 `(kind, item_id)` ⇒ 一行都没写，`count` 也不 +1（幂等）。
     pub already: Vec<String>,
+}
+
+/// [`Store::auto_grant_starter`] 的回执（㉟）：赠送结果 + 这次到底是按哪档送的。
+/// `locked` 与 `marked` 一起回 = 调用方报「渠道 = free/full 档」时**不再自己读判据**
+/// （判定只有一个嘴；`opet starter` 与 win32 首启吃的是同一个返回）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutoGrant {
+    /// true = 免费渠道（抽卡不落盘），送的是 [`STARTER_ITEMS`]；false = full，送 [`PAID_STARTER_ITEMS`]。
+    pub locked: bool,
+    pub marked: crate::licenses::Marked,
+    pub grant: StarterGrant,
 }
 
 pub struct Store {
@@ -1131,6 +1149,30 @@ impl Store {
         } else {
             &PAID_STARTER_ITEMS
         }
+    }
+
+    /// **渠道感知一次性赠送的唯一嘴**（㉟）：装目录 → 落标 → 判锁 → 按渠道送名单。
+    /// 顺序纪律同 [`Self::materialize_edition`] 的 doc：落标必须早于判锁，
+    /// 否则装机首启是"先按未锁送满 15 件、再补标"。
+    ///
+    /// 极性与抽卡路**刻意不同**：`Gacha::connect` 判定失败按未锁走（fail-open，
+    /// 骰子照掷）；这里判定失败**整笔报错**。根据 = 赠送是可重试的确定性动作，
+    /// 宁可下次启动再送，不能送错档（送出去的 owned 行没有免费的撤销路径）。
+    /// 幂等由 [`Self::grant_from_roster`] 逐件担保 ⇒ 每次启动都跑也安全。
+    pub fn auto_grant_starter(&mut self, catalog: &Catalog) -> Result<AutoGrant, StoreError> {
+        self.install_catalog(catalog)?;
+        let marked = self.materialize_edition().map_err(StoreError::License)?;
+        let locked = self.pull_persist_locked().map_err(StoreError::License)?;
+        let grant = if locked {
+            self.grant_starter(catalog)?
+        } else {
+            self.grant_paid_starter(catalog)?
+        };
+        Ok(AutoGrant {
+            locked,
+            marked,
+            grant,
+        })
     }
 
     fn grant_from_roster(

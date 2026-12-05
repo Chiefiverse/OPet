@@ -35,7 +35,7 @@ pub mod pack;
 pub mod pack_sig;
 pub mod paths;
 
-pub use db::{PackGrant, STARTER_ITEMS, StarterGrant, Store, StoreError};
+pub use db::{AutoGrant, PackGrant, STARTER_ITEMS, StarterGrant, Store, StoreError};
 pub use ledger::{PullReport, derive_state};
 pub use licenses::{LicenseService, LicenseState, NoopLicenseService};
 pub use paths::DbPath;

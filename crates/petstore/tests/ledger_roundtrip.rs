@@ -690,6 +690,65 @@ fn starter_list_dispatch_follows_the_persist_lock() {
     );
 }
 
+/// 共享嘴（㉟）的行为面：文件库裸跑 = 无渠道文件 ⇒ fail-open full 15 件、`locked=false`；
+/// 二跑幂等。落标→判锁→赠送整段由一次调用完成 = win32 首启与 `opet starter` 同一条路。
+#[test]
+fn auto_grant_starter_serves_the_full_roster_on_a_bare_db_and_is_idempotent() {
+    let (_d, mut s) = store(SEED);
+    let cat = catalog();
+    let ag = s.auto_grant_starter(&cat).unwrap();
+    assert!(
+        !ag.locked,
+        "裸库无渠道文件 = fail-open（判定不 fail-open 成报错）"
+    );
+    assert_eq!(ag.grant.added.len(), PAID_STARTER_ITEMS.len());
+    let again = s.auto_grant_starter(&cat).unwrap();
+    assert!(again.grant.added.is_empty(), "二跑幂等: {again:?}");
+    assert_eq!(again.grant.already.len(), PAID_STARTER_ITEMS.len());
+    let rows: i64 = s
+        .conn()
+        .query_row("SELECT COUNT(*) FROM inventory", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, PAID_STARTER_ITEMS.len() as i64);
+}
+
+/// 共享嘴的渠道分流（㉟）：渠道文件 `edition=free` ⇒ 送 9 件且 `locked=true`；
+/// 之后 `opet_full` 到手 ⇒ 同一条调用净追加 6 件（升级 = 补送，不是重送）。
+#[test]
+fn auto_grant_starter_follows_the_edition_marker_and_entitlement() {
+    let (d, mut s) = store(SEED);
+    let cat = catalog();
+    std::fs::write(d.path().join(petstore::licenses::EDITION_FILE), "free\n").unwrap();
+    let ag = s.auto_grant_starter(&cat).unwrap();
+    assert!(ag.locked, "渠道文件 free = 首启即锁 ⇒ 送免费名单");
+    assert_eq!(ag.grant.added.len(), STARTER_ITEMS.len());
+
+    // 升级面：权益行有 FK，content_packs 必须先有（形制同上一条 ㉞ 测）。
+    s.conn()
+        .execute(
+            "INSERT INTO content_packs(id, title, kind, store, pack_path) VALUES
+             ('opet_full','完整版','pets','free','license/opet_full')",
+            [],
+        )
+        .unwrap();
+    petstore::licenses::record_entitlement(
+        s.conn(),
+        petstore::licenses::FULL_EDITION_PACK,
+        "redeem:code",
+        None,
+        2,
+    )
+    .unwrap();
+    let up = s.auto_grant_starter(&cat).unwrap();
+    assert!(!up.locked, "opet_full active ⇒ 同一条调用解回 full");
+    assert_eq!(
+        up.grant.added.len(),
+        PAID_STARTER_ITEMS.len() - STARTER_ITEMS.len(),
+        "升级 = 净追加 6 件（幂等逐件，免费 9 件进 already）: {up:?}"
+    );
+    assert_eq!(up.grant.already.len(), STARTER_ITEMS.len());
+}
+
 /// 名单的另一半：**九件全在抽卡池里**（拍板「全都留池」）。
 /// 出池件当开局礼物 = 免费用户白拿一件抽不到的东西 ⇒ 那条在册红线在这里钉着，
 /// 而不是靠"目录 30 件恰好全在池内"这个当前事实顺带成立。

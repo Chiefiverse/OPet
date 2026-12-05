@@ -1548,4 +1548,17 @@ mod tests {
             "判定属于 Gacha::connect；客户端再调一次 = 第二个翻点"
         );
     }
+
+    /// ㉟ 首启自动送 = 共享嘴纪律的 win32 侧证人：赠送判定在 petstore 的 `auto_grant_starter`
+    /// 里只有一张嘴，而 app.rs 对它的调用点**恰好一处**（冒烟 else 分支）。第二处 = 有人
+    /// 在别的路径上也送了一遍（幂等兜得住库存，兜不住「谁决定送」这件事分了家）。
+    /// needle 带点带括号 = 只有真调用能命中；本批 app.rs 注释写的是裸方法名，不数。
+    #[test]
+    fn the_starter_grant_has_exactly_one_mouth_in_app() {
+        assert_eq!(
+            app_code().matches(".auto_grant_starter(").count(),
+            1,
+            "首启赠送出现第二个调用点 ⇒ 名单分流不再是单一事实源"
+        );
+    }
 }

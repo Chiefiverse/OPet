@@ -466,6 +466,9 @@ OPet for Windows —— M5/M6/M7 测试包（宠物 + 菜单 + 换装 + 抽卡�
 因为解压位置不在程序自己会找的根上）；`opet-win32-setup.exe` 是**装机版**（素材装进
 %LOCALAPPDATA%\opet\{pets,accessories}，run.bat 一个 set 都没有）。两份正文是同一份，
 差别只在构建脚本那张替换表里。
+㉟ 起**装机版**的快捷方式/开机自启统一带 `--db %LOCALAPPDATA%\opet\opet.db`：首次启动
+自动补送渠道名单（免费渠道 9 件所有权、full 渠道 15 件，幂等），config 与抽卡按渠道落盘
+——free 渠道被安装期写的 `edition=free` 标锁住的仍是**抽卡不落盘**（屏上「不保存」照旧）。
 ⚠️ 一条**在册限制**（真机第一轮反馈 3 定性，不是本轮回归）：**物品名不随 --lang 切换**。
 菜单、卡片、摘要这些 UI 文案有四套语言，但宠物与配件的名字来自资产数据，
 清单 schema 里每个物品只有一个中文 `display_name` ⇒ 切 en/ja/ko 后物品行照旧是

@@ -969,8 +969,15 @@ mod win {
                     dbp.source.as_str()
                 );
             } else {
-                let store = petstore::Store::open_at(&dbp)
+                let mut store = petstore::Store::open_at(&dbp)
                     .map_err(|e| format!("打开/创建存档 {} 失败：{e}", dbp.path.display()))?;
+                // ㉟ 首启自动补送渠道名单（用户拍板「首次启动自动送」+「连 NSIS 一起翻」）。
+                // 唯一嘴 = petstore 的 auto_grant_starter：装目录→落标→判锁→按渠道送，
+                // 判定与抽卡落盘同一把尺；幂等逐件 ⇒ 每次启动都跑也安全（老库 added=0）。
+                // 失败**绝不拦启动**：赠送是可重试的确定动作，下次启动再来一遍即可。
+                let starter = petcore::gacha::Catalog::default_v1()
+                    .map_err(|e| format!("公示目录读不出来: {e}"))
+                    .and_then(|c| store.auto_grant_starter(&c).map_err(|e| e.to_string()));
                 drop(store);
                 println!(
                     "win: 存档 = {} ← {}（schema 已建/验；常驻连接在第一轮恢复上次穿着、\
@@ -978,6 +985,15 @@ mod win {
                     dbp.path.display(),
                     dbp.source.as_str()
                 );
+                match starter {
+                    Ok(ag) => println!(
+                        "win: starter 赠送 新增={} 已有={} 渠道={}档（首启自动，幂等；obtained_from='starter'）",
+                        ag.grant.added.len(),
+                        ag.grant.already.len(),
+                        if ag.locked { "free" } else { "full" },
+                    ),
+                    Err(e) => eprintln!("win: starter 赠送失败（{e}）⇒ 宠物照跑，下次启动重试"),
+                }
             }
             println!(
                 "win: 舞台 {stage_name} 物理 {}{} {}x{}（主屏={}），共 {} 台",

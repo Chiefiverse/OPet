@@ -43,6 +43,9 @@ Unicode true
 !define REG_RUN "Software\Microsoft\Windows\CurrentVersion\Run"
 ; 快捷方式与 Run 键都指向装机位置的开机本体。
 !define BOOT_MANIFEST "$LOCALAPPDATA\opet\pets\${PET_ID}\pet.json"
+; ㉟ 装机口径翻真存档（用户拍板「连 NSIS 一起翻」）：拉起行统一带这个绝对 --db。
+; 路径与 petstore::paths 的 Windows 缺省解析同位 ⇒ 手动跑与开机自启吃同一个库。
+!define DB_PATH "$LOCALAPPDATA\opet\opet.db"
 
 Name "${APP_NAME}"
 OutFile "${OUTFILE}"
@@ -147,7 +150,7 @@ Section /o "Start with Windows" SecRun
   ${If} $R0 == 0
     DetailPrint "Autostart skipped: the pet library is not installed."
   ${Else}
-    WriteRegStr HKCU "${REG_RUN}" "${APP_NAME}" '"$INSTDIR\${EXE_NAME}" --manifest "${BOOT_MANIFEST}" --seconds 0'
+    WriteRegStr HKCU "${REG_RUN}" "${APP_NAME}" '"$INSTDIR\${EXE_NAME}" --manifest "${BOOT_MANIFEST}" --seconds 0 --db "${DB_PATH}"'
     DetailPrint "Autostart -> HKCU Run"
   ${EndIf}
 SectionEnd
@@ -161,9 +164,12 @@ SectionEnd
 ;     就是"解压版那份目录树"，装机版根本没往那儿写东西 ⇒ 一条点了只弹 REFUSED 的图标。
 ;   * `--seconds 0` = 一直跑。缺省是 3 秒（`--test-rect` 那族判卷档留的默认），
 ;     没这一句的快捷方式 = 双击看到宠物闪三下就没 ⇒ 那条"开机自启"更会静默失效。
-;   * **不带** `--allow-unowned-*`、**不带** `--db`：装机不改 DRYRUN 口径，也不把豁免
-;     这条待拍板的事实在快捷方式里偷偷打开（用户 2026-12-02 拍板 4「只修库根，豁免旗照带」
-;     的"照带"指的是 run.bat 的判卷段第 3 条，不是所有入口）。
+;   * **带** `--db`（㉟ 用户拍板「连 NSIS 一起翻」）：装机首启即写真存档 —— 渠道名单
+;     自动补送（`Store::auto_grant_starter`，免费渠道送 9 件所有权、full 送 15 件）与
+;     config 都落盘；free 渠道仍被安装期写的 `$LOCALAPPDATA\opet\edition=free` 标（㉚）
+;     锁住**抽卡**落盘，full 渠道（无标或持 active `opet_full`）全量落盘。
+;     **不带** `--allow-unowned-*` 照旧：豁免旗仍只属于 run.bat 判卷段第 3 条
+;     （用户 2026-12-02 拍板 4，此半不动）。
 Section "-Shortcuts" SecLinks
   SectionGetFlags ${SecPets} $R0
   IntOp $R0 $R0 & ${SF_SELECTED}
@@ -171,12 +177,12 @@ Section "-Shortcuts" SecLinks
     DetailPrint "No shortcut: the pet library is not installed (a shortcut into nothing is not a feature)."
   ${Else}
     CreateDirectory "$SMPROGRAMS\${APP_NAME}"
-    CreateShortCut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${EXE_NAME}" '--manifest "${BOOT_MANIFEST}" --seconds 0' "$INSTDIR\${EXE_NAME}" 0
+    CreateShortCut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${EXE_NAME}" '--manifest "${BOOT_MANIFEST}" --seconds 0 --db "${DB_PATH}"' "$INSTDIR\${EXE_NAME}" 0
     CreateShortCut "$SMPROGRAMS\${APP_NAME}\Uninstall ${APP_NAME}.lnk" "$INSTDIR\uninstall.exe"
     SectionGetFlags ${SecDesktop} $R1
     IntOp $R1 $R1 & ${SF_SELECTED}
     ${If} $R1 != 0
-      CreateShortCut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${EXE_NAME}" '--manifest "${BOOT_MANIFEST}" --seconds 0' "$INSTDIR\${EXE_NAME}" 0
+      CreateShortCut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${EXE_NAME}" '--manifest "${BOOT_MANIFEST}" --seconds 0 --db "${DB_PATH}"' "$INSTDIR\${EXE_NAME}" 0
     ${EndIf}
   ${EndIf}
 SectionEnd

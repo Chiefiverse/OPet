@@ -781,9 +781,10 @@ fn redeem(args: &[String]) -> Cmd {
     Ok(())
 }
 
-/// 开箱赠送（渠道感知，㉞）。`--db` 必填：这条路**写库存**，而写默认存档要另一道显式门禁。
+/// 开箱赠送（渠道感知，㉞；共享嘴重构随 ㉟）。`--db` 必填：这条路**写库存**，而写默认存档要另一道显式门禁。
 ///
-/// 名单选择 = 落盘锁的同一把尺（先落标再判定，顺序与 `Gacha::connect` 同）：
+/// 名单选择走 [`Store::auto_grant_starter`] = win32 首启自动送吃的同一张嘴
+/// （先落标再判定，顺序与 `Gacha::connect` 同）：
 /// `edition=free` 且无 active `opet_full` ⇒ 免费 9 件；否则 ⇒ full 15 件（5 本体 + 10 配件）。
 fn starter(args: &[String]) -> Cmd {
     let f = parse_flags(args).map_err(|e| fail(&e))?;
@@ -795,29 +796,18 @@ fn starter(args: &[String]) -> Cmd {
     }
     let catalog = load_catalog(f.catalog.as_deref()).map_err(|e| fail(&e))?;
     let mut store = open_store(&f)?;
-    store
-        .install_catalog(&catalog)
-        .map_err(|e| fail(&format!("装目录失败: {e}")))?;
-    // 落标必须在判定之前（同一句顺序纪律见 licenses::materialize_edition 的 doc）。
-    let marked = store
-        .materialize_edition()
-        .map_err(|e| fail(&format!("渠道标落账失败: {e}")))?;
-    if marked.speaks() {
-        eprintln!("starter: {}", marked.report());
+    let ag = store
+        .auto_grant_starter(&catalog)
+        .map_err(|e| fail(&format!("赠送失败: {e}")))?;
+    if ag.marked.speaks() {
+        eprintln!("starter: {}", ag.marked.report());
     }
-    let locked = store
-        .pull_persist_locked()
-        .map_err(|e| fail(&format!("落盘锁判定失败: {e}")))?;
-    let grant = if locked {
-        store.grant_starter(&catalog).map_err(store_fail)?
-    } else {
-        store.grant_paid_starter(&catalog).map_err(store_fail)?
-    };
+    let grant = ag.grant;
     println!(
         "starter 新增={} 已有={}（渠道 = {} 档；赠送不掷骰 ⇒ 不进 gacha_pull，也不进审计链；库存记 obtained_from='starter'）",
         grant.added.len(),
         grant.already.len(),
-        if locked { "free" } else { "full" },
+        if ag.locked { "free" } else { "full" },
     );
     for key in &grant.added {
         println!("  + {key}");

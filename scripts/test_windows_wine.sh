@@ -190,6 +190,8 @@ OPET_PETS="$PETS_WIN" OPET_ACCESSORIES="$ACC_WIN" \
 [ $? = 0 ] && ok "live：exit 0（自己到点退出 = report() 跑过了）" || bad "live 退出码非 0 ⇒ 摘要没落盘，这一轮不算数"
 check "live" "未拥有本体放行=是" yes
 check "live" "← cli --db（schema 已建/验" yes
+# ㉟ 首启自动送：scratch 新库无渠道文件 = fail-open ⇒ 满额 15 件（每轮 rm -f 重开 = 确定性读数）。
+check "live" "win: starter 赠送 新增=15" yes
 check "live" "gacha: 库已就绪" yes
 check "live" "⇒ 10 只可换" yes
 check "live" "⇒ 2 件可用" yes
@@ -317,9 +319,12 @@ else
       printf '%s' "$LNKS" | grep -qF -- '--manifest' && printf '%s' "$LNKS" | grep -qF -- '--seconds 0' &&
         ok "快捷方式参数带 --manifest 与 --seconds 0（点了不会 REFUSED、不会跑三秒就没）" ||
         bad "快捷方式参数缺 --manifest/--seconds 0 ⇒ 双击是条死路（$LNKS）"
-      printf '%s' "$LNKS" | grep -qE -- '--db|--allow-unowned' &&
-        bad "快捷方式偷偷带了 --db 或豁免旗 ⇒ 装机改了 DRYRUN 口径" ||
-        ok "快捷方式不带 --db / 豁免旗（DRYRUN 与待拍板口径没被偷偷打开）"
+      printf '%s' "$LNKS" | grep -qF -- '--allow-unowned' &&
+        bad "快捷方式偷偷带了豁免旗" ||
+        ok "快捷方式不带豁免旗（2026-12-02 拍板 4 照守）"
+      printf '%s' "$LNKS" | grep -qF -- '--db' &&
+        ok "快捷方式带 --db（㉟ 装机口径翻真存档：首启送名单 + config 落盘）" ||
+        bad "快捷方式缺 --db ⇒ 装机版还是纯演示态，首启自动送结构上无从发生"
     else
       bad "开始菜单快捷方式不在（$LNK）⇒ 装完没有可点的入口"
     fi
@@ -341,8 +346,10 @@ else
     else
       bad "/AUTOSTART 没兑现（Run 值 =「$RUN_AS」）⇒ .onInit 那把 ${GetOptions} 尺没接上段旗"
     fi
-    printf '%s' "$RUN_AS" | grep -qE -- '--db|--allow-unowned' &&
-      bad "Run 值偷偷带了 --db 或豁免旗" || ok "Run 值不带 --db / 豁免旗"
+    printf '%s' "$RUN_AS" | grep -qF -- '--allow-unowned' &&
+      bad "Run 值偷偷带了豁免旗" || ok "Run 值不带豁免旗"
+    printf '%s' "$RUN_AS" | grep -qF -- '--db' &&
+      ok "Run 值带 --db（㉟ 开机自启写的是真存档）" || bad "Run 值缺 --db ⇒ 开机拉起仍是演示态"
     MARK_AS=$(tr -d '\r\n' <"$MARK" 2>/dev/null)
     [ "$MARK_AS" = "full" ] && ok "复装不覆盖已有渠道标记（种下的 full 读回 = full）" ||
       bad "复装把渠道标记刷成了「$MARK_AS」⇒ 那句「仅当不存在才写」没落在分支上"
