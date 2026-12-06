@@ -229,6 +229,45 @@ else
   bad "live：配置来源行两档都没打 ⇒ M7-e 那条链断了"
 fi
 
+# ── 7b/11 ㊾ 权益刷新链的装机面：link → grant → 重放 → refund → status ──────
+# 文件形制（这个二进制零 HTTP ⇒ 清单从 --license-file 进），夹具 = 仓库
+# tests/fixtures/license/（夹具钥不是官方钥 ⇒ 必须 --license-trust-key，缺它 UnknownKey 红 =
+# 正确行为，这里拿它当正面信任根用，与宿主测同一对文件）。scratch 库每轮 rm -f = 确定性读数。
+note "7b/11 license 三臂（scratch 库 + 真夹具 + 附署/坏签两形）"
+LDB_WIN=$(winepath -w "$ROOT/scratch/wine_m8_lic.db" 2>/dev/null)
+rm -f "$ROOT/scratch/wine_m8_lic.db"
+FIX_WIN=$(winepath -w "$ROOT/tests/fixtures/license" 2>/dev/null)
+[ -n "$LDB_WIN" ] && [ -n "$FIX_WIN" ] || bad "winepath 转不出 license 判据所需的路径"
+run_wine "lic-link" "$EXE" --license-link --db "$LDB_WIN" \
+  --itch Tester --email tester@example.com
+[ $? = 0 ] && ok "license link：exit 0" || bad "license link 退出码非 0"
+check "lic-link" "win license link:" yes
+run_wine "lic-grant" "$EXE" --license-sync --db "$LDB_WIN" \
+  --license-file "$FIX_WIN/manifest_grant.json" --license-trust-key "$FIX_WIN/test.pub.minisign"
+[ $? = 0 ] && ok "license sync(grant)：exit 0" || bad "license sync(grant) 退出码非 0"
+check "lic-grant" "win license sig=ok" yes
+check "lic-grant" "win license sync granted=1 revoked=0 untouched=0 stale=0" yes
+# 同一份重喂 = 重放闸退回（退 0、行里 stale=1 自会说话 = 与 CLI 家同一个极性）。
+run_wine "lic-replay" "$EXE" --license-sync --db "$LDB_WIN" \
+  --license-file "$FIX_WIN/manifest_grant.json" --license-trust-key "$FIX_WIN/test.pub.minisign"
+[ $? = 0 ] && ok "license sync(重放)：exit 0（拒而不炸）" || bad "重放退回不该是失败退出码"
+check "lic-replay" "stale=1" yes
+# 退款清单（generated_at 更新）⇒ 撤销；随后旧 grant 翻不回（在宿主测里钉死，这里判装机面同链）。
+run_wine "lic-refund" "$EXE" --license-sync --db "$LDB_WIN" \
+  --license-file "$FIX_WIN/manifest_refund.json" --license-trust-key "$FIX_WIN/test.pub.minisign"
+[ $? = 0 ] && ok "license sync(refund)：exit 0" || bad "license sync(refund) 退出码非 0"
+check "lic-refund" "win license sync granted=0 revoked=1 untouched=0 stale=0" yes
+# 只读档：退款后 opet_full 必须无、水位线必须停在退款那份（status 承诺一字不写）。
+run_wine "lic-status" "$EXE" --license-status --db "$LDB_WIN"
+[ $? = 0 ] && ok "license status：exit 0" || bad "license status 退出码非 0"
+check "lic-status" "win license opet_full=无" yes
+check "lic-status" "win license last_manifest=ts=1700000001" yes
+# 反面件：parse 过得去、数学过不去 ⇒ 必须红在验签闸且退 2（= 参数/运行错档，不是权益档）。
+run_wine "lic-badsig" "$EXE" --license-sync --db "$LDB_WIN" \
+  --license-file "$FIX_WIN/manifest_badsig.json" --license-trust-key "$FIX_WIN/test.pub.minisign"
+[ $? = 2 ] && ok "license sync(坏签)：exit 2" || bad "坏签没被拦在闸外（退出码 $?）"
+check "lic-badsig" "验签没过" yes
+
 # ── 8/11 --db 相对路径：落笔前拒绝（源级门禁之外的运行时面）───────────────
 note "8/11 --db 相对路径（期望 exit 2 且点名绝对路径）"
 run_wine "db-relative" "$EXE" --manifest assets/pets/tiger/pet.json --seconds 2 --db scratch/relative.db

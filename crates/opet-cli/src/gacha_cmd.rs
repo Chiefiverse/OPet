@@ -66,6 +66,17 @@ M3 可用（headless，不碰显示服务器）：
       把这份账本标成免费版（= 抽卡不落盘）。**幂等**：已有标记 ⇒ 打「照旧」并退 0，绝不改写
       只有向下方向，所以不需要 --allow-default-archive 那类破坏性门禁：
       解锁走 entitlements 的 opet_full 行（`opet pack install` 落的），不走这条命令
+  opet license link --db PATH [--itch USER] [--email EMAIL]
+      绑定 itch 身份 = ㊾ 权益清单的对表键。用户名存小写形；邮箱**现算内层哈希即丢弃**，
+      明文邮箱不落盘。重跑 = 覆盖（「再说一遍我是谁」），link 不解绑（解绑语义未拍板）
+  opet license sync --db PATH [--file MANIFEST | --url URL] [--dry-run] [--force] [--trust-key PUB]
+      吃签名权益清单：parse（三道闸）→ 验签（旁挂 `<文件>.minisign`，信任根 = keys.rs 表）→
+      apply（重放闸 → 归约 → 落账）。购买 ⇒ opet_full active；退款 ⇒ 撤销（「立刻撤」的知悉渠道）
+      --file 与 --url 二选一（都不给/都给 = 点名拒）。--url 是**全家唯一联网点**：https-only、
+      connect 5 s、总 15 s、单文件 1 MiB 上限，抓 `<url>` 与 `<url>.minisign` 两件
+      --dry-run 只归约打印不写库；--force 越过旧清单重放闸（点名用）；--trust-key 追加一枚
+      补充信任根（测试/预发用，会打警示行；正式清单须由 keys.rs 登记的官方钥签）
+      汇总行 = `license sync granted=N revoked=M untouched=K stale=S sha=HEX`（人读细节各成一行）
 
 写默认存档（$XDG_DATA_HOME/opet/opet.db）需要 --allow-default-archive 或
 OPET_ALLOW_DEFAULT_ARCHIVE=1，否则报 DefaultArchiveNotAllowed ⇒ 随手一条命令写脏真存档。
@@ -146,6 +157,16 @@ struct Flags {
     allow_default: bool,
     allow_reseed: bool,
     verbose: bool,
+    /// ㊾ license link：itch 用户名（存库前小写化）。
+    itch: Option<String>,
+    /// ㊾ license link：明文邮箱，只路过命令行到哈希函数，永不落盘。
+    email: Option<String>,
+    /// ㊾ license sync：清单 URL（https-only，全家唯一联网口）。
+    url: Option<String>,
+    /// ㊾ license sync：越过旧清单重放闸。
+    force: bool,
+    /// ㊾ license sync：补充信任根（.pub.minisign 路径；测试/预发用）。
+    trust_key: Option<PathBuf>,
 }
 
 impl Default for Flags {
@@ -175,6 +196,11 @@ impl Default for Flags {
             allow_default: false,
             allow_reseed: false,
             verbose: false,
+            itch: None,
+            email: None,
+            url: None,
+            force: false,
+            trust_key: None,
         }
     }
 }
@@ -217,6 +243,11 @@ fn parse_flags(args: &[String]) -> Result<Flags, String> {
             "--allow-default-archive" => f.allow_default = true,
             "--allow-reseed" => f.allow_reseed = true,
             "--verbose" => f.verbose = true,
+            "--itch" => f.itch = Some(word(args, &mut i, "--itch")?),
+            "--email" => f.email = Some(word(args, &mut i, "--email")?),
+            "--url" => f.url = Some(word(args, &mut i, "--url")?),
+            "--force" => f.force = true,
+            "--trust-key" => f.trust_key = Some(PathBuf::from(word(args, &mut i, "--trust-key")?)),
             other => return Err(format!("未知选项: {other}")),
         }
         i += 1;
@@ -831,17 +862,21 @@ fn license(args: &[String]) -> Cmd {
     match sub {
         "status" => license_status(&rest),
         "mark-free" => license_mark_free(&rest),
+        "link" => license_link(&rest),
+        "sync" => license_sync(&rest),
         other => Err(fail(&format!(
-            "未知的 license 子命令: {other}（可用：status, mark-free）"
+            "未知的 license 子命令: {other}（可用：status, mark-free, link, sync）"
         ))),
     }
 }
 
-/// 两条都必带 `--db`，且**不许带会动库的开关**。
+/// 四条都必带 `--db`，且**不许带会动库的开关**。
 ///
 /// `--seed` 那一条不是形式主义：`open_store` 里它配 `--allow-reseed` 会删 `gacha_pull`/库存，
 /// 而 `license status` 的全部承诺就是"一个字都不写" ⇒ 承诺写在 USAGE 上，闸门就得立在解析里。
-fn license_store(args: &[String], cmd: &str) -> Result<Store, ExitCode> {
+/// `--force`/`--trust-key` 是 sync 专属 ⇒ 给别的子命令就点名拒（假开关比没开关坏：
+/// 用户以为越过了闸，其实那条路根本没走）。
+fn license_store(args: &[String], cmd: &str) -> Result<(Store, Flags), ExitCode> {
     let f = parse_flags(args).map_err(|e| fail(&e))?;
     if f.db.is_none() {
         return Err(fail(&format!(
@@ -852,10 +887,15 @@ fn license_store(args: &[String], cmd: &str) -> Result<Store, ExitCode> {
     if f.seed_explicit || f.allow_reseed {
         return Err(fail(&format!(
             "license {cmd} 不重播种（--seed 会删账本与库存），也不接受这两个开关 \
-             —— 这条命令只读版本事实或只写 edition 那一行。"
+             —— 这条命令族只读版本事实、写 edition/身份，或吃一份签过名的清单。"
         )));
     }
-    open_store(&f)
+    if cmd != "sync" && (f.force || f.trust_key.is_some()) {
+        return Err(fail(
+            "--force/--trust-key 只属于 license sync（重放闸与信任根都在那一条路上）",
+        ));
+    }
+    open_store(&f).map(|s| (s, f))
 }
 
 /// 只读那把尺的措辞出口（`licenses::Channel` → 一行给人看的话）。
@@ -914,7 +954,7 @@ fn status_lines(
 }
 
 fn license_status(args: &[String]) -> Cmd {
-    let store = license_store(args, "status")?;
+    let (store, _f) = license_store(args, "status")?;
     let dir = store
         .path()
         .expect("license_store 要求 --db ⇒ 台账必有目录")
@@ -934,6 +974,34 @@ fn license_status(args: &[String]) -> Cmd {
     ) {
         println!("{line}");
     }
+    // ㊾ 两行由命令本体补打（status_lines 的四行措辞族原样不动 = 既有判词的形状证人）：
+    // 身份绑定与上次清单的水位线，都是 `license sync` 排障第一眼要看的东西。
+    let id = petstore::entitlements::read_identity(store.conn()).map_err(lic_fail)?;
+    let ident = match (id.user.as_deref(), id.email_inner.is_some()) {
+        (Some(u), true) => format!("user={u}+email-hash"),
+        (Some(u), false) => format!("user={u}"),
+        (None, true) => "email-hash".into(),
+        (None, false) => "未绑定".into(),
+    };
+    println!("license identity={ident}");
+    let last = petstore::licenses::license_state_get(
+        store.conn(),
+        petstore::entitlements::LAST_MANIFEST_TS_KEY,
+    )
+    .map_err(lic_fail)?;
+    let sig = petstore::licenses::license_state_get(
+        store.conn(),
+        petstore::entitlements::ENTITLEMENT_CACHE_SIG_KEY,
+    )
+    .map_err(lic_fail)?;
+    println!(
+        "license last_manifest={}",
+        match (last, sig) {
+            (Some(ts), Some(s)) => format!("ts={ts} sha={}", &s[..s.len().min(16)]),
+            (Some(ts), None) => format!("ts={ts}"),
+            _ => "无".into(),
+        }
+    );
     Ok(())
 }
 
@@ -941,7 +1009,7 @@ fn license_status(args: &[String]) -> Cmd {
 /// 同一条纪律）。方向只有向下（标 free = 锁），所以它不需要 `--allow-reseed` 那类门禁：
 /// 把免费版改成付费版走 `opet pack install` 落的权益行，不走这条路。
 fn license_mark_free(args: &[String]) -> Cmd {
-    let store = license_store(args, "mark-free")?;
+    let (store, _f) = license_store(args, "mark-free")?;
     let have = petstore::licenses::license_state_get(store.conn(), petstore::licenses::EDITION_KEY)
         .map_err(lic_fail)?;
     match have {
@@ -960,6 +1028,158 @@ fn license_mark_free(args: &[String]) -> Cmd {
     }
     let locked = store.pull_persist_locked().map_err(lic_fail)?;
     println!("license pull_persist={}", lock_word(locked));
+    Ok(())
+}
+
+// ---- license link / sync（㊾ 权益刷新链的 CLI 面） ----
+
+fn license_link(args: &[String]) -> Cmd {
+    let (store, f) = license_store(args, "link")?;
+    let lines = petstore::entitlements::link(store.conn(), f.itch.as_deref(), f.email.as_deref())
+        .map_err(lic_fail)?;
+    for l in lines {
+        println!("license link: {l}");
+    }
+    Ok(())
+}
+
+/// `--url` 那一只臂的取字节：https-only、connect 5 s、总 15 s、1 MiB 上限（超限即断，
+/// 内存不被一枚远端响应顶穿）。**全家唯一联网点**（硬约束「默认零外联」的在册例外，
+/// 只在这条命令、只在这个函数）。
+fn fetch_https(url: &str) -> Result<Vec<u8>, String> {
+    const CAP: u64 = 1_048_576;
+    if !url.starts_with("https://") {
+        return Err(format!(
+            "只吃 https://（清单不值得一枚明文传输的口子）: {url}"
+        ));
+    }
+    // ureq 以 rustls-no-provider 组装（根 Cargo.toml 第六次真加依赖那段）⇒ 环 provider
+    // 必须在这里亲手交出去；重复安装 = AlreadyInstalled，忽略即幂等。
+    // ring 的 default_provider 在 0.23.48 挂 deprecated（理由是"无后量子算法"）——替代是
+    // aws-lc，而本机没有 cmake/go（D8 实测否证，见根 Cargo.toml 注释）⇒ ring 是唯一能编的
+    // provider，这口 deprecated 是**量出来的取舍**，allow 只圈这两行、注释留因。
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let agent = ureq::Agent::new_with_config(
+        ureq::config::Config::builder()
+            .timeout_connect(Some(std::time::Duration::from_secs(5)))
+            .timeout_global(Some(std::time::Duration::from_secs(15)))
+            .build(),
+    );
+    let mut resp = agent
+        .get(url)
+        .call()
+        .map_err(|e| format!("取 {url} 失败: {e}"))?;
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(format!(
+            "{url} 回了 {status}（不是 2xx ⇒ 不吃错误页当清单）"
+        ));
+    }
+    let mut buf = Vec::new();
+    std::io::Read::read_to_end(&mut resp.body_mut().as_reader(), &mut buf)
+        .map_err(|e| format!("读 {url} 的响应体失败: {e}"))?;
+    if buf.len() as u64 > CAP {
+        return Err(format!(
+            "{url} 超过 1 MiB 上限（读到 {} B）⇒ 不像清单",
+            buf.len()
+        ));
+    }
+    Ok(buf)
+}
+
+fn license_sync(args: &[String]) -> Cmd {
+    let (store, f) = license_store(args, "sync")?;
+    let (data, sidecar) = match (&f.file, &f.url) {
+        (Some(p), None) => {
+            let data =
+                std::fs::read(p).map_err(|e| fail(&format!("读清单 {} 失败: {e}", p.display())))?;
+            let side = petstore::pack_sig::sidecar_path(p);
+            let text = std::fs::read_to_string(&side).map_err(|e| {
+                fail(&format!(
+                    "读旁挂附署 {} 失败: {e}（产线的第二件产物）",
+                    side.display()
+                ))
+            })?;
+            (data, text)
+        }
+        (None, Some(u)) => {
+            let data = fetch_https(u).map_err(lic_fail)?;
+            let text = fetch_https(&format!("{u}.minisign")).map_err(lic_fail)?;
+            let text = String::from_utf8(text)
+                .map_err(|_| fail(&format!("{u}.minisign 不是 UTF-8 文本附署")))?;
+            (data, text)
+        }
+        (None, None) => {
+            return Err(fail(
+                "license sync 要 --file MANIFEST 或 --url URL（二选一，都不给不猜）",
+            ));
+        }
+        (Some(_), Some(_)) => {
+            return Err(fail(
+                "license sync 的 --file 与 --url 只能给一个（各给一份 = 吃哪份？）",
+            ));
+        }
+    };
+    let manifest = petstore::entitlements::parse(&data).map_err(lic_fail)?;
+    // 信任根 = keys.rs 表；--trust-key 只**追加**，永远替不掉表（表外钥单独在场仍是 UnknownKey）。
+    let mut keys: Vec<petstore::keys::Key> = petstore::keys::OFFICIAL_KEYS.to_vec();
+    if let Some(p) = &f.trust_key {
+        let text = std::fs::read_to_string(p)
+            .map_err(|e| fail(&format!("读补充信任根 {} 失败: {e}", p.display())))?;
+        let (keyid, b64) = petstore::pack_sig::pub_key_from_text(&text).map_err(lic_fail)?;
+        // Key 的 base64 是 &'static str（登记表的设计：信任根随代码编译期定形）⇒ 一次性
+        // 进程里 leak 一枚字符串 = 最便宜的接缝，sync 一次活一辈子，不循环。
+        keys.push(petstore::keys::Key {
+            keyid,
+            public_key_b64: Box::leak(b64.into_boxed_str()),
+        });
+        println!(
+            "license sync warning=在用补充信任根 --trust-key（keyid={keyid:016X}）⇒ 产线路径别带这枚旗"
+        );
+    }
+    match petstore::pack_sig::verify_bytes(&data, &sidecar, &keys) {
+        petstore::pack_sig::Verdict::Ok { keyid, prehashed } => {
+            println!(
+                "license sync sig=ok keyid={keyid:016X} {}",
+                if prehashed { "prehashed" } else { "legacy" }
+            );
+        }
+        v => {
+            return Err(fail(&format!(
+                "清单验签没过（{}）: {} ⇒ 一个字节都没写",
+                v.gate_name(),
+                match &v {
+                    petstore::pack_sig::Verdict::Bad(s)
+                    | petstore::pack_sig::Verdict::Malformed(s) => s.clone(),
+                    petstore::pack_sig::Verdict::UnknownKey { keyid } =>
+                        format!("keyid={keyid:016X} 不在信任根表里"),
+                    other => format!("{other:?}"),
+                }
+            )));
+        }
+    }
+    let id = petstore::entitlements::read_identity(store.conn()).map_err(lic_fail)?;
+    let report = petstore::entitlements::apply(
+        store.conn(),
+        &manifest,
+        &id,
+        petstore::clock::now_secs(),
+        f.dry_run,
+        f.force,
+    )
+    .map_err(lic_fail)?;
+    for r in &report.reasons {
+        println!("license sync: {r}");
+    }
+    println!(
+        "license sync granted={} revoked={} untouched={} stale={} sha={}",
+        report.granted,
+        report.revoked,
+        report.untouched,
+        report.stale_rejected as u8,
+        &report.manifest_sha256[..16]
+    );
     Ok(())
 }
 
@@ -1404,5 +1624,255 @@ mod tests {
         let u = lines(None, false, C::Unrecognized("full".into()), false);
         assert!(u[2].contains("不认(\"full\")"), "{:?}", u[2]);
         assert_eq!(u.len(), 4, "拒写的那一格没有未落标可提示");
+    }
+
+    // ---- ㊾ license link / sync 的行为闸（夹具 = 仓库 tests/fixtures/license/） ----
+
+    fn fixture(name: &str) -> String {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/license")
+            .join(name)
+            .to_str()
+            .expect("夹具路径必须在仓库里")
+            .to_string()
+    }
+
+    fn lic_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("opet-lic49-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sync_args(db: &str, man: &str) -> Vec<String> {
+        sv(&[
+            "sync",
+            "--db",
+            db,
+            "--file",
+            &fixture(man),
+            "--trust-key",
+            &fixture("test.pub.minisign"),
+        ])
+    }
+
+    /// 端到端真链：link → grant → 重放拒 → refund 撤 → 旧清单翻不回。
+    /// 判红方向 = 「知悉链」的极性本身（授予能来、退款能走、旧的失效）。
+    #[test]
+    fn license_link_then_sync_grants_refund_revokes_and_stale_holds() {
+        use petstore::entitlements as ent;
+        let dir = lic_dir("e2e");
+        let db = dir.join("opet.db");
+        let d = db.to_str().unwrap();
+        assert_eq!(
+            license(&sv(&[
+                "link",
+                "--db",
+                d,
+                "--itch",
+                "Tester",
+                "--email",
+                "tester@example.com"
+            ])),
+            Ok(())
+        );
+        let s = Store::open(&db).unwrap();
+        let id = ent::read_identity(s.conn()).unwrap();
+        assert_eq!(id.user.as_deref(), Some("tester"), "link 的落库形 = 小写");
+        assert!(
+            id.email_inner.is_some(),
+            "邮箱内层哈希必须在场（明文不在 = 另一条测管）"
+        );
+        drop(s);
+
+        assert_eq!(license(&sync_args(d, "manifest_grant.json")), Ok(()));
+        let s = Store::open(&db).unwrap();
+        assert!(
+            petstore::licenses::full_edition_active(s.conn()).unwrap(),
+            "grant 后必须在场"
+        );
+        drop(s);
+        // 同一份再来 = 重放闸拒（退 0、账不翻、active 照旧）。
+        assert_eq!(license(&sync_args(d, "manifest_grant.json")), Ok(()));
+        // 退款清单（generated_at 更新）：撤销。
+        assert_eq!(license(&sync_args(d, "manifest_refund.json")), Ok(()));
+        let s = Store::open(&db).unwrap();
+        assert!(
+            !petstore::licenses::full_edition_active(s.conn()).unwrap(),
+            "退款清单后必须撤 = 知悉链端到端"
+        );
+        petstore::licenses::license_state_set(
+            s.conn(),
+            petstore::licenses::EDITION_KEY,
+            petstore::licenses::EDITION_FREE,
+        )
+        .unwrap();
+        assert!(
+            s.pull_persist_locked().unwrap(),
+            "退款 + free 标 ⇒ 落盘自此锁（立刻撤）"
+        );
+        drop(s);
+
+        // 攻击面本体：旧签的 grant 清单重喂 ⇒ 结构上翻不回退款（水位线 1700000001 挡着）。
+        assert_eq!(license(&sync_args(d, "manifest_grant.json")), Ok(()));
+        let s = Store::open(&db).unwrap();
+        assert!(
+            !petstore::licenses::full_edition_active(s.conn()).unwrap(),
+            "重放闸被越过 = 旧清单能撤销退款这件事本身"
+        );
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 五只闸各判各的红：缺源 / 双源 / 缺件 / 无信任根 / 坏签 —— 外加 dry-run 与
+    /// 假开关（`--force` 给错子命令）两条方向闸。**全部要求零写入**。
+    #[test]
+    fn license_sync_gates_are_each_named_and_write_nothing() {
+        let dir = lic_dir("gates");
+        let db = dir.join("opet.db");
+        let d = db.to_str().unwrap();
+        let grant = fixture("manifest_grant.json");
+        let pubk = fixture("test.pub.minisign");
+        assert_eq!(
+            license(&sv(&["link", "--db", d, "--itch", "tester"])),
+            Ok(())
+        );
+
+        assert!(license(&sv(&["sync", "--db", d])).is_err(), "缺源不猜");
+        assert!(
+            license(&sv(&[
+                "sync",
+                "--db",
+                d,
+                "--file",
+                &grant,
+                "--url",
+                "https://x.test/y.json"
+            ]))
+            .is_err(),
+            "双源必须拒"
+        );
+        assert!(
+            license(&sv(&[
+                "sync",
+                "--db",
+                d,
+                "--file",
+                "/nonexistent-㊾/m.json"
+            ]))
+            .is_err(),
+            "缺件点名要存在"
+        );
+        assert!(
+            license(&sv(&["sync", "--db", d, "--file", &grant])).is_err(),
+            "夹具钥不是官方钥 ⇒ 不带 --trust-key 必须 UnknownKey 级判红"
+        );
+        assert!(
+            license(&sv(&[
+                "sync",
+                "--db",
+                d,
+                "--file",
+                &fixture("manifest_badsig.json"),
+                "--trust-key",
+                &pubk
+            ]))
+            .is_err(),
+            "坏签必须红在验签闸（parse 过得去 ≠ 放行）"
+        );
+        // --force/--trust-key 只属于 sync：给 status 就是假开关。
+        assert!(license(&sv(&["status", "--db", d, "--force"])).is_err());
+        // dry-run：Ok、归约出声、零写。
+        let mut dry = sync_args(d, "manifest_grant.json");
+        dry.push("--dry-run".into());
+        assert_eq!(license(&dry), Ok(()));
+        let s = Store::open(&db).unwrap();
+        let n: i64 = s
+            .conn()
+            .query_row("SELECT COUNT(*) FROM entitlements", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0, "上面每一档都必须一个字节没写");
+        assert!(
+            petstore::licenses::license_state_get(s.conn(), "last_manifest_ts")
+                .unwrap()
+                .is_none(),
+            "dry-run / 判红都不许推进水位线"
+        );
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 未 link 的 sync：链条完好（验签过）、没人可对表 ⇒ 退 0、零写、点名。
+    #[test]
+    fn sync_without_link_is_announced_not_guessed() {
+        let dir = lic_dir("nolink");
+        let db = dir.join("opet.db");
+        let d = db.to_str().unwrap();
+        assert_eq!(license(&sync_args(d, "manifest_grant.json")), Ok(()));
+        let s = Store::open(&db).unwrap();
+        let n: i64 = s
+            .conn()
+            .query_row("SELECT COUNT(*) FROM entitlements", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0, "没身份就落账 = 把权益发给猜出来的人");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ㊾ 形状针①：落账嘴**一处** —— app 面只许 `license_sync` 调它；needle 拆写防自数，
+    /// 断言消息避开 needle 全词（㊽⑤① 的口径）。
+    #[test]
+    fn the_entitlement_apply_has_exactly_one_mouth_in_cli() {
+        let needle = concat!("entitlements::", "apply(");
+        let me = include_str!("gacha_cmd.rs");
+        assert_eq!(
+            me.matches(needle).count(),
+            1,
+            "落账在 opet-cli 出现第二个调用点 ⇒ 归约口径分了家"
+        );
+        for other in ["main.rs", "pack_cmd.rs", "ctl_cmd.rs"] {
+            let src = std::fs::read_to_string(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("src")
+                    .join(other),
+            )
+            .unwrap();
+            assert!(!src.contains(needle), "{other} 不许有第二张嘴");
+        }
+    }
+
+    /// ㊾ 形状针②：HTTP 栈**只进 opet-cli**（D8 分层 = 根 Cargo.toml 第六次真加依赖那段）。
+    /// 跑的是全 crates 目录扫描而非点名清单 ⇒ 新 crate 一沾就红（表不用人记得改）。
+    #[test]
+    fn the_http_stack_lives_only_in_opet_cli() {
+        let needle = concat!("ur", "eq");
+        let mut hits: Vec<String> = Vec::new();
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        for e in std::fs::read_dir(dir).expect("crates 目录必须在仓库里") {
+            let manifest = e.unwrap().path().join("Cargo.toml");
+            if !manifest.is_file() {
+                continue;
+            }
+            let text = std::fs::read_to_string(&manifest).unwrap();
+            let has = text
+                .lines()
+                .filter(|l| !l.trim().starts_with('#'))
+                .any(|l| l.split(['=']).next().unwrap_or("").trim() == needle);
+            if has {
+                let name = manifest
+                    .parent()
+                    .unwrap()
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                hits.push(name);
+            }
+        }
+        assert_eq!(
+            hits,
+            vec!["opet-cli".to_string()],
+            "HTTP 栈出了 opet-cli ⇒ D8 分层破了"
+        );
     }
 }

@@ -28,6 +28,8 @@
 pub mod clock;
 pub mod config;
 pub mod db;
+// ㊾ 权益刷新链：签名权益清单的读入/验签/落账（判据 = DESIGN §6.1.26 ㊾）。
+pub mod entitlements;
 pub mod keys;
 pub mod ledger;
 pub mod licenses;

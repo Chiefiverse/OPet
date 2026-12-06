@@ -142,6 +142,27 @@ OPTIONS:
                        manifest's directory is where the files live.
                        Exit 0 = a file was handed off, 1 = the audio surface could not be
                        built or nothing was handed off, 2 = bad arguments.
+  --license-status      one-shot (batch 49): print this db's ownership facts and
+                       exit — edition mark / opet_full entitlement / linked itch
+                       identity / last manifest watermark. Writes nothing.
+                       Needs --db; refuses --seed.
+  --license-link        one-shot: bind the itch identity that entitlement manifests
+                       are matched against. Takes --itch NAME and/or --email ADDR
+                       (email is hashed on the spot; the clear text is never
+                       stored). Re-running overwrites = 'saying who I am again'.
+                       Needs --db; refuses --seed.
+  --license-sync        one-shot: consume a signed entitlement manifest at
+                       --license-file F (sidecar F.minisign must exist). Purchase
+                       grants opet_full; refund revokes it ('revoke on knowledge').
+                       This binary ships ZERO network code — fetching over HTTP is
+                       `opet license sync --url`, that arm lives in opet-cli only.
+                       Needs --db; refuses --seed.
+  --itch NAME           itch username for --license-link (stored lowercased).
+  --email ADDR          itch email for --license-link (only its hash hits the db).
+  --license-file F      entitlement manifest JSON for --license-sync.
+  --license-trust-key P add one extra trusted public key (.pub.minisign text) —
+                       test/staging fixtures; the compiled-in keys.rs table always
+                       stays in force next to it. Prints a warning line when used.
   -h, --help            print this text and exit.
 
 NOT IN THIS BUILD (the parser names the reason for each; use opet-overlay-wayland
@@ -179,6 +200,14 @@ pub const ACCEPTED: &[&str] = &[
     "--action-map",
     "--volume",
     "--audio-ping",
+    // ㊾ 权益刷新链的装机面（三条形档 + 四枚取词旗；零 HTTP，文件形制只有 --license-file）。
+    "--license-status",
+    "--license-link",
+    "--license-sync",
+    "--itch",
+    "--email",
+    "--license-file",
+    "--license-trust-key",
 ];
 
 /// 本片**明确拒绝**的开关与各自的理由。
@@ -251,6 +280,17 @@ pub struct Args {
     /// 到底跑哪条路"的分岔旗，而分岔在 [`dispatch`] 里就发生了（留进 `Options` 只会多一个
     /// 没人读的字段 = `--cell` 那一族假开关的形状）。
     audio_ping: bool,
+    /// ㊾ 三条 one-shot 权益档旗。与 `probe`/`audio_ping` 同一个理由：**不进** `Options`
+    /// —— 它们不是一次真运行的输入，`dispatch` 里就分掉的路。
+    license_status: bool,
+    license_link: bool,
+    license_sync: bool,
+    /// `--itch` / `--email` / `--license-file` / `--license-trust-key` 的原始值，
+    /// 语义全在 `petstore::entitlements`（这里只搬运，同 `--lang` 的纪律）。
+    itch: Option<String>,
+    email: Option<String>,
+    license_file: Option<String>,
+    license_trust_key: Option<String>,
     manifest: Option<PathBuf>,
     test_rect: bool,
     db: Option<String>,
@@ -456,6 +496,34 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
                 a.allow_unowned_pets = true;
             }
             "--action-map" => a.action_map = Some(next_val(&mut i)?),
+            // ㊾ 三条权益档 = 裸旗（`=值` 一律拒，与 `--probe`/`--audio-ping` 同一条
+            // 「静默换档」纪律）；四枚取词旗只搬运，判定全在 petstore::entitlements。
+            "--license-status" => {
+                if inline.is_some() {
+                    return Err(
+                        "--license-status 是裸旗，不接受值；要查就别写值，不查就别写这条".into(),
+                    );
+                }
+                a.license_status = true;
+            }
+            "--license-link" => {
+                if inline.is_some() {
+                    return Err(
+                        "--license-link 是裸旗，不接受值；身份走 --itch/--email，不是它".into(),
+                    );
+                }
+                a.license_link = true;
+            }
+            "--license-sync" => {
+                if inline.is_some() {
+                    return Err("--license-sync 是裸旗，不接受值；清单走 --license-file".into());
+                }
+                a.license_sync = true;
+            }
+            "--itch" => a.itch = Some(next_val(&mut i)?),
+            "--email" => a.email = Some(next_val(&mut i)?),
+            "--license-file" => a.license_file = Some(next_val(&mut i)?),
+            "--license-trust-key" => a.license_trust_key = Some(next_val(&mut i)?),
             other => return Err(refusal_message(other)),
         }
         i += 1;
@@ -511,6 +579,9 @@ pub fn dispatch(args: &[String]) -> Result<Outcome, String> {
         )?;
         return audio_ping(&parsed);
     }
+    if parsed.license_status || parsed.license_link || parsed.license_sync {
+        return license_arm(&parsed);
+    }
     crate::app::run(parsed.options()?).map(|()| Outcome::Ran)
 }
 
@@ -557,6 +628,195 @@ fn audio_ping(parsed: &Args) -> Result<Outcome, String> {
     let report = player.ping();
     println!("{}", report.line(player.device()));
     Ok(Outcome::Probed(report.played > 0))
+}
+
+/// ㊾ 权益刷新链的装机面：三条 one-shot 走同一只口，全部读的是
+/// [`petstore::entitlements`] 的既有判定 —— 这里**只搬运不判定**（一份规则一张嘴）。
+///
+/// 与 `opet license` 那族的三条纪律差异，各有一条存在的理由：
+/// ① **零 HTTP**。这个二进制不引 ureq/rustls（`the_http_stack_lives_only_in_opet_cli`
+///    钉着），联网取清单是 CLI 家 `--url` 那半只臂的事；装机面吃文件形制
+///    `--license-file F`（附署 `F.minisign` 必在场 = 产线第二件产物）。
+/// ② 没有 `--dry-run` / `--force`：装机面的 sync 就两种结局（吃一份更新的清单、或被重放闸
+///    当场退回），预览与越闸是排障工具的动作，属于 CLI 家。假开关比没开关坏（同
+///    `license_store` 拒 `--seed` 的理由）。
+/// ③ 输出行统一带 `win ` 前缀 ⇒ Wine 日志里与（同机跑的）CLI 家判词**天然分家**，
+///    计数格各数各的。判定值本身（`granted=` 那族 token）与 CLI 家同名同序。
+///
+/// 退出码沿用本片既有口径：三条都成 ⇒ 0（重放退回也算成，行里 `stale=1` 自会说话）；
+/// 闸拒 / 验签红 / 运行错 ⇒ `Err` → 2。`Probed` 的 1 档留给探测，不为权益另立。
+fn license_arm(parsed: &Args) -> Result<Outcome, String> {
+    let modes = [
+        (parsed.license_status, "status"),
+        (parsed.license_link, "link"),
+        (parsed.license_sync, "sync"),
+    ];
+    let picked: Vec<&str> = modes
+        .iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, n)| *n)
+        .collect();
+    let cmd = match picked.as_slice() {
+        [one] => *one,
+        [] => return Err("license_arm 内部错：三条旗一条都没亮（dispatch 的分岔写坏了）".into()),
+        many => {
+            return Err(format!(
+                "license 一次只走一条路，不能同时亮 {}（各给一个档 = 做哪个？）",
+                many.join("+")
+            ));
+        }
+    };
+    // 强制 --db：权益是**某一份账本**的事实，缺省那条指向真实存档，装机面的 one-shot
+    // 不许把默认档扯进来（与 `opet license` 四臂同一条理由）。
+    let db = parsed.db.clone().ok_or_else(|| {
+        format!(
+            "win license {cmd} 要带 --db FILE：版本与身份都写在账本里，\
+             装机面不猜缺省位置（那是宠物本体的存档，不是这条 one-shot 的宾语）"
+        )
+    })?;
+    // 拒 --seed：`--seed` 配 `--allow-reseed` 会删账本，而这一族承诺的是"只动权益那几行"。
+    // 给假希望比不给坏（`license_store` 同族先例 ㉟）。
+    if parsed.seed.is_some() {
+        return Err(format!(
+            "win license {cmd} 不吃 --seed：播种会删账本与库存，这一条只读/只写权益那几行"
+        ));
+    }
+    // 取词旗的归属闸：非其主而给 ⇒ 点名拒（静默忽略 = 用户以为绑定成功了）。
+    if cmd != "link" && (parsed.itch.is_some() || parsed.email.is_some()) {
+        return Err("--itch/--email 只属于 --license-link（身份是在那一条路上绑的）".into());
+    }
+    if cmd != "sync" && (parsed.license_file.is_some() || parsed.license_trust_key.is_some()) {
+        return Err(
+            "--license-file/--license-trust-key 只属于 --license-sync（清单与信任根都在那一条路上）"
+                .into(),
+        );
+    }
+
+    let store = petstore::Store::open(std::path::Path::new(&db))
+        .map_err(|e| format!("打开账本 {db} 失败: {e}"))?;
+    let conn = store.conn();
+
+    match cmd {
+        "status" => {
+            let edition =
+                petstore::licenses::license_state_get(conn, petstore::licenses::EDITION_KEY)?;
+            let full = petstore::licenses::full_edition_active(conn)?;
+            let id = petstore::entitlements::read_identity(conn)?;
+            let ident = match (id.user.as_deref(), id.email_inner.is_some()) {
+                (Some(u), true) => format!("user={u}+email-hash"),
+                (Some(u), false) => format!("user={u}"),
+                (None, true) => "email-hash".into(),
+                (None, false) => "未绑定".into(),
+            };
+            let last = petstore::licenses::license_state_get(
+                conn,
+                petstore::entitlements::LAST_MANIFEST_TS_KEY,
+            )?;
+            let sig = petstore::licenses::license_state_get(
+                conn,
+                petstore::entitlements::ENTITLEMENT_CACHE_SIG_KEY,
+            )?;
+            println!("win license edition={}", edition.as_deref().unwrap_or("无"));
+            println!(
+                "win license opet_full={}",
+                if full { "active" } else { "无" }
+            );
+            println!("win license identity={ident}");
+            println!(
+                "win license last_manifest={}",
+                match (last, sig) {
+                    (Some(ts), Some(s)) => format!("ts={ts} sha={}", &s[..s.len().min(16)]),
+                    (Some(ts), None) => format!("ts={ts}"),
+                    _ => "无".into(),
+                }
+            );
+        }
+        "link" => {
+            let lines = petstore::entitlements::link(
+                conn,
+                parsed.itch.as_deref(),
+                parsed.email.as_deref(),
+            )?;
+            for l in lines {
+                println!("win license link: {l}");
+            }
+        }
+        "sync" => {
+            let file = parsed.license_file.clone().ok_or_else(|| {
+                "win license sync 要带 --license-file F（装机面只有文件形制；\
+                 联网那半只臂在 `opet license sync --url`，这个二进制零 HTTP）"
+                    .to_string()
+            })?;
+            let path = std::path::Path::new(&file);
+            let data =
+                std::fs::read(path).map_err(|e| format!("读清单 {} 失败: {e}", path.display()))?;
+            let side = petstore::pack_sig::sidecar_path(path);
+            let sidecar = std::fs::read_to_string(&side).map_err(|e| {
+                format!(
+                    "读旁挂附署 {} 失败: {e}（产线的第二件产物，缺它 = 没签过名）",
+                    side.display()
+                )
+            })?;
+            let manifest = petstore::entitlements::parse(&data)?;
+            // 信任根 = keys.rs 表；--license-trust-key 只**追加**，替不掉表（同 CLI 家）。
+            let mut keys: Vec<petstore::keys::Key> = petstore::keys::OFFICIAL_KEYS.to_vec();
+            if let Some(p) = &parsed.license_trust_key {
+                let text = std::fs::read_to_string(p)
+                    .map_err(|e| format!("读补充信任根 {p} 失败: {e}"))?;
+                let (keyid, b64) = petstore::pack_sig::pub_key_from_text(&text)?;
+                keys.push(petstore::keys::Key {
+                    keyid,
+                    public_key_b64: Box::leak(b64.into_boxed_str()),
+                });
+                println!(
+                    "win license sync warning=在用补充信任根 --license-trust-key（keyid={keyid:016X}）⇒ 产线路径别带这枚旗"
+                );
+            }
+            match petstore::pack_sig::verify_bytes(&data, &sidecar, &keys) {
+                petstore::pack_sig::Verdict::Ok { keyid, prehashed } => {
+                    println!(
+                        "win license sig=ok keyid={keyid:016X} {}",
+                        if prehashed { "prehashed" } else { "legacy" }
+                    );
+                }
+                v => {
+                    return Err(format!(
+                        "清单验签没过（{}）: {} ⇒ 一个字节都没写",
+                        v.gate_name(),
+                        match &v {
+                            petstore::pack_sig::Verdict::Bad(s)
+                            | petstore::pack_sig::Verdict::Malformed(s) => s.clone(),
+                            petstore::pack_sig::Verdict::UnknownKey { keyid } =>
+                                format!("keyid={keyid:016X} 不在信任根表里"),
+                            other => format!("{other:?}"),
+                        }
+                    ));
+                }
+            }
+            let id = petstore::entitlements::read_identity(conn)?;
+            let report = petstore::entitlements::apply(
+                conn,
+                &manifest,
+                &id,
+                petstore::clock::now_secs(),
+                false,
+                false,
+            )?;
+            for r in &report.reasons {
+                println!("win license sync: {r}");
+            }
+            println!(
+                "win license sync granted={} revoked={} untouched={} stale={} sha={}",
+                report.granted,
+                report.revoked,
+                report.untouched,
+                report.stale_rejected as u8,
+                &report.manifest_sha256[..16]
+            );
+        }
+        other => return Err(format!("未知的 license 档: {other}")),
+    }
+    Ok(Outcome::Ran)
 }
 
 #[cfg(test)]
@@ -1252,6 +1512,291 @@ mod tests {
                 .unwrap()
                 .options();
             assert!(res.is_err(), "\"{bad}\" should be rejected");
+        }
+    }
+
+    // ---- ㊾ 权益刷新链的装机面（三臂 + 闸 + 形状针；夹具 = 仓库 tests/fixtures/license/） ----
+
+    fn fixture(name: &str) -> String {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/license")
+            .join(name)
+            .to_str()
+            .expect("夹具路径必须在仓库里")
+            .to_string()
+    }
+
+    fn lic_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("opet-w49-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 三条档旗与 `--probe`/`--audio-ping` 同族：裸旗、`=值` 点名拒、互斥、不进 `Options`。
+    #[test]
+    fn the_license_mode_flags_are_bare_and_mutually_exclusive() {
+        let a = parse(&v(&["--license-status"])).unwrap();
+        assert!(a.license_status && !a.license_link && !a.license_sync);
+        assert_eq!(
+            a,
+            parse(&v(&["--license-status"])).unwrap(),
+            "同参同形（无隐藏状态）"
+        );
+        for bad in [
+            "--license-status=0",
+            "--license-link=false",
+            "--license-sync=",
+        ] {
+            let err = parse(&v(&[bad])).err().unwrap_or_default();
+            assert!(
+                err.contains(bad.split('=').next().unwrap()) && !err.contains("未知参数"),
+                "{bad} 该被点名拒，不该掉进『不认识这个词』: {err}"
+            );
+        }
+        // 互斥：两档同亮 = 做哪个？dispatch 层面拒（parse 层照收，分岔闸一张嘴）。
+        let err = dispatch(&v(&["--license-status", "--license-sync", "--db", "x.db"]))
+            .err()
+            .unwrap_or_default();
+        assert!(err.contains("只走一条路"), "{err}");
+        // 取词旗不给值 = 报错而不是吞掉（`--itch --license-link` 把下一条旗吃成身份，
+        // 正是 `--audio-ping` 那条反面实例立的规矩）。
+        assert!(parse(&v(&["--license-link", "--itch", "--license-status"])).is_err());
+        let b = parse(&v(&[
+            "--license-link",
+            "--itch",
+            "tester",
+            "--email",
+            "t@example.com",
+        ]))
+        .unwrap();
+        assert_eq!(b.itch.as_deref(), Some("tester"));
+        assert_eq!(b.email.as_deref(), Some("t@example.com"));
+    }
+
+    /// 端到端（真夹具 + 真签 + 真库）：link → grant → 重放不退账 → refund 撤 → 旧 grant 翻不回。
+    /// stdout 行由 Wine 判，这里判的是**库里的形状**。
+    #[test]
+    fn license_link_sync_refund_end_to_end_on_a_scratch_db() {
+        use petstore::entitlements as ent;
+        let dir = lic_dir("e2e");
+        let db = dir.join("opet.db");
+        let d = db.to_str().unwrap();
+        assert!(matches!(
+            dispatch(&v(&[
+                "--license-link",
+                "--db",
+                d,
+                "--itch",
+                "Tester",
+                "--email",
+                "tester@example.com"
+            ])),
+            Ok(Outcome::Ran)
+        ));
+        let s = petstore::Store::open(&db).unwrap();
+        let id = ent::read_identity(s.conn()).unwrap();
+        assert_eq!(
+            id.user.as_deref(),
+            Some("tester"),
+            "落库形 = 小写（与 CLI 家同一张嘴）"
+        );
+        assert!(id.email_inner.is_some());
+        drop(s);
+
+        let sync = |man: &str| {
+            dispatch(&v(&[
+                "--license-sync",
+                "--db",
+                d,
+                "--license-file",
+                &fixture(man),
+                "--license-trust-key",
+                &fixture("test.pub.minisign"),
+            ]))
+        };
+        assert!(matches!(sync("manifest_grant.json"), Ok(Outcome::Ran)));
+        let s = petstore::Store::open(&db).unwrap();
+        assert!(
+            petstore::licenses::full_edition_active(s.conn()).unwrap(),
+            "grant 后必须在场"
+        );
+        let wm: String = petstore::licenses::license_state_get(s.conn(), ent::LAST_MANIFEST_TS_KEY)
+            .unwrap()
+            .expect("sync 成功后水位线必须落账");
+        assert_eq!(wm, "1700000000");
+        drop(s);
+
+        // 同一份重喂 = 重放闸退回，但**不算失败**（Ok/退 0，行里 stale=1 自会说话）。
+        assert!(matches!(sync("manifest_grant.json"), Ok(Outcome::Ran)));
+        // 退款清单（generated_at 更新）⇒ 撤。
+        assert!(matches!(sync("manifest_refund.json"), Ok(Outcome::Ran)));
+        let s = petstore::Store::open(&db).unwrap();
+        assert!(
+            !petstore::licenses::full_edition_active(s.conn()).unwrap(),
+            "退款清单后必须撤 = 知悉链在装机面同样成立"
+        );
+        drop(s);
+
+        // 旧 grant 重喂翻不回退款（水位线 1700000001 挡着）。
+        assert!(matches!(sync("manifest_grant.json"), Ok(Outcome::Ran)));
+        let s = petstore::Store::open(&db).unwrap();
+        assert!(
+            !petstore::licenses::full_edition_active(s.conn()).unwrap(),
+            "重放闸被越过 = 旧清单能撤销退款这件事本身"
+        );
+        // status 三跑皆 Ok 且一字不写（水位线不变即证人）。
+        assert!(matches!(
+            dispatch(&v(&["--license-status", "--db", d])),
+            Ok(Outcome::Ran)
+        ));
+        let wm2: String =
+            petstore::licenses::license_state_get(s.conn(), ent::LAST_MANIFEST_TS_KEY)
+                .unwrap()
+                .unwrap();
+        assert_eq!(wm2, "1700000001", "status 承诺只读");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 闸各判各的红且**写不进东西**：缺 db / 带 seed / 挂错取词旗 / 缺件 / 无信任根 /
+    /// 坏签 / 未 link 就 sync。反向半（不带 --trust-key 的夹具钥必须红）同 ㊾⑤ 纪律。
+    #[test]
+    fn license_gates_name_themselves_and_write_nothing() {
+        let dir = lic_dir("gates");
+        let db = dir.join("opet.db");
+        let d = db.to_str().unwrap();
+        let grant = fixture("manifest_grant.json");
+        let pubk = fixture("test.pub.minisign");
+
+        let err = dispatch(&v(&["--license-status"]))
+            .err()
+            .unwrap_or_default();
+        assert!(err.contains("--db"), "缺 db 该点名 --db: {err}");
+        assert!(!dir.join("opet.db").exists(), "缺 db 的拒不该顺手造库");
+
+        assert!(matches!(
+            dispatch(&v(&["--license-link", "--db", d, "--itch", "tester"])),
+            Ok(Outcome::Ran)
+        ));
+        let err = dispatch(&v(&["--license-status", "--db", d, "--seed", "7"]))
+            .err()
+            .unwrap_or_default();
+        assert!(err.contains("--seed"), "{err}");
+        let err = dispatch(&v(&["--license-status", "--db", d, "--itch", "x"]))
+            .err()
+            .unwrap_or_default();
+        assert!(err.contains("--itch"), "假开关该点名归属: {err}");
+        let err = dispatch(&v(&["--license-link", "--db", d, "--license-file", &grant]))
+            .err()
+            .unwrap_or_default();
+        assert!(err.contains("--license-file"), "{err}");
+        let err = dispatch(&v(&["--license-sync", "--db", d]))
+            .err()
+            .unwrap_or_default();
+        assert!(err.contains("--license-file"), "sync 缺源点名要哪件: {err}");
+        let err = dispatch(&v(&[
+            "--license-sync",
+            "--db",
+            d,
+            "--license-file",
+            "/nonexistent-㊾/m.json",
+        ]))
+        .err()
+        .unwrap_or_default();
+        assert!(err.contains("读清单"), "缺件点名要存在: {err}");
+        // 夹具钥不是官方钥 ⇒ 不带信任根必须 UnknownKey 级红。
+        let err = dispatch(&v(&["--license-sync", "--db", d, "--license-file", &grant]))
+            .err()
+            .unwrap_or_default();
+        assert!(err.contains("信任根"), "表外钥不放行: {err}");
+        // 坏签件：parse 过得去、数学过不去 ⇒ 必须红在验签上。
+        let err = dispatch(&v(&[
+            "--license-sync",
+            "--db",
+            d,
+            "--license-file",
+            &fixture("manifest_badsig.json"),
+            "--license-trust-key",
+            &pubk,
+        ]))
+        .err()
+        .unwrap_or_default();
+        assert!(err.contains("验签没过"), "坏签必须红在验签闸: {err}");
+        let s = petstore::Store::open(&db).unwrap();
+        assert!(
+            !petstore::licenses::full_edition_active(s.conn()).unwrap(),
+            "上面每一只红闸都不许留下 opet_full"
+        );
+        assert!(
+            petstore::licenses::license_state_get(
+                s.conn(),
+                petstore::entitlements::LAST_MANIFEST_TS_KEY
+            )
+            .unwrap()
+            .is_none(),
+            "红闸也不许推水位线"
+        );
+        drop(s);
+
+        // 未 link 的裸库：sync 在身份闸上**点名而不成全** —— Ok（退 0）但归约空跑，
+        // 水位线与授权都不动（apply 的身份闸是播报档，不是拒单档）。
+        let fresh = dir.join("fresh.db");
+        let f = fresh.to_str().unwrap();
+        assert!(matches!(
+            dispatch(&v(&[
+                "--license-sync",
+                "--db",
+                f,
+                "--license-file",
+                &grant,
+                "--license-trust-key",
+                &pubk,
+            ])),
+            Ok(Outcome::Ran)
+        ));
+        let s = petstore::Store::open(&fresh).unwrap();
+        assert!(
+            petstore::entitlements::read_identity(s.conn())
+                .unwrap()
+                .user
+                .is_none()
+        );
+        assert!(
+            !petstore::licenses::full_edition_active(s.conn()).unwrap(),
+            "没身份 ⇒ 清单再真也不授"
+        );
+        assert!(
+            petstore::licenses::license_state_get(
+                s.conn(),
+                petstore::entitlements::LAST_MANIFEST_TS_KEY
+            )
+            .unwrap()
+            .is_none(),
+            "空跑不许推水位线（否则下一份真清单反而被自己挡）"
+        );
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 形状针（与 opet-cli 那枚配对）：装机面对落账嘴的调用**恰一处**，且 overlay-win32
+    /// 的其它文件一处都没有 ⇒ 「sync 走哪张嘴」在这一家不可能分叉。
+    /// ⚠️ 注释与断言消息都不许写出整个 needle 词（㊽⑤①：本文件自己会被数）。
+    #[test]
+    fn the_entitlement_apply_has_exactly_one_mouth_in_win32() {
+        let needle = concat!("entitlements::", "apply(");
+        let own = include_str!("cli.rs");
+        assert_eq!(
+            own.matches(needle).count(),
+            1,
+            "装机面的落账嘴分家 = 一份清单可能走两张表（本文件只许 license_arm 一处调用）"
+        );
+        for (name, src) in [
+            ("app.rs", include_str!("app.rs")),
+            ("dress.rs", include_str!("dress.rs")),
+            ("main.rs", include_str!("main.rs")),
+        ] {
+            assert_eq!(src.matches(needle).count(), 0, "{name} 不许另开一张嘴");
         }
     }
 }

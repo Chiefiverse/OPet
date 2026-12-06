@@ -134,6 +134,37 @@ windows-sys = { version = "=0.61.2", features = [
 # **钉死版本**的理由同 image-webp/rodio 那两条：这 crate 的**格式解析与签名实现就是判据的宾语**
 # （官方 minisign 文件格式的互操作），换版 = 换解析 = 官方向量三档测要全部重跑。
 minisign = "=0.10.0"
+# 本项目**第六次**真加依赖（D17 #1 权益刷新链批 ㊾ / PAID-EDITION §5-1 落地）。
+# ⚠️ **只给 `opet-cli`，且只服务 `opet license sync --url` 那一臂**：petstore::entitlements 的
+# apply/验签核心吃字节切片（零 HTTP），overlay-win32 的 `--license-sync --file` 形不链这里
+# ⇒ 交付 exe 的 DLL 面零变化（白名单 22+.rsrc 照绿 = 结构证人；opet-cli 在 windows-gnu 本来
+# 编不过 = wayland-sys，㉝⑤，`--url` 形在 Windows 上结构性不存在，登记在册）。
+# **形状 = ureq 3（default-features=false）+ rustls 0.23（ring provider）+ webpki-roots**：
+# ureq 默认 `rustls` 臂吃 **aws-lc-rs**（要 cmake+go，本机实测两者皆无 ⇒ 当场否证 plan 的
+# 「ring 形 = 现成」，改钉显式组合）；`rustls-no-provider` 是 ureq 文档明写的官方挂点
+# （`TlsConfigBuilder::unversioned_rustls_crypto_provider`，agent 级注入，不吃进程默认）。
+# D8 allowlist 逐条核过，**盘上解包目录实测**（非照名字推算）：
+#   全闭包 22 包（ureq 3.6.0 · ureq-proto 0.7.2 · rustls 0.23.48 · rustls-webpki 0.103.17 ·
+#   rustls-pki-types 1.16.0 · ring 0.17.14 · untrusted 0.9.0 · webpki-roots 1.0.12 ·
+#   base64 0.23.1 · utf8-zero 0.8.1 · http 1.6.0 · httparse 1.10.1 · bytes 1.12.2 ·
+#   itoa 1.0.19 · percent-encoding 2.3.2 · log 0.4.35 · once_cell 1.21.4 · cfg-if 1.0.5 ·
+#   libc 0.2.191 · subtle 2.6.1 · zeroize 1.9.2 · getrandom 0.2.17）。
+#   许可 = MIT/Apache/BSD-3/ISC 标准位（subtle 已在册 ㉙）；**两条新形状**：
+#   ① ring 0.17.14 = "Apache-2.0 AND ISC"（**AND 双许可并存**，不是"或"：BoringSSL 派生代码
+#     Apache + Brian Smith 原创 ISC + once_cell _polyfill 又一份 Apache/MIT——三文件实读核过）；
+#   ② webpki-roots 1.0.12 = **CDLA-Permissive-2.0**（**数据许可**，管的是根证书那份数据，
+#     非代码许可——allowlist 自此多一族维度；义务 = §2.1 分享该数据时附协议文本，我们随
+#     LICENSE 目录带；§3 明写"对数据 produced/resulting 不设限" ⇒ 用它连出的 TLS 会话归我们）。
+#   GPL-2-only 排除项：零。
+# ⚠️ **零 C 先例至此破了**（㉙ 那句「零 C 依赖（无 ring）」是本批的对照面）：ring 带 C/asm，
+#   **只进 opet-cli = 宿主 Linux 编译**，x86_64-pc-windows-gnu 交叉链**不碰它**（上面那条
+#   挂点分层的存在理由）⇒ DLL 白名单与三档 exe 的 C 面零变化。
+# MSRV 逐个 grep 实测：最高 = 1.85（ureq/ureq-proto），其余 1.56–1.71 ⇒ 不抬本仓库 1.86。
+# **钉死版本**同 minisign 那条的理由升级：`--url` 拉回来的清单是**判定的输入**，HTTP 栈换版
+# = 换 TLS 校验与重定向语义 = 知悉链的事实源，换版须重跑整批门禁。
+ureq = { version = "=3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "=0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "=1.0.12"
 
 petcore = { path = "crates/petcore" }
 petstore = { path = "crates/petstore" }

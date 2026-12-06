@@ -159,6 +159,26 @@ pub fn verify_file(pack: &Path, sig: &Path, keys: &[Key], receipt: Option<&str>)
     }
 }
 
+/// 从 `.pub.minisign` 的**文本**读一枚公钥 ⇒ `(keyid, base64)`。minisign 类型仍不出模块
+/// （上层只拿字符串，同 `verify_bytes` 的分层）。第二行那串 = `"Ed"` + keyid(8, 小端) + 公钥(32)。
+/// 消费者 = ㊾ `license sync --trust-key`（测试/预发的补充信任根，产线路径不用它）。
+pub fn pub_key_from_text(text: &str) -> Result<(u64, String), String> {
+    let b64 = text
+        .lines()
+        .nth(1)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("公钥文件没有第二行（minisign 公钥 = untrusted 注释行 + base64 行）")?;
+    let pk = PublicKey::from_base64(b64).map_err(|e| format!("公钥 base64 解析失败: {e}"))?;
+    let mut raw = [0u8; 8];
+    let kn = pk.keynum();
+    if kn.len() != 8 {
+        return Err(format!("keynum 长度 {} ≠ 8", kn.len()));
+    }
+    raw.copy_from_slice(kn);
+    Ok((u64::from_le_bytes(raw), pk.to_base64()))
+}
+
 /// 产附署（**真人那一面**）：终端在不在 = 现量 `stdin`。全部判据与两条读法见 [`sign_file_on_tty`]。
 pub fn sign_file(
     pack: &Path,

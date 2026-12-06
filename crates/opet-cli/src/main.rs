@@ -48,6 +48,11 @@ M3 可用（headless，完整参数：`opet gacha-sim --usage`）：
   opet license mark-free --db FILE
       把这份账本标成免费版（幂等：已有标记 ⇒ 打「照旧」不改写、退 0）
       只有向下方向：标 free = 锁住落盘，解锁走 opet_full 权益行，不走这条
+  opet license link --db FILE [--itch USER] [--email EMAIL]
+      绑定 itch 身份（权益清单的对表键）。邮箱只现算哈希即丢弃，明文不落盘（㊾）
+  opet license sync --db FILE [--file MANIFEST | --url URL] [--dry-run] [--force]
+      吃签名权益清单：购买 ⇒ opet_full active，退款 ⇒ 撤销（「立刻撤」的知悉渠道）
+      --url 是全家唯一联网点（https-only）；--force 越过旧清单重放闸（点名用，别当日常）
 
 M4 可用（完整参数：`opet overlay --help`）：
   opet overlay --probe

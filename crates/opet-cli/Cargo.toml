@@ -19,3 +19,8 @@ overlay-wayland = { workspace = true }
 # §3.12 `opet ctl`：请求/应答的编解码（白名单与上限直接读 `petcore::ipc`，不在这里抄表；
 # 路径默认推导直接调 `overlay_wayland::ipc::resolve_path`，同一个函数 = 同一个口径）
 serde_json = { workspace = true }
+# ㊾ #1 权益刷新链：只有 license sync --url 这一臂吃 HTTP 栈（分层与 D8 审计 = 根 Cargo.toml
+# 第六次真加依赖那一段；petstore/overlay-win32 零 HTTP 是那里的立身之本，别顺手挪）。
+ureq = { workspace = true }
+rustls = { workspace = true }
+webpki-roots = { workspace = true }

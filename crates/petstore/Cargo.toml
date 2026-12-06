@@ -18,6 +18,10 @@ toml_edit = { workspace = true }
 # ㉙：.petpack 的 minisign 附署验签 + 签名 CLI 的库面（pack_sig.rs / keys.rs）。
 # 分层同 rusqlite：只进 petstore（IO 外门），不进 petcore（硬约束 #8/D13）。
 minisign = { workspace = true }
+# ㊾ 权益清单的邮箱哈希尺（嵌套形：inner = sha256(归一化邮箱)，清单值 = sha256(salt ‖ inner)，
+# 公式与向量 = tests/fixtures/license/hash_vectors.json）；已在锁 = 根 Cargo.toml 钉的 =0.11.0，
+# 非新 crate（与 scrypt 链那份 0.10.9 双代共存的登记见那里）。
+sha2 = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"

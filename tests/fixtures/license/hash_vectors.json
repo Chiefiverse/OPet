@@ -1,0 +1,27 @@
+{
+  "about": "㊾ 权益清单邮箱尺的跨实现向量（schema=1）。产线 tools/entitlement_manifest.py 与客户端 petstore::entitlements 共吃这份文件；公式 = email_inner = sha256(trim(ascii_lower(email)))，email_sha256 = sha256(salt_bytes || email_inner_bytes)。公式变了必须 bump schema。",
+  "schema": 1,
+  "cases": [
+    {
+      "note": "",
+      "email": "alex@example.com",
+      "salt": "00112233445566778899aabbccddeeff",
+      "email_inner": "6db61e6dcbcf2390e4a46af426f26a133a3bee45021422fc7ae86e9136f14110",
+      "email_sha256": "922a6502c010cf3bb09c319d19417a13a5be1058604fb9207d6f504b92f171ab"
+    },
+    {
+      "note": "归一化同形：本行与首行邮箱等价",
+      "email": "  Alex@Example.COM ",
+      "salt": "ffeeddccbbaa99887766554433221100",
+      "email_inner": "6db61e6dcbcf2390e4a46af426f26a133a3bee45021422fc7ae86e9136f14110",
+      "email_sha256": "c32fe4924a50ba221ffd69ef5df4c540bb5bffe5a55333d08c4cf49d49abd9f4"
+    },
+    {
+      "note": "",
+      "email": "zed@outlook.com",
+      "salt": "5a5b5c5d5e5f00112233445566778899",
+      "email_inner": "4cf84dbd6df7b54272afd3ed95f695e68ee34ca910d8039e0d975ee1d61dc77a",
+      "email_sha256": "e0f6df220bc250148e0feb67fd3c67b120ecbb944b44c24d7517dbb5a8f28958"
+    }
+  ]
+}

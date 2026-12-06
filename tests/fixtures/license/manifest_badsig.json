@@ -1,0 +1,14 @@
+{
+ "schema": 1,
+ "generated_at": 1700000000,
+ "game_id": "000-test",
+ "salt": "11112222333344445555666677778888",
+ "purchases": [
+  {
+   "who": "tester",
+   "email_sha256": "fec8e943f5088bcde36b5ecba89009a8fdb76e664c7a3de5e826b92498ba13b2",
+   "order_ref": "ORDER-1",
+   "refunded": true
+  }
+ ]
+}
