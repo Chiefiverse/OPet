@@ -330,7 +330,14 @@ printf '%s\n' "$DLLS" | grep -qxF shell32.dll ||
 if ! "$OBJDUMP" -h "$EXE" 2>/dev/null | grep -q '\.rsrc'; then
   fail "exe 段表里没有 .rsrc ⇒ build.rs 的资源没链进来（托盘/快捷方式/安装包会同时没品牌图标）"
 fi
-echo "   ✅ $(printf '%s\n' "$DLLS" | wc -l) 个名字全在白名单内，窗口四件套 + 托盘（shell32）齐全，且 .rsrc（品牌图标）在场"
+# ㊽ 真机第四问（用户 2026-12-06：「win 程序启动后不需要后面的命令行窗口」）：main.rs 那枚
+# GUI 子系统属性若被删，症状 = 双击/自启每次都弹一个黑框 —— 宿主与 Wine 的 token 判据全都
+# 照绿（输出走的是继承句柄，与子系统无关）⇒ 唯一拦得住的地方是成品 PE 头，同 .rsrc 闸族。
+# 措辞实测：gnu 与 llvm 两版 objdump 都打 "(Windows GUI)"，所以尺取 GUI 一词，不锁行格式。
+if ! "$OBJDUMP" -p "$EXE" 2>/dev/null | grep -i '^Subsystem' | grep -q GUI; then
+  fail "PE 子系统不是 (Windows GUI) ⇒ 双击又会弹命令行窗口（真机第四问复发；实测行：$("$OBJDUMP" -p "$EXE" 2>/dev/null | grep -i '^Subsystem' | head -1)）"
+fi
+echo "   ✅ $(printf '%s\n' "$DLLS" | wc -l) 个名字全在白名单内，窗口四件套 + 托盘（shell32）齐全，.rsrc（品牌图标）在场，PE 子系统 = Windows GUI（双击无黑框）"
 
 # ── 6/7 摊开产物目录 ───────────────────────────────────────────────────
 step "6/7 摊开 $OUT"
@@ -562,6 +569,10 @@ TXT
 ㉟ 起**装机版**的快捷方式/开机自启统一带 `--db %LOCALAPPDATA%\opet\opet.db`：首次启动
 自动补送渠道名单（免费渠道 9 件所有权、full 渠道 15 件，幂等），config 与抽卡按渠道落盘
 ——free 渠道被安装期写的 `edition=free` 标锁住的仍是**抽卡不落盘**（屏上「不保存」照旧）。
+㊽ 起本 exe = **Windows GUI 子系统**（真机第四问「启动后不需要后面的命令行窗口」）：双击
+exe/快捷方式/开机自启都**不再弹黑色控制台窗**，宠物直接上屏。判卷面不受影响 —— 从 cmd 或
+run.bat/help.bat 里跑，stdout 照旧可见（走继承句柄；Wine 全轮 token 判据实证）。裸双击不带
+参数 = 静默退 2（帮助请看 help.bat 或在命令行里 --help）。
 ⚠️ 一条**在册限制**（真机第一轮反馈 3 定性，不是本轮回归）：**物品名不随 --lang 切换**。
 菜单、卡片、摘要这些 UI 文案有四套语言，但宠物与配件的名字来自资产数据，
 清单 schema 里每个物品只有一个中文 `display_name` ⇒ 切 en/ja/ko 后物品行照旧是
@@ -690,7 +701,9 @@ TXT
 42. 装完与卸载                          ：★      （双击 __SETUP_NAME__：组件页三档、
                                                 装完 %LOCALAPPDATA%\opet\pets 有东西、开始菜单
                                                 图标点得开且不用设任何环境变量；卸载后
-                                                opet.db 与 config.toml 应**仍在**）
+                                                opet.db 与 config.toml 应**仍在**；
+                                                双击宠物本体/快捷方式**不许弹黑色控制台窗**，
+                                                勾了开机自启则重启后静默上屏也不弹 = ㊽ 屏上证人）
 TXT
   if [ "$EDITION" = free ]; then
     cat <<'TXT'

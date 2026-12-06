@@ -76,6 +76,23 @@ EXE="target/$TARGET/release/opet-overlay-win32.exe"
 [ -f "$EXE" ] || { echo "$EXE 不存在 ⇒ 先跑 bash scripts/build_windows.sh（或 -p overlay-win32 --target $TARGET --release）" >&2; exit 2; }
 [ -f "assets/pets/tiger/pet.json" ] || { echo "缺 assets/pets/tiger/pet.json" >&2; exit 2; }
 
+# ── ㊽ PE 子系统常驻判据（真机第四问「双击不许弹命令行窗」）────────────────
+# 这把尺量的是成品 PE 头，与 build_windows.sh 第 5 步同源：属性被删时所有 token 判据照绿
+# （输出走继承句柄），只有这里红 ⇒ 判据必须长驻，不是打包时的一次性验货。
+SUBSYS_OBJDUMP=""
+for tool in x86_64-w64-mingw32-objdump llvm-objdump objdump; do
+  command -v "$tool" >/dev/null && { SUBSYS_OBJDUMP="$tool"; break; }
+done
+note "PE 子系统（Windows GUI = 双击无黑框）"
+if [ -n "$SUBSYS_OBJDUMP" ]; then
+  SUBSYS_LINE=$("$SUBSYS_OBJDUMP" -p "$EXE" 2>/dev/null | grep -i '^Subsystem' | head -1)
+  printf '%s\n' "$SUBSYS_LINE" | grep -q GUI &&
+    ok "PE 子系统 = Windows GUI（实测：$SUBSYS_LINE）" ||
+    bad "PE 子系统不是 GUI ⇒ 双击会弹命令行窗（真机第四问复发；实测：$SUBSYS_LINE）"
+else
+  skipped "PE 子系统（三个 objdump 都不在场 ⇒ 头读不了）"
+fi
+
 # 会写 target/ 的命令不许并发（§6.1.25 ⑨-6）：默认让 cargo 自己串行，但抢一个 flock 兜底。
 BUILD_LOCK="$ROOT/target/.opet-build.lock"
 TEST_EXES=()
