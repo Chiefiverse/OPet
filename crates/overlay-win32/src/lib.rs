@@ -105,6 +105,10 @@ pub mod audio;
 pub mod cli;
 pub mod dress;
 pub mod layout;
+// ㊿ 装机面唯一的一扇网窗（系统 WinHTTP）。**不加 `#[cfg(windows)]`**：拆址与两条尺在宿主
+// 也要能编能测（`cli.rs`/`stage.rs`/`layout.rs` 那条切模块的理由），FFI 那半在文件内部各归
+// `#[cfg(windows)]`，宿主那边只剩一句会讲真话的桩。
+pub mod net;
 pub mod probe;
 pub mod settings;
 pub mod stage;

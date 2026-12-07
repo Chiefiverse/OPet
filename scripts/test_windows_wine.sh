@@ -268,6 +268,96 @@ run_wine "lic-badsig" "$EXE" --license-sync --db "$LDB_WIN" \
 [ $? = 2 ] && ok "license sync(坏签)：exit 2" || bad "坏签没被拦在闸外（退出码 $?）"
 check "lic-badsig" "验签没过" yes
 
+# ── 7c/11 ㊿ 同意门 + 顺带排期：watch 登记（零发包）→ 开机迟到 → unwatch 关窗 ──
+# 这一段判的是**行为**而不是字节：Windows 那一侧真有一次自动发包，Linux 测例看不见。
+# 地址 = `https://opet.invalid/m.json`（RFC 2606 把 .invalid 留给"保证解析不到"）⇒
+# "出发 + 没成 + 退 0 + 下一格退避" 是确定读数，不是对这台机器网络的赌注。
+# 库 = 独立 scratch（每轮 rm -f），与 7b 那份权益库分开：7b 的 status 水位线判据
+# 不该被这一段的行碰着。
+#
+# 为什么下面用 check_seg 而不是现成的 check：`check` 的 token 判据是**全日志**匹配，
+# 同词两极性在这一段必然撞上 —— 「win license auto」既该在顺带格在场、又该在登记臂与
+# 关窗格缺席。全日志 grep 对这种"这一格不许有"结构上判不了（判了也是假绿）。
+# 切段 = 取 `--- 段名 ---` 与 `[段名 exit=N]` 之间那截（run_wine 的两枚边界自己写的）。
+seg() {
+  awk -v s="--- $1 ---" -v e="[$1 exit=" '
+    started && index($0, e) { exit }
+    started { print }
+    index($0, s) { started = 1 }
+  ' "$LOG"
+}
+check_seg() {
+  local s="$1" pat="$2" want="$3"
+  if seg "$s" | grep -qF -- "$pat"; then
+    [ "$want" = "yes" ] && ok "$s：命中「$pat」" || bad "$s：本不该出现「$pat」"
+  else
+    [ "$want" = "yes" ] && bad "$s：缺「$pat」" || ok "$s：无「$pat」（按预期）"
+  fi
+}
+WATCH_DB="$ROOT/scratch/wine_m8_watch.db"
+WDB_WIN=$(winepath -w "$WATCH_DB" 2>/dev/null)
+rm -f "$WATCH_DB"
+[ -n "$WDB_WIN" ] || bad "winepath 转不出 watch 判据所需的库路径"
+WURL="https://opet.invalid/m.json"
+note "7c/11 license watch 两臂 + 顺带迟到 + 关窗静默（保留地址 = 必败）"
+run_wine "lic-watch" "$EXE" --license-watch --db "$WDB_WIN" --url "$WURL"
+[ $? = 0 ] && ok "license watch：exit 0" || bad "license watch 退出码非 0"
+check_seg "lic-watch" "win license watch=on url=$WURL" yes
+check_seg "lic-watch" "win license watch: 从此" yes
+# 同意门与执行分开 = 这一格的本意：登记那一发**不许**顺手发包。
+check_seg "lic-watch" "win license auto" no
+# 三条闸：缺 --url / 裸旗带值 / --url 挂到别家臂上 —— 全部退 2 且点名。
+run_wine "lic-watch-nourl" "$EXE" --license-watch --db "$WDB_WIN"
+[ $? = 2 ] && ok "license watch 缺 --url：exit 2" || bad "缺地址的登记臂没被拒（退出码 $?）"
+check_seg "lic-watch-nourl" "win license watch 要带 --url" yes
+run_wine "lic-watch-inline" "$EXE" --license-watch=1 --db "$WDB_WIN"
+[ $? = 2 ] && ok "license watch 带值：exit 2（本平台是裸旗）" || bad "--license-watch=1 退出码非 2"
+check_seg "lic-watch-inline" "--license-watch 是裸旗" yes
+run_wine "lic-url-owner" "$EXE" --license-status --db "$WDB_WIN" --url "$WURL"
+[ $? = 2 ] && ok "--url 挂错臂：exit 2" || bad "--url 的归属闸没拦住（退出码 $?）"
+check_seg "lic-url-owner" "--url 只属于 --license-watch" yes
+# status 自此要能说"这扇窗开着"（用户问的第一件事 = 我刚才点的算不算数）。
+run_wine "lic-watch-status" "$EXE" --license-status --db "$WDB_WIN"
+[ $? = 0 ] && ok "license status（开窗后）：exit 0" || bad "开窗后 status 退出码非 0"
+check_seg "lic-watch-status" "win license watch=on" yes
+check_seg "lic-watch-status" "win license auto_attempt=无" yes
+# 开机顺带那一发：到点 = 启动即发（水位线为空 ⇒ sync_due 答"该发了"）。
+# 判据三条同框：出发（线程真起了）／没成（保留地址必败）／退 0（环没被网络拖住）。
+run_wine "lic-auto" "$EXE" --manifest assets/pets/tiger/pet.json --seconds 6 \
+  --db "$WDB_WIN" --allow-unowned-pets --seed 24
+[ $? = 0 ] && ok "顺带那一发：exit 0（网络在环外，宠物不等它）" || bad "顺带轮 GUI 退出码非 0 ⇒ 线程或排期把环拖住了"
+check_seg "lic-auto" "win license auto: 出发" yes
+check_seg "lic-auto" "win license auto: 这一发没成" yes
+# 失败**不推**水位线（否则一次断网把顺带压成 48 h）：下一格只活在 300 s 退避里，库上无痕。
+run_wine "lic-auto-status" "$EXE" --license-status --db "$WDB_WIN"
+check_seg "lic-auto-status" "win license auto_last=无" yes
+# 账面证人（比日志硬一档）：出网之前写的那一行在 ⇒ 这一格真走到过发包，不是提前悄悄返回。
+check_seg "lic-auto-status" "win license auto_attempt=ts=" yes
+# 关窗臂 + 幂等（第二次删不到东西也要退 0 并说清"本来就没登记过"）。
+run_wine "lic-unwatch" "$EXE" --license-unwatch --db "$WDB_WIN"
+[ $? = 0 ] && ok "license unwatch：exit 0" || bad "license unwatch 退出码非 0"
+check_seg "lic-unwatch" "win license watch=off" yes
+run_wine "lic-unwatch-again" "$EXE" --license-unwatch --db "$WDB_WIN"
+[ $? = 0 ] && ok "license unwatch（再跑）：exit 0" || bad "幂等那一路退非 0（退出码 $?）"
+check_seg "lic-unwatch-again" "本来就没登记过" yes
+# https 尺在**开闸处**报，不拖到发包时（此刻库已被上面两条 unwatch 清空 ⇒ 拒完之后 status
+# 仍该读 off）。这两半钉的是同一件事：非 https 地址既退 2，也**一个键都不落** —— 落了就等于
+# 下次开机去发 http，而「只走 https」那句承诺住在 `petstore::entitlements::watch_open` 里。
+run_wine "lic-watch-http" "$EXE" --license-watch --db "$WDB_WIN" --url "http://insecure.invalid/m.json"
+[ $? = 2 ] && ok "http 地址：exit 2（尺在开闸处，不等发包）" || bad "非 https 地址没被拒（退出码 $?）"
+check_seg "lic-watch-http" "清单地址不合形制" yes
+check_seg "lic-watch-http" "win license watch=on" no
+run_wine "lic-http-status" "$EXE" --license-status --db "$WDB_WIN"
+[ $? = 0 ] && ok "license status（被拒之后）：exit 0" || bad "被拒之后的 status 退出码非 0"
+check_seg "lic-http-status" "win license watch=off" yes
+# 关窗之后 = 默认形状：一整轮 GUI 里 `win license auto` 一个字都不许出现（缺 check 的
+# 全日志匹配会被上面那格污染 ⇒ 这里必须切段）。
+run_wine "lic-closed" "$EXE" --manifest assets/pets/tiger/pet.json --seconds 6 \
+  --db "$WDB_WIN" --allow-unowned-pets --seed 24
+[ $? = 0 ] && ok "关窗后一轮：exit 0" || bad "关窗后 GUI 退出码非 0"
+check_seg "lic-closed" "win license auto" no
+check_seg "lic-closed" "win license" no
+
 # ── 8/11 --db 相对路径：落笔前拒绝（源级门禁之外的运行时面）───────────────
 note "8/11 --db 相对路径（期望 exit 2 且点名绝对路径）"
 run_wine "db-relative" "$EXE" --manifest assets/pets/tiger/pet.json --seconds 2 --db scratch/relative.db

@@ -52,13 +52,20 @@ M3 可用（headless，完整参数：`opet gacha-sim --usage`）：
       绑定 itch 身份（权益清单的对表键）。邮箱只现算哈希即丢弃，明文不落盘（㊾）
   opet license sync --db FILE [--file MANIFEST | --url URL] [--dry-run] [--force]
       吃签名权益清单：购买 ⇒ opet_full active，退款 ⇒ 撤销（「立刻撤」的知悉渠道）
-      --url 是全家唯一联网点（https-only）；--force 越过旧清单重放闸（点名用，别当日常）
+      --url 是本机 CLI 唯一的联网点（https-only；Windows 装机面的自动拉取走 GUI 那扇系统窗）
+      --force 越过旧清单重放闸（点名用，别当日常）
+      成功（非 --dry-run）且来源是 --url ⇒ 顺手把这个地址登记为本机的清单来源
+  opet license unwatch --db FILE
+      取消那份登记（此后 bare sync 回到「必须重新给地址」，启动顺带/自动拉取都没得跑）
+      只删登记：水位线与权益账一字不动，退款链照旧认清单里的时序
 
 M4 可用（完整参数：`opet overlay --help`）：
   opet overlay --probe
       只读打印 Wayland registry 与显示器几何，不映射任何 surface
   opet overlay --manifest FILE [--seconds N] [--monitor NAME] [--panel-top N] [--lang CODE] [--motion TIER]
       前台起宠物 overlay。默认 3 秒自动退出 ⇒ live 桌面上安全。
+      ㊿ 启动顺带：带 --db 且本机登记过清单地址、且距上次自动拉取已过 24 h ⇒ 起窗口前先跑一发
+      sync（默认仍零外联；登记 = opet license sync --url 成功那一次，关它 = opet license unwatch）
       --panel-top = 顶部栏高度（逻辑像素）：layer-shell 的 margin 从可用区量起，
       不给这个值整只宠物会被下推一个栏高、脚掉到屏幕外
       --lang = zh/en/ja/ko；不写这个开关时依次看 ~/.config/opet/config.toml 的 [ui] lang、
@@ -262,6 +269,17 @@ fn bench(o: &Opts) -> Result<(), String> {
 /// 前台命令本身就是一个独立进程，systemd 服务则直接起那个二进制）。
 fn overlay(args: &[String]) -> ExitCode {
     use overlay_wayland::cli::{Outcome, USAGE};
+    // ㊿ 启动顺带（Linux 侧的自动那一格）：**只有 `--db` 在场、且这一条是要真起窗口的那一路**
+    // 才可能出网，且要过 24 h 那把尺（判定与播报都在 `gacha_cmd::startup_license_tick` 里）。
+    // 诊断档（`--probe` / `--audio-ping` / `--test-rect`）与 `--help` 一律跳过：那些路本来
+    // 就不碰存档，让它们去联网 = "只读探测"那句承诺变谎。解析失败也跳过（错误归 dispatch 报）。
+    if !args.iter().any(|a| a == "--help" || a == "-h") {
+        if let Ok(p) = overlay_wayland::cli::parse(args) {
+            if !p.probe && !p.audio_ping && !p.test_rect {
+                gacha_cmd::startup_license_tick(p.db.as_deref());
+            }
+        }
+    }
     match overlay_wayland::cli::dispatch(args) {
         Ok(Outcome::Help(usage)) => {
             print!("{usage}");

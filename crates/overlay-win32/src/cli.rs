@@ -144,8 +144,11 @@ OPTIONS:
                        built or nothing was handed off, 2 = bad arguments.
   --license-status      one-shot (batch 49): print this db's ownership facts and
                        exit — edition mark / opet_full entitlement / linked itch
-                       identity / last manifest watermark. Writes nothing.
-                       Needs --db; refuses --seed.
+                       identity / last manifest watermark / whether the auto door is
+                       open (watch=) / when it last succeeded (auto_last=) / when it
+                       last tried (auto_attempt=, written before the bytes are asked
+                       for, so a machine that never reached the internet still says
+                       so). Writes nothing. Needs --db; refuses --seed.
   --license-link        one-shot: bind the itch identity that entitlement manifests
                        are matched against. Takes --itch NAME and/or --email ADDR
                        (email is hashed on the spot; the clear text is never
@@ -154,9 +157,26 @@ OPTIONS:
   --license-sync        one-shot: consume a signed entitlement manifest at
                        --license-file F (sidecar F.minisign must exist). Purchase
                        grants opet_full; refund revokes it ('revoke on knowledge').
-                       This binary ships ZERO network code — fetching over HTTP is
-                       `opet license sync --url`, that arm lives in opet-cli only.
-                       Needs --db; refuses --seed.
+                       The MANUAL arm takes a file only — the network is used by the
+                       automatic arm (below) and never by this one, so a typed
+                       command line is always offline and predictable.
+                       Needs --db; refuses --seed, refuses --url.
+  --license-watch       one-shot (batch 50): OPEN the automatic arm. Takes --url URL
+                       and writes one row ('where should this machine look for its
+                       manifest') into the ledger's license_state table. That is all
+                       it does: this command itself makes no request — consent and
+                       fetching are separate steps, so flipping the switch cannot
+                       surprise you with a packet you did not ask for. From the next
+                       launch on, the GUI pulls once at startup and then at most
+                       every 24 h. Needs --db; refuses --seed.
+  --license-unwatch     one-shot: CLOSE it again (deletes that one row). Watermark,
+                       entitlements and identity stay untouched — a refund is still
+                       honoured by whatever manifest arrives next. Idempotent: no
+                       row, no write, exit 0. Needs --db; refuses --seed, --url.
+  --url URL             the manifest address --license-watch registers. https only,
+                       non-empty host, no whitespace (the same ruler as the CLI side
+                       and the fetch door, one copy in petstore). Belongs to
+                       --license-watch alone; --license-sync eats a file.
   --itch NAME           itch username for --license-link (stored lowercased).
   --email ADDR          itch email for --license-link (only its hash hits the db).
   --license-file F      entitlement manifest JSON for --license-sync.
@@ -208,6 +228,12 @@ pub const ACCEPTED: &[&str] = &[
     "--email",
     "--license-file",
     "--license-trust-key",
+    // ㊿ 自动那一格的开关（两条形档 + 一枚取词旗）。**旗进了这张表就意味着解析器真认**，
+    // 而"认了之后干什么"由 `license_arm` 判：开窗只落一行登记，本条命令自己仍不联网。
+    // 拉取发生在 GUI 的启动顺带那一格（`app.rs`），走的门在 `net.rs`。
+    "--license-watch",
+    "--license-unwatch",
+    "--url",
 ];
 
 /// 本片**明确拒绝**的开关与各自的理由。
@@ -280,17 +306,23 @@ pub struct Args {
     /// 到底跑哪条路"的分岔旗，而分岔在 [`dispatch`] 里就发生了（留进 `Options` 只会多一个
     /// 没人读的字段 = `--cell` 那一族假开关的形状）。
     audio_ping: bool,
-    /// ㊾ 三条 one-shot 权益档旗。与 `probe`/`audio_ping` 同一个理由：**不进** `Options`
-    /// —— 它们不是一次真运行的输入，`dispatch` 里就分掉的路。
+    /// ㊾ 三条 + ㊿ 两条 = **五条** one-shot 权益档旗。与 `probe`/`audio_ping` 同一个理由：
+    /// **不进** `Options` —— 它们不是一次真运行的输入，`dispatch` 里就分掉的路。
     license_status: bool,
     license_link: bool,
     license_sync: bool,
+    /// ㊿ 开窗 / 关窗两条（`--license-watch` / `--license-unwatch`）。同上：**不进** `Options`。
+    license_watch: bool,
+    license_unwatch: bool,
     /// `--itch` / `--email` / `--license-file` / `--license-trust-key` 的原始值，
     /// 语义全在 `petstore::entitlements`（这里只搬运，同 `--lang` 的纪律）。
     itch: Option<String>,
     email: Option<String>,
     license_file: Option<String>,
     license_trust_key: Option<String>,
+    /// ㊿ `--url` 的原始值：登记进 `license_state` 的那一行，形制尺在 `petstore::entitlements`
+    /// （`url_scheme_ok`）—— 这里不抄第二条 https 判据。
+    url: Option<String>,
     manifest: Option<PathBuf>,
     test_rect: bool,
     db: Option<String>,
@@ -520,10 +552,31 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
                 }
                 a.license_sync = true;
             }
+            // ㊿ 开窗 / 关窗：同三条的裸旗形制（`=值` 一律拒，「静默换档」那条纪律）。
+            // 地址是 `--url` 的事，不在裸旗上挂值 —— 挂上去就有了"旗带值"与"旗 + 值"两种写法。
+            "--license-watch" => {
+                if inline.is_some() {
+                    return Err(
+                        "--license-watch 是裸旗，不接受值；地址走 --url（登记哪一处是它唯一要说的事）"
+                            .into(),
+                    );
+                }
+                a.license_watch = true;
+            }
+            "--license-unwatch" => {
+                if inline.is_some() {
+                    return Err(
+                        "--license-unwatch 是裸旗，不接受值；关窗不需要知道开的是哪一处".into(),
+                    );
+                }
+                a.license_unwatch = true;
+            }
             "--itch" => a.itch = Some(next_val(&mut i)?),
             "--email" => a.email = Some(next_val(&mut i)?),
             "--license-file" => a.license_file = Some(next_val(&mut i)?),
             "--license-trust-key" => a.license_trust_key = Some(next_val(&mut i)?),
+            // ㊿ 取值旗（`--url` = 要登记的清单地址）；形制判定不在这里，见 `Args::url` 的注释。
+            "--url" => a.url = Some(next_val(&mut i)?),
             other => return Err(refusal_message(other)),
         }
         i += 1;
@@ -579,7 +632,12 @@ pub fn dispatch(args: &[String]) -> Result<Outcome, String> {
         )?;
         return audio_ping(&parsed);
     }
-    if parsed.license_status || parsed.license_link || parsed.license_sync {
+    if parsed.license_status
+        || parsed.license_link
+        || parsed.license_sync
+        || parsed.license_watch
+        || parsed.license_unwatch
+    {
         return license_arm(&parsed);
     }
     crate::app::run(parsed.options()?).map(|()| Outcome::Ran)
@@ -630,13 +688,17 @@ fn audio_ping(parsed: &Args) -> Result<Outcome, String> {
     Ok(Outcome::Probed(report.played > 0))
 }
 
-/// ㊾ 权益刷新链的装机面：三条 one-shot 走同一只口，全部读的是
-/// [`petstore::entitlements`] 的既有判定 —— 这里**只搬运不判定**（一份规则一张嘴）。
+/// ㊿ 权益刷新链的装机面：五条 one-shot 走同一只口，判定全在
+/// [`petstore::entitlements`] —— 这里**只搬运不判定**（一份规则一张嘴）。
 ///
 /// 与 `opet license` 那族的三条纪律差异，各有一条存在的理由：
-/// ① **零 HTTP**。这个二进制不引 ureq/rustls（`the_http_stack_lives_only_in_opet_cli`
-///    钉着），联网取清单是 CLI 家 `--url` 那半只臂的事；装机面吃文件形制
-///    `--license-file F`（附署 `F.minisign` 必在场 = 产线第二件产物）。
+/// ① **手动档零网络**。`--license-sync` 只吃文件形制 `--license-file F`（附署 `F.minisign`
+///    必在场 = 产线第二件产物）：一条敲下去的命令必须可预测，不该因为"这台机器现在有没有网"
+///    而换结局。㊿ 起这个二进制**确实有**一扇窗（[`crate::net`]，系统 WinHTTP），但只有一处
+///    调用它 = GUI 的启动顺带那一格，且那格的前提是用户先跑过 `--license-watch`。
+///    同意（登记一行）与执行（发一个包）自此分家，各自都出一行话。
+///    ⚠️ 那句"这个二进制 ships ZERO network code"（㊾ 的原话）本批**作废并就地改写** ——
+///    留着它 = 帮助文本对新形状说谎。
 /// ② 没有 `--dry-run` / `--force`：装机面的 sync 就两种结局（吃一份更新的清单、或被重放闸
 ///    当场退回），预览与越闸是排障工具的动作，属于 CLI 家。假开关比没开关坏（同
 ///    `license_store` 拒 `--seed` 的理由）。
@@ -650,6 +712,9 @@ fn license_arm(parsed: &Args) -> Result<Outcome, String> {
         (parsed.license_status, "status"),
         (parsed.license_link, "link"),
         (parsed.license_sync, "sync"),
+        // ㊿ 那扇窗的开与关（键在场 = 开；两条都是纯落账，开窗那一刻不联网）。
+        (parsed.license_watch, "watch"),
+        (parsed.license_unwatch, "unwatch"),
     ];
     let picked: Vec<&str> = modes
         .iter()
@@ -658,7 +723,7 @@ fn license_arm(parsed: &Args) -> Result<Outcome, String> {
         .collect();
     let cmd = match picked.as_slice() {
         [one] => *one,
-        [] => return Err("license_arm 内部错：三条旗一条都没亮（dispatch 的分岔写坏了）".into()),
+        [] => return Err("license_arm 内部错：五条旗一条都没亮（dispatch 的分岔写坏了）".into()),
         many => {
             return Err(format!(
                 "license 一次只走一条路，不能同时亮 {}（各给一个档 = 做哪个？）",
@@ -689,6 +754,13 @@ fn license_arm(parsed: &Args) -> Result<Outcome, String> {
         return Err(
             "--license-file/--license-trust-key 只属于 --license-sync（清单与信任根都在那一条路上）"
                 .into(),
+        );
+    }
+    // ㊿ `--url` 只属于 watch：sync 那一路吃的是文件，登记那一路吃的才是地址。给 sync 带
+    // 地址 = 用户以为这次走了网络，而这条臂根本不看它（同上面两条一个极性）。
+    if cmd != "watch" && parsed.url.is_some() {
+        return Err(
+            "--url 只属于 --license-watch（登记的地址在那一条路上；自动拉取读那一行）".into(),
         );
     }
 
@@ -730,6 +802,29 @@ fn license_arm(parsed: &Args) -> Result<Outcome, String> {
                     _ => "无".into(),
                 }
             );
+            // ㊿ 那扇窗开没开（与 CLI 家 `license status` 的 `license watch=` 同一格语义；
+            // 前缀分家照 ③ 的口径）。自动那一格的"上次成功"也在这里读得出来。
+            let watch = petstore::entitlements::watch_read(conn)?;
+            println!(
+                "win license watch={}",
+                match watch {
+                    Some(u) => format!("on url={u}"),
+                    None => "off".into(),
+                }
+            );
+            let auto = petstore::entitlements::auto_sync_last(conn)?;
+            println!(
+                "win license auto_last={}",
+                auto.map(|ts| ts.to_string()).unwrap_or_else(|| "无".into())
+            );
+            // 试过但没有成功过 = 这两行分开的意义（只印成功那格，用户分不清"没到点"与"没通网"）。
+            let tried = petstore::entitlements::auto_sync_attempt(conn)?;
+            println!(
+                "win license auto_attempt={}",
+                tried
+                    .map(|ts| format!("ts={ts}"))
+                    .unwrap_or_else(|| "无".into())
+            );
         }
         "link" => {
             let lines = petstore::entitlements::link(
@@ -743,8 +838,8 @@ fn license_arm(parsed: &Args) -> Result<Outcome, String> {
         }
         "sync" => {
             let file = parsed.license_file.clone().ok_or_else(|| {
-                "win license sync 要带 --license-file F（装机面只有文件形制；\
-                 联网那半只臂在 `opet license sync --url`，这个二进制零 HTTP）"
+                "win license sync 要带 --license-file F（手动那一路只有文件形制；\
+                 自动那一格吃的是 --license-watch 登记的 https 地址，两条形制各有各的用处）"
                     .to_string()
             })?;
             let path = std::path::Path::new(&file);
@@ -757,66 +852,113 @@ fn license_arm(parsed: &Args) -> Result<Outcome, String> {
                     side.display()
                 )
             })?;
-            let manifest = petstore::entitlements::parse(&data)?;
-            // 信任根 = keys.rs 表；--license-trust-key 只**追加**，替不掉表（同 CLI 家）。
-            let mut keys: Vec<petstore::keys::Key> = petstore::keys::OFFICIAL_KEYS.to_vec();
-            if let Some(p) = &parsed.license_trust_key {
-                let text = std::fs::read_to_string(p)
-                    .map_err(|e| format!("读补充信任根 {p} 失败: {e}"))?;
-                let (keyid, b64) = petstore::pack_sig::pub_key_from_text(&text)?;
-                keys.push(petstore::keys::Key {
-                    keyid,
-                    public_key_b64: Box::leak(b64.into_boxed_str()),
-                });
-                println!(
-                    "win license sync warning=在用补充信任根 --license-trust-key（keyid={keyid:016X}）⇒ 产线路径别带这枚旗"
-                );
-            }
-            match petstore::pack_sig::verify_bytes(&data, &sidecar, &keys) {
-                petstore::pack_sig::Verdict::Ok { keyid, prehashed } => {
-                    println!(
-                        "win license sig=ok keyid={keyid:016X} {}",
-                        if prehashed { "prehashed" } else { "legacy" }
-                    );
-                }
-                v => {
-                    return Err(format!(
-                        "清单验签没过（{}）: {} ⇒ 一个字节都没写",
-                        v.gate_name(),
-                        match &v {
-                            petstore::pack_sig::Verdict::Bad(s)
-                            | petstore::pack_sig::Verdict::Malformed(s) => s.clone(),
-                            petstore::pack_sig::Verdict::UnknownKey { keyid } =>
-                                format!("keyid={keyid:016X} 不在信任根表里"),
-                            other => format!("{other:?}"),
-                        }
-                    ));
-                }
-            }
-            let id = petstore::entitlements::read_identity(conn)?;
-            let report = petstore::entitlements::apply(
+            license_ingest(
                 conn,
-                &manifest,
-                &id,
-                petstore::clock::now_secs(),
-                false,
-                false,
+                &data,
+                &sidecar,
+                parsed.license_trust_key.as_deref(),
+                "sync",
             )?;
-            for r in &report.reasons {
-                println!("win license sync: {r}");
-            }
+        }
+        "watch" => {
+            let url = parsed.url.clone().ok_or_else(|| {
+                "win license watch 要带 --url URL：那一行就是「本机该去哪拿清单」，\
+                 没有地址的窗无从开起（https-only，主机名要非空）"
+                    .to_string()
+            })?;
+            // 尺与 CLI 家、与 `net.rs` 那扇窗同一把（`petstore` 里那一份，不在这抄第二条）。
+            petstore::entitlements::watch_open(conn, &url)?;
+            println!("win license watch=on url={url}");
             println!(
-                "win license sync granted={} revoked={} untouched={} stale={} sha={}",
-                report.granted,
-                report.revoked,
-                report.untouched,
-                report.stale_rejected as u8,
-                &report.manifest_sha256[..16]
+                "win license watch: 从此这台机器的 GUI 会在启动时顺带拉一次（距上次成功过 24 h 才动）；\
+                 关它 = 同一枚 exe 跑 --license-unwatch --db FILE"
+            );
+        }
+        "unwatch" => {
+            let had = petstore::entitlements::watch_close(conn)?;
+            println!(
+                "win license watch=off（{}）",
+                if had {
+                    "已删登记的清单地址；水位线与权益账照旧"
+                } else {
+                    "本来就没登记过 ⇒ 幂等，没写任何一行"
+                }
             );
         }
         other => return Err(format!("未知的 license 档: {other}")),
     }
     Ok(Outcome::Ran)
+}
+
+/// 清单链的**装机面那一条腿**：parse（三道闸）→ 验签 → apply → 播报。落账唯一的嘴在这
+/// 一个函数里（两个调用方 = `--license-sync` 的手动档与 `app.rs` 的启动顺带档）。
+///
+/// `tag` 只影响播报前缀（`sync` / `auto`），**不影响任何判定**：手动与自动吃的是同一把尺，
+/// 分成两份判据就是两个真相。`trust_key` 只有手动档给得出（自动档没有命令行在场），
+/// 传 `None` 时信任根 = keys.rs 那张编译期表，一条都不多。
+pub fn license_ingest(
+    conn: &petstore::Connection,
+    data: &[u8],
+    sidecar: &str,
+    trust_key: Option<&str>,
+    tag: &str,
+) -> Result<petstore::entitlements::Report, String> {
+    let manifest = petstore::entitlements::parse(data)?;
+    // 信任根 = keys.rs 表；--license-trust-key 只**追加**，替不掉表（同 CLI 家）。
+    let mut keys: Vec<petstore::keys::Key> = petstore::keys::OFFICIAL_KEYS.to_vec();
+    if let Some(p) = trust_key {
+        let text = std::fs::read_to_string(p).map_err(|e| format!("读补充信任根 {p} 失败: {e}"))?;
+        let (keyid, b64) = petstore::pack_sig::pub_key_from_text(&text)?;
+        keys.push(petstore::keys::Key {
+            keyid,
+            public_key_b64: Box::leak(b64.into_boxed_str()),
+        });
+        println!(
+            "win license {tag} warning=在用补充信任根 --license-trust-key（keyid={keyid:016X}）⇒ 产线路径别带这枚旗"
+        );
+    }
+    match petstore::pack_sig::verify_bytes(data, sidecar, &keys) {
+        petstore::pack_sig::Verdict::Ok { keyid, prehashed } => {
+            println!(
+                "win license sig=ok keyid={keyid:016X} {}",
+                if prehashed { "prehashed" } else { "legacy" }
+            );
+        }
+        v => {
+            return Err(format!(
+                "清单验签没过（{}）: {} ⇒ 一个字节都没写",
+                v.gate_name(),
+                match &v {
+                    petstore::pack_sig::Verdict::Bad(s)
+                    | petstore::pack_sig::Verdict::Malformed(s) => s.clone(),
+                    petstore::pack_sig::Verdict::UnknownKey { keyid } =>
+                        format!("keyid={keyid:016X} 不在信任根表里"),
+                    other => format!("{other:?}"),
+                }
+            ));
+        }
+    }
+    let id = petstore::entitlements::read_identity(conn)?;
+    let report = petstore::entitlements::apply(
+        conn,
+        &manifest,
+        &id,
+        petstore::clock::now_secs(),
+        false,
+        false,
+    )?;
+    for r in &report.reasons {
+        println!("win license {tag}: {r}");
+    }
+    println!(
+        "win license {tag} granted={} revoked={} untouched={} stale={} sha={}",
+        report.granted,
+        report.revoked,
+        report.untouched,
+        report.stale_rejected as u8,
+        &report.manifest_sha256[..16]
+    );
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -1779,8 +1921,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 形状针（与 opet-cli 那枚配对）：装机面对落账嘴的调用**恰一处**，且 overlay-win32
-    /// 的其它文件一处都没有 ⇒ 「sync 走哪张嘴」在这一家不可能分叉。
+    /// 形状针（与 opet-cli 那枚配对）：装机面对落账嘴的调用**恰一处**（在本文件），且
+    /// `src/` 下**每一个别的文件**一处都没有 ⇒ 「sync 走哪张嘴」在这一家不可能分叉。
+    /// ㊿ 起第二半是**目录扫描**而不是点名清单：上一版写死三个文件名，本批新落的 `net.rs`
+    /// 正好不在名单上 —— 那意味着"新开一个文件装第二张嘴"能安静通过，而假绿最便宜的成因
+    /// 就是这种"表要人记得改"。目录不需要人记得。
     /// ⚠️ 注释与断言消息都不许写出整个 needle 词（㊽⑤①：本文件自己会被数）。
     #[test]
     fn the_entitlement_apply_has_exactly_one_mouth_in_win32() {
@@ -1789,14 +1934,122 @@ mod tests {
         assert_eq!(
             own.matches(needle).count(),
             1,
-            "装机面的落账嘴分家 = 一份清单可能走两张表（本文件只许 license_arm 一处调用）"
+            "装机面的落账嘴分家 = 一份清单可能走两张表（本文件只许 license_ingest 一处调用）"
         );
-        for (name, src) in [
-            ("app.rs", include_str!("app.rs")),
-            ("dress.rs", include_str!("dress.rs")),
-            ("main.rs", include_str!("main.rs")),
-        ] {
-            assert_eq!(src.matches(needle).count(), 0, "{name} 不许另开一张嘴");
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut seen: Vec<String> = Vec::new();
+        for entry in std::fs::read_dir(&src).expect("src 目录必在") {
+            let path = entry.expect("目录项读得出").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            if name == "cli.rs" {
+                continue;
+            }
+            seen.push(name);
+            let text = std::fs::read_to_string(&path).expect("文件读得出");
+            assert_eq!(
+                text.matches(needle).count(),
+                0,
+                "{} 不许另开一张嘴",
+                path.display()
+            );
         }
+        // 扫描真的扫到了东西（`src/` 改名或空目录 = 这条针在数空气）。
+        assert!(
+            seen.len() >= 8,
+            "src 里只数到 {} 个文件 ⇒ 目录形状变了，这条针正在扫空集: {seen:?}",
+            seen.len()
+        );
+    }
+
+    /// 把 `src/*.rs` 摊成 (文件名, 原文)，给下面几条"整目录"形状针用。
+    /// 为什么不是 `include_str!` 名单：那要有人记得改名单，而"没人记得"正是假绿的形状。
+    fn crate_sources() -> Vec<(String, String)> {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(&src).expect("src 目录必在") {
+            let path = entry.expect("目录项读得出").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            out.push((
+                path.file_name().unwrap().to_string_lossy().to_string(),
+                std::fs::read_to_string(&path).expect("文件读得出"),
+            ));
+        }
+        assert!(
+            out.len() >= 9,
+            "src 里只数到 {} 个文件 ⇒ 这条针正在扫空集",
+            out.len()
+        );
+        out
+    }
+
+    /// 形状针（㊿）：**系统那一扇窗只有一个门框**。needle 拆写防自数，而散文里一律写
+    /// 「WinHTTP」全大写（写成带左括号的那个调用名，本文件自己会被数进去 = ㊽⑤① 同族）。
+    ///
+    /// 判的是方向而不是数量：以后谁想在 `app.rs` 里顺手 `open` 一次会话、或在 `tray.rs`
+    /// 里"就取一下版本号"，都会先在这里红 —— 而那句"装机面唯一的外联出口在 net.rs"
+    /// 才是这句话的真值所在。
+    #[test]
+    fn the_system_http_door_lives_in_net_only() {
+        let needle = concat!("WinHttp", "Open(");
+        let mut doors = 0;
+        for (name, text) in crate_sources() {
+            let hits = text.matches(needle).count();
+            if name == "net.rs" {
+                assert_eq!(hits, 1, "net.rs 里这扇窗的门框应为恰一处，实读 {hits}");
+                doors += hits;
+            } else {
+                assert_eq!(hits, 0, "{name} 不许另开一扇系统网窗");
+            }
+        }
+        assert_eq!(doors, 1);
+    }
+
+    /// 形状针（㊿）：**本 crate 第一枚生产线程**只许活在顺带那一格里。
+    /// 线程是这笔账上最贵的形状（60 Hz 环 + `&mut Client` 的线性借用 + 第二条库连接），
+    /// 谁在别处再开一枚，就得先回答"环上哪一格等得起它"。
+    /// 同文件另钉一条：**出网口的调用者恰一处**（`license_auto_run`）⇒ 别处想发包，
+    /// 只能把 URL 交给那一格，不能自己伸手。
+    #[test]
+    fn the_first_production_thread_lives_in_the_license_tick() {
+        let spawn = concat!("thread::", "spawn(");
+        let fetch = concat!("net::", "fetch_pair(");
+        let mut spawn_total = 0;
+        for (name, text) in crate_sources() {
+            let s = text.matches(spawn).count();
+            spawn_total += s;
+            if name == "app.rs" {
+                assert_eq!(
+                    s, 1,
+                    "app.rs 里那唯一一枚线程应在 license_tick 内，实读 {s}"
+                );
+                assert_eq!(
+                    text.matches(fetch).count(),
+                    1,
+                    "出网口在装机面只许 license_auto_run 一处调用（判红方向 = 有人在环上同步发包）"
+                );
+            } else {
+                assert_eq!(s, 0, "{name} 不许再开一枚线程");
+                assert_eq!(text.matches(fetch).count(), 0, "{name} 不许伸手碰那扇窗");
+            }
+        }
+        assert_eq!(spawn_total, 1, "全 crate 的生产线程总数");
+    }
+
+    /// 形状针（㊿）：顺带那一口**每轮只敲一次**（`round` 尾部）。needle 取 `self.` 那一形，
+    /// 因为函数定义本身也叫这个名字 —— 数定义会把"改个名字"误判成"多了一口"。
+    #[test]
+    fn the_license_tick_is_called_from_exactly_one_place() {
+        let needle = concat!("self.", "license_tick(");
+        let app = include_str!("app.rs");
+        assert_eq!(
+            app.matches(needle).count(),
+            1,
+            "顺带在环上有第二个调用点 = 一轮可能发两发（`license_rx` 那把闸就不再是唯一的了）"
+        );
     }
 }

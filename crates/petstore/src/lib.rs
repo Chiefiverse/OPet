@@ -42,6 +42,12 @@ pub use ledger::{PullReport, derive_state};
 pub use licenses::{LicenseService, LicenseState, NoopLicenseService};
 pub use paths::DbPath;
 
+/// ㊿ `Connection` 的**唯一再出口**：`overlay-win32` 的 `license_ingest` 要在签名里点名这个
+/// 类型，而那一 crate 直接依赖 `rusqlite` 会破掉分层（rusqlite 只进 petstore = IO 外门，
+/// 根 `Cargo.toml` 与 D8/D13 那条）。再出口只给**名字**，不给第二条开库的路：
+/// 连接仍只能从 [`Store`] 的 `conn()` 来。
+pub use rusqlite::Connection;
+
 /// 默认账号 / 默认 banner（v1 单档案，§10.2 的 `--account local`）。
 pub const DEFAULT_PROFILE: &str = "local";
 pub const DEFAULT_BANNER: &str = "cat_series";

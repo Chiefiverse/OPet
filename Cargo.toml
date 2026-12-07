@@ -109,6 +109,18 @@ windows-sys = { version = "=0.61.2", features = [
     "Win32_System_LibraryLoader",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_Security",
+    # ㊿ **第十枚** = 装机面那扇网窗（`crates/overlay-win32/src/net.rs` 的 WinHTTP 八调用）。
+    # 选它而不是把 `opet-cli` 的 ureq 链搬过来，两条都是量出来的结构事实：
+    # ① `opet-cli` 在 `x86_64-pc-windows-gnu` 上编不过（交叉逐 crate 名单里本来就没它）；
+    # ② Windows 交付面只有 GUI 那一枚 exe（NSIS 与 zip 各只带它）⇒ `--url` 那条臂在装机面不存在。
+    # 导入表增量 = **恰 `winhttp.dll` 一名**（实测出处 = `scratch/probe-winhttp/` 的 W1，
+    # 该 crate 的 `Networking/WinHttp/mod.rs` 里 56 处 link 全指向 winhttp.dll、零别家；
+    # 白名单旁边那段是判据，`scripts/build_windows.sh` 第 5 步跑真成品）。
+    # ⚠️ 同一次探针的 W1 还否证了"恰 +1 名"那句预期：裸 std 桩在交叉链上另外拖进
+    # `ws2_32`/`userenv` 两名（现交付件因 `lto="thin"` + `panic="abort"` 没带上）⇒ **成品读数以
+    # 打包脚本为准**，探针只答"这枚 feature 指向哪座庙"。
+    # 只加 feature ⇒ `Cargo.lock` 一字不动（feature 不入锁），D8 审计面因此只有"多一枚 Win32 API 面"。
+    "Win32_Networking_WinHttp",
 ] }
 
 # 本项目**第五次**真加依赖（D17 实现面批1 ㉙ = .petpack 的 minisign 验签 + 签名 CLI）。

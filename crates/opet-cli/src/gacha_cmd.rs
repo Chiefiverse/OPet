@@ -60,8 +60,10 @@ M3 可用（headless，不碰显示服务器）：
   opet audit export --out FILE [--db PATH] [--banner ID] [--account NAME]
       导出 JSONL 账本
   opet license status --db PATH
-      只读版本事实，四行 k=v：账本里的 edition 标记 / opet_full 权益 / 同目录那枚渠道文件 /
-      落盘判定。**一个字都不写** ⇒ 查版本不会把免费档账本改脏（D17 ㉚）
+      只读版本事实，六行 k=v：账本里的 edition 标记 / opet_full 权益 / 同目录那枚渠道文件 /
+      落盘判定 / 绑定的身份 / 上次清单水位线；㊿ 起再加两行 = 自动那扇窗开没开（watch=）
+      与上次**试着**自动拉取是什么时候（attempt=）。**一个字都不写** ⇒ 查版本不会把免费档
+      账本改脏（D17 ㉚）
   opet license mark-free --db PATH
       把这份账本标成免费版（= 抽卡不落盘）。**幂等**：已有标记 ⇒ 打「照旧」并退 0，绝不改写
       只有向下方向，所以不需要 --allow-default-archive 那类破坏性门禁：
@@ -72,11 +74,16 @@ M3 可用（headless，不碰显示服务器）：
   opet license sync --db PATH [--file MANIFEST | --url URL] [--dry-run] [--force] [--trust-key PUB]
       吃签名权益清单：parse（三道闸）→ 验签（旁挂 `<文件>.minisign`，信任根 = keys.rs 表）→
       apply（重放闸 → 归约 → 落账）。购买 ⇒ opet_full active；退款 ⇒ 撤销（「立刻撤」的知悉渠道）
-      --file 与 --url 二选一（都不给/都给 = 点名拒）。--url 是**全家唯一联网点**：https-only、
-      connect 5 s、总 15 s、单文件 1 MiB 上限，抓 `<url>` 与 `<url>.minisign` 两件
-      --dry-run 只归约打印不写库；--force 越过旧清单重放闸（点名用）；--trust-key 追加一枚
+      清单来源三档 = --file / --url / 都不给（吃上次登记的地址）。各给一份或都不给而本机没登记 = 点名拒
+      --url = 本机 CLI 这一路的联网口（Linux 交付面唯一；Windows 装机面走 GUI 内的系统栈）：
+      https-only、connect 5 s、总 15 s、单文件 1 MiB 上限，抓 `<url>` 与 `<url>.minisign` 两件
+      成功且非 --dry-run ⇒ 顺手登记这个地址（此后 bare sync 免参、`opet overlay` 启动顺带有的可查）
+      --dry-run 只归约打印不写库（**也不登记**）；--force 越过旧清单重放闸（点名用）；--trust-key 追加一枚
       补充信任根（测试/预发用，会打警示行；正式清单须由 keys.rs 登记的官方钥签）
       汇总行 = `license sync granted=N revoked=M untouched=K stale=S sha=HEX`（人读细节各成一行）
+  opet license unwatch --db PATH
+      取消清单地址的登记（= sync 那次顺手登记的反操作）。只删那一行：水位线、权益账、身份绑定照旧
+      没登记过时同样退 0 并播报「本来就没登记过」⇒ 幂等，不是错
 
 写默认存档（$XDG_DATA_HOME/opet/opet.db）需要 --allow-default-archive 或
 OPET_ALLOW_DEFAULT_ARCHIVE=1，否则报 DefaultArchiveNotAllowed ⇒ 随手一条命令写脏真存档。
@@ -161,7 +168,8 @@ struct Flags {
     itch: Option<String>,
     /// ㊾ license link：明文邮箱，只路过命令行到哈希函数，永不落盘。
     email: Option<String>,
-    /// ㊾ license sync：清单 URL（https-only，全家唯一联网口）。
+    /// ㊾ license sync：清单 URL（https-only，本机 CLI 这一路的联网口；Windows 装机面那扇
+    /// 系统窗在 `overlay-win32::net`，两家的信任根分野登记在 DESIGN ㊿）。
     url: Option<String>,
     /// ㊾ license sync：越过旧清单重放闸。
     force: bool,
@@ -864,13 +872,33 @@ fn license(args: &[String]) -> Cmd {
         "mark-free" => license_mark_free(&rest),
         "link" => license_link(&rest),
         "sync" => license_sync(&rest),
+        "unwatch" => license_unwatch(&rest),
         other => Err(fail(&format!(
-            "未知的 license 子命令: {other}（可用：status, mark-free, link, sync）"
+            "未知的 license 子命令: {other}（可用：status, mark-free, link, sync, unwatch）"
         ))),
     }
 }
 
-/// 四条都必带 `--db`，且**不许带会动库的开关**。
+/// ㊿ 关掉自动拉取那扇窗（Linux 侧的开关，与 win32 的 `--license-unwatch` 同一对语义）。
+///
+/// 为什么要有这一条：登记只发生在一次成功的 `--url` 拉取之后，若没有反向动作，用户的同意
+/// 就只能靠手改 SQLite 来撤回 —— 同意门必须能关。删的是 `manifest_url` 一枚键，
+/// **不动**水位线与已落权益账（关窗 ≠ 退款；那是产线那侧的事实）。
+fn license_unwatch(args: &[String]) -> Cmd {
+    let (store, _f) = license_store(args, "unwatch")?;
+    let was_open = petstore::entitlements::watch_close(store.conn()).map_err(lic_fail)?;
+    println!(
+        "license unwatch watch=off（{}）",
+        if was_open {
+            "已删登记的清单地址；水位线与权益账照旧"
+        } else {
+            "本来就没登记过 ⇒ 幂等，没写任何一行"
+        }
+    );
+    Ok(())
+}
+
+/// 五条都必带 `--db`，且**不许带会动库的开关**。
 ///
 /// `--seed` 那一条不是形式主义：`open_store` 里它配 `--allow-reseed` 会删 `gacha_pull`/库存，
 /// 而 `license status` 的全部承诺就是"一个字都不写" ⇒ 承诺写在 USAGE 上，闸门就得立在解析里。
@@ -893,6 +921,13 @@ fn license_store(args: &[String], cmd: &str) -> Result<(Store, Flags), ExitCode>
     if cmd != "sync" && (f.force || f.trust_key.is_some()) {
         return Err(fail(
             "--force/--trust-key 只属于 license sync（重放闸与信任根都在那一条路上）",
+        ));
+    }
+    // ㊿ 清单来源旗的归属：`--url`/`--file` 是 sync 专属。给别的子命令带地址 = 用户以为
+    // 登记上了，其实那条路根本不读它 ⇒ 静默忽略比当场点名坏（与上面那条同族理由）。
+    if cmd != "sync" && (f.url.is_some() || f.file.is_some()) {
+        return Err(fail(
+            "--url/--file 只属于 license sync（清单来源与地址登记都在那一条路上）",
         ));
     }
     open_store(&f).map(|s| (s, f))
@@ -1002,6 +1037,24 @@ fn license_status(args: &[String]) -> Cmd {
             _ => "无".into(),
         }
     );
+    // ㊿ 那扇自动拉取的窗开没开 = 键在场与否（status 依旧只读 ⇒ 只报不写）。
+    // 排在 last_manifest 之后：先看见"上次吃的是哪份清单"，再看见"下次会自动去哪拿"。
+    let watch = petstore::entitlements::watch_read(store.conn()).map_err(lic_fail)?;
+    println!(
+        "license watch={}",
+        match watch {
+            Some(u) => format!("on url={u}"),
+            None => "off".into(),
+        }
+    );
+    // 开过窗之后，"动过没有"与"成功过没有"是两件事（只报不写，与上面同一条 status 纪律）。
+    let tried = petstore::entitlements::auto_sync_attempt(store.conn()).map_err(lic_fail)?;
+    println!(
+        "license attempt={}",
+        tried
+            .map(|ts| format!("ts={ts}"))
+            .unwrap_or_else(|| "无".into())
+    );
     Ok(())
 }
 
@@ -1044,13 +1097,17 @@ fn license_link(args: &[String]) -> Cmd {
 }
 
 /// `--url` 那一只臂的取字节：https-only、connect 5 s、总 15 s、1 MiB 上限（超限即断，
-/// 内存不被一枚远端响应顶穿）。**全家唯一联网点**（硬约束「默认零外联」的在册例外，
-/// 只在这条命令、只在这个函数）。
+/// 内存不被一枚远端响应顶穿）。
+///
+/// **Linux 交付面上的唯一联网口**（硬约束「默认零外联」的在册例外，只在这条命令、只在这个
+/// 函数）。㊿ 起 Windows 装机面另有一扇窗（overlay-win32 的 `net.rs`，走系统栈不是用户态栈），
+/// 理由是交付面结构：本 crate 交叉不到 windows-gnu，`--url` 那一臂在 Windows 上不存在。
+/// 两扇窗各归各家、各自唯一，判据与形制尺同一把（[`petstore::entitlements::url_scheme_ok`]）。
 fn fetch_https(url: &str) -> Result<Vec<u8>, String> {
     const CAP: u64 = 1_048_576;
-    if !url.starts_with("https://") {
+    if !petstore::entitlements::url_scheme_ok(url) {
         return Err(format!(
-            "只吃 https://（清单不值得一枚明文传输的口子）: {url}"
+            "清单地址不合形制：{url:?}（只吃 https://，主机名要非空、不含空白）"
         ));
     }
     // ureq 以 rustls-no-provider 组装（根 Cargo.toml 第六次真加依赖那段）⇒ 环 provider
@@ -1088,10 +1145,64 @@ fn fetch_https(url: &str) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-fn license_sync(args: &[String]) -> Cmd {
-    let (store, f) = license_store(args, "sync")?;
-    let (data, sidecar) = match (&f.file, &f.url) {
-        (Some(p), None) => {
+/// 清单来源的决议结果（㊿）。`Remote` 带 `from_registry` 只为让"吃已登记地址"这一格
+/// 有可测的形状 ⇒ 播报与写登记都据这一位，不在别处重算。
+enum Source<'a> {
+    File(&'a std::path::Path),
+    Remote { url: &'a str, from_registry: bool },
+}
+
+/// **清单来源三档 = 纯函数**：显式 `--url` ／显式 `--file`／都没给 ⇒ 吃已登记的那一行。
+///
+/// 为什么拆（`status_lines` 同族）：这一格的两种错形与那一格"bare sync 读的是登记行"都是
+/// 判据本身，而命令本体的播报在测例里读不回来。决议在函数里，取字节与登记在调用方。
+/// 登记动作只有一个出处：一次走到落账的 `--url` 拉取（见调用方）；没登记过 ⇒ 点名拒，
+/// 并把"怎么才能不重打地址"这句话还给用户（默认不联网，所以那扇窗不会自己出现）。
+fn sync_source<'a>(
+    file: Option<&'a std::path::Path>,
+    url: Option<&'a str>,
+    registered: Option<&'a str>,
+) -> Result<Source<'a>, &'static str> {
+    match (file, url) {
+        (Some(_), Some(_)) => {
+            Err("license sync 的 --file 与 --url 只能给一个（各给一份 = 吃哪份？）")
+        }
+        (Some(p), None) => Ok(Source::File(p)),
+        (None, Some(u)) => Ok(Source::Remote {
+            url: u,
+            from_registry: false,
+        }),
+        (None, None) => match registered {
+            Some(u) => Ok(Source::Remote {
+                url: u,
+                from_registry: true,
+            }),
+            None => Err(
+                "license sync 要 --file MANIFEST 或 --url URL：本机也没登记过地址。\
+                 登记 = 带 --url 成功跑一次之后自动写下，此后 bare sync 与启动顺带都免参",
+            ),
+        },
+    }
+}
+
+/// 清单链的**一条路**（取字节 → parse → 验签 → apply → 远端来源登记），两个调用方共用：
+/// `opet license sync`（tag = `license sync`）与 `opet overlay` 的启动顺带（tag = `license auto`）。
+///
+/// 为什么合而不是各写一遍：落账的嘴必须只有一张（`the_entitlement_apply_has_exactly_one_mouth_in_cli`
+/// 钉这一格），而"顺带"与"手动"的差别只在**谁触发**与**播报前缀**，不在链的形制。
+/// `note_auto` = 这一发是自动跑的 ⇒ 成功时另写"上次成功"的时间戳（24 h 那把尺的宾语）；
+/// 手动 sync 不改它（用户自己跑的每一次都算顺带之前的准备，不该把自动那一格推后）。
+fn sync_run(
+    store: &Store,
+    source: &Source<'_>,
+    dry_run: bool,
+    force: bool,
+    trust_key: Option<&std::path::Path>,
+    tag: &str,
+    note_auto: bool,
+) -> Cmd {
+    let (data, sidecar) = match source {
+        Source::File(p) => {
             let data =
                 std::fs::read(p).map_err(|e| fail(&format!("读清单 {} 失败: {e}", p.display())))?;
             let side = petstore::pack_sig::sidecar_path(p);
@@ -1103,28 +1214,18 @@ fn license_sync(args: &[String]) -> Cmd {
             })?;
             (data, text)
         }
-        (None, Some(u)) => {
-            let data = fetch_https(u).map_err(lic_fail)?;
-            let text = fetch_https(&format!("{u}.minisign")).map_err(lic_fail)?;
+        Source::Remote { url, .. } => {
+            let data = fetch_https(url).map_err(lic_fail)?;
+            let text = fetch_https(&format!("{url}.minisign")).map_err(lic_fail)?;
             let text = String::from_utf8(text)
-                .map_err(|_| fail(&format!("{u}.minisign 不是 UTF-8 文本附署")))?;
+                .map_err(|_| fail(&format!("{url}.minisign 不是 UTF-8 文本附署")))?;
             (data, text)
-        }
-        (None, None) => {
-            return Err(fail(
-                "license sync 要 --file MANIFEST 或 --url URL（二选一，都不给不猜）",
-            ));
-        }
-        (Some(_), Some(_)) => {
-            return Err(fail(
-                "license sync 的 --file 与 --url 只能给一个（各给一份 = 吃哪份？）",
-            ));
         }
     };
     let manifest = petstore::entitlements::parse(&data).map_err(lic_fail)?;
     // 信任根 = keys.rs 表；--trust-key 只**追加**，永远替不掉表（表外钥单独在场仍是 UnknownKey）。
     let mut keys: Vec<petstore::keys::Key> = petstore::keys::OFFICIAL_KEYS.to_vec();
-    if let Some(p) = &f.trust_key {
+    if let Some(p) = trust_key {
         let text = std::fs::read_to_string(p)
             .map_err(|e| fail(&format!("读补充信任根 {} 失败: {e}", p.display())))?;
         let (keyid, b64) = petstore::pack_sig::pub_key_from_text(&text).map_err(lic_fail)?;
@@ -1135,13 +1236,13 @@ fn license_sync(args: &[String]) -> Cmd {
             public_key_b64: Box::leak(b64.into_boxed_str()),
         });
         println!(
-            "license sync warning=在用补充信任根 --trust-key（keyid={keyid:016X}）⇒ 产线路径别带这枚旗"
+            "{tag} warning=在用补充信任根 --trust-key（keyid={keyid:016X}）⇒ 产线路径别带这枚旗"
         );
     }
     match petstore::pack_sig::verify_bytes(&data, &sidecar, &keys) {
         petstore::pack_sig::Verdict::Ok { keyid, prehashed } => {
             println!(
-                "license sync sig=ok keyid={keyid:016X} {}",
+                "{tag} sig=ok keyid={keyid:016X} {}",
                 if prehashed { "prehashed" } else { "legacy" }
             );
         }
@@ -1165,15 +1266,32 @@ fn license_sync(args: &[String]) -> Cmd {
         &manifest,
         &id,
         petstore::clock::now_secs(),
-        f.dry_run,
-        f.force,
+        dry_run,
+        force,
     )
     .map_err(lic_fail)?;
+    // ㊿ 真跑（非 dry-run）且来源是远端 ⇒ 把这次的地址**登记**下来。写的是与 win32
+    // `--license-watch` 同一个键、同一把形制尺（`watch_open` 自己还会再判一遍 https）。
+    // 登记之后：bare `sync` 免参、`opet overlay` 启动顺带有的可查；关掉走 `license unwatch`。
+    // 判据口径 = "验签过且走完 apply 的一次远端拉取"：清单被重放闸判旧（stale）也算地址成立
+    // ——地址是用户亲手指的，新旧由那一把时序尺管，不归登记管。
+    if !dry_run {
+        if let Source::Remote { url, .. } = source {
+            petstore::entitlements::watch_open(store.conn(), url).map_err(lic_fail)?;
+            println!("{tag} watch=on url={url}");
+        }
+    }
+    // ㊿ 24 h 那把尺的"上次成功"：**只有自动那一发写**，且只在链走通之后写（失败不推后下一格
+    // ——否则一次断网就把顺带压成 48 h、72 h）。
+    if note_auto && !dry_run {
+        petstore::entitlements::note_auto_sync(store.conn(), petstore::clock::now_secs())
+            .map_err(lic_fail)?;
+    }
     for r in &report.reasons {
-        println!("license sync: {r}");
+        println!("{tag}: {r}");
     }
     println!(
-        "license sync granted={} revoked={} untouched={} stale={} sha={}",
+        "{tag} granted={} revoked={} untouched={} stale={} sha={}",
         report.granted,
         report.revoked,
         report.untouched,
@@ -1181,6 +1299,83 @@ fn license_sync(args: &[String]) -> Cmd {
         &report.manifest_sha256[..16]
     );
     Ok(())
+}
+
+fn license_sync(args: &[String]) -> Cmd {
+    let (store, f) = license_store(args, "sync")?;
+    let registered = petstore::entitlements::watch_read(store.conn()).map_err(lic_fail)?;
+    let source =
+        sync_source(f.file.as_deref(), f.url.as_deref(), registered.as_deref()).map_err(fail)?;
+    if let Source::Remote {
+        url,
+        from_registry: true,
+    } = &source
+    {
+        println!("license sync: 吃已登记的清单地址 {url}（没登记过 = 首次带 --url 跑一次）");
+    }
+    sync_run(
+        &store,
+        &source,
+        f.dry_run,
+        f.force,
+        f.trust_key.as_deref(),
+        "license sync",
+        false,
+    )
+}
+
+/// ㊿ `opet overlay` 启动顺带那一格：**默认依然零联网**，只有用户拿 `--url` 成功跑过一次
+/// （= 登记表里那行在场）才可能出网，且要过 24 h 那把尺。
+///
+/// 三条纪律：
+/// - 没给 `--db`/`OPET_DB` ⇒ **一字节不写**（默认存档那条路的红线，与 ㉟ 兜底档同极性）；
+/// - 任何失败只播报、不改走向（返回 `()`：这条路的对错不该决定宠物起不起来）；
+/// - 静默跳过没到点的那一次（顺带不该每次开机都念一遍"还没到 24 h"）。
+pub fn startup_license_tick(db: Option<&str>) {
+    use petstore::entitlements as ent;
+    let Some(path) = db else { return };
+    let store = match Store::open(std::path::Path::new(path)) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("license auto: 存档打不开 ⇒ 顺带跳过（不影响启动）: {e}");
+            return;
+        }
+    };
+    let url = match ent::watch_read(store.conn()) {
+        Ok(Some(u)) => u,
+        Ok(None) => return,
+        Err(e) => {
+            eprintln!("license auto: 登记表读不出 ⇒ 顺带跳过: {e}");
+            return;
+        }
+    };
+    let last = match ent::auto_sync_last(store.conn()) {
+        Ok(v) => v,
+        Err(e) => {
+            // 尺本身坏了 = 点名（把它当"从没跑过"会让每次开机都去撞一遍网络）。
+            eprintln!("license auto: {e}");
+            return;
+        }
+    };
+    let now = petstore::clock::now_secs();
+    if !ent::sync_due(last, now) {
+        return;
+    }
+    println!("license auto: 距上次成功已过 24 h ⇒ 吃登记的清单地址（关它：opet license unwatch）");
+    let source = Source::Remote {
+        url: &url,
+        from_registry: true,
+    };
+    // 出网**之前**先落一笔"我试过了"：这台机器到底动没动过，`license status` 要答得出
+    // （一台从没通网的机器与一台还没到点的机器，光看成功那格长得一样）。排期不吃它。
+    if let Err(e) = ent::note_auto_sync_attempt(store.conn(), now) {
+        eprintln!("license auto: 尝试那一格写不进（{e}）⇒ 照发，只是这本账缺这一页");
+    }
+    if sync_run(&store, &source, false, false, None, "license auto", true).is_err() {
+        // 失败原因由 sync_run 那条路自己点名（已经在 stderr 上了）；这里只补一句定性，
+        // 让"顺带没成"读起来是**跳过**而不是"宠物坏了"。
+        eprintln!("license auto: 这一发没成 ⇒ 跳过（不影响启动，下次到点再试）");
+    }
 }
 
 // ---- audit ----
@@ -1815,6 +2010,191 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM entitlements", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 0, "没身份就落账 = 把权益发给猜出来的人");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ㊿ 登记这把锁的两半：**开关只在走到落账的远端拉取上**，bare sync 读的就是这一行。
+    /// 决议本身走纯函数（`status_lines` 同族的理由：命令本体的播报在测例里读不回来），
+    /// 所以这一格**不碰网络**——"够不够格去取"由形制尺与登记行判，取不取得到不是这里的宾语。
+    #[test]
+    fn the_watch_key_is_the_source_bare_sync_reads_and_unwatch_closes_it() {
+        use petstore::entitlements as ent;
+        const REMOTE: &str = "https://opet.invalid/manifest.json";
+        let dir = lic_dir("watch");
+        let db = dir.join("opet.db");
+        let d = db.to_str().unwrap();
+
+        // ---- 纯函数五格（三档来源 + 两种错形） ----
+        let nf: Option<&std::path::Path> = None;
+        let nu: Option<&str> = None;
+        assert!(
+            sync_source(nf, nu, None).is_err(),
+            "本机没登记地址时 bare sync 必须点名（不许猜，也不许静默退 0）"
+        );
+        assert!(
+            sync_source(Some(std::path::Path::new("/a")), REMOTE.into(), None).is_err(),
+            "--file 与 --url 同时在场 = 吃哪份？当场拒"
+        );
+        assert!(
+            matches!(
+                sync_source(nf, REMOTE.into(), None),
+                Ok(Source::Remote {
+                    from_registry: false,
+                    ..
+                })
+            ),
+            "显式 --url 不该被读成登记来的"
+        );
+        assert!(
+            matches!(
+                sync_source(Some(std::path::Path::new("/a")), nu, REMOTE.into()),
+                Ok(Source::File(_))
+            ),
+            "给了 --file 就不该去看登记的那一行"
+        );
+        assert!(
+            matches!(
+                sync_source(nf, nu, REMOTE.into()),
+                Ok(Source::Remote {
+                    from_registry: true,
+                    ..
+                })
+            ),
+            "登记那一行就是 bare sync 的地址来源"
+        );
+
+        // ---- 归属闸：清单来源旗只属于 sync ----
+        // 给别的子命令带地址 = 用户以为登记上了，而那条路根本不读它 ⇒ 静默忽略比当场点名坏。
+        assert!(
+            license(&sv(&["link", "--db", d, "--url", REMOTE])).is_err(),
+            "来源旗进了别的子命令 ⇒ 登记语义分了家"
+        );
+        assert!(
+            license(&sv(&["unwatch", "--db", d, "--file", "/nope/a.json"])).is_err(),
+            "unwatch 不取清单，带来源旗 = 那句话是假的"
+        );
+
+        // 没 watch 过的 unwatch = 幂等，退 0（不是错）。
+        assert_eq!(license(&sv(&["unwatch", "--db", d])), Ok(()));
+
+        // 成功那一次才登记：`--file` 走到落账也不会偷偷开那扇窗（窗只能由地址来源开）。
+        // 先绑身份：不绑的话 apply 走的是"没人可对表"那一格 ⇒ 零写，下面的水位线证人就没了。
+        assert_eq!(
+            license(&sv(&[
+                "link",
+                "--db",
+                d,
+                "--itch",
+                "Tester",
+                "--email",
+                "tester@example.com"
+            ])),
+            Ok(())
+        );
+        assert_eq!(license(&sync_args(d, "manifest_grant.json")), Ok(()));
+        let s = Store::open(&db).unwrap();
+        assert_eq!(
+            ent::watch_read(s.conn()).unwrap(),
+            None,
+            "本地文件来源写进登记表 ⇒ 下次 bare sync 去打一个本机从没验证过的地址"
+        );
+        ent::watch_open(s.conn(), REMOTE).unwrap();
+        drop(s);
+
+        // 关窗 = 那一行没了，水位线照旧在场（证明它只删登记）。
+        assert_eq!(license(&sv(&["unwatch", "--db", d])), Ok(()));
+        let s = Store::open(&db).unwrap();
+        assert_eq!(ent::watch_read(s.conn()).unwrap(), None);
+        assert!(
+            petstore::licenses::license_state_get(s.conn(), ent::LAST_MANIFEST_TS_KEY)
+                .unwrap()
+                .is_some(),
+            "unwatch 只该删登记，不该动水位线"
+        );
+        let n: i64 = s
+            .conn()
+            .query_row("SELECT COUNT(*) FROM entitlements", [], |r| r.get(0))
+            .unwrap();
+        assert!(n > 0, "关那扇窗不该把已经落账的权益一起撤掉");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ㊿ 开机顺带那一格在 Linux 侧是**同步**跑的（`opet overlay` 在 dispatch 之前敲它），
+    /// 所以它拿到的每一条错都必须自己咽下：不 panic、不改走向、账面一字节不动。
+    /// 地址 = RFC 2606 的保留域（`.invalid` 按定义解析不到）⇒ "这一发必败" 是确定读数，
+    /// 不是对这台机器网络的赌注。水位线不推 = 失败不把顺带压成 48 h（下次开机还会试）。
+    #[test]
+    fn the_startup_tick_survives_a_dead_address_and_writes_nothing() {
+        use petstore::entitlements as ent;
+        let dir = lic_dir("tick");
+        let db = dir.join("opet.db");
+        let d = db.to_str().unwrap();
+        // 先绑身份：不绑的话落账走"没人可对表"那一格，"什么都没写"这条证人就成了假绿。
+        assert_eq!(
+            license(&sv(&[
+                "link",
+                "--db",
+                d,
+                "--itch",
+                "Tester",
+                "--email",
+                "tester@example.com"
+            ])),
+            Ok(())
+        );
+        // **没登记过 = 连尝试都不留**（"默认零联网"那条承诺的账面形态；也是 ㊿ 那把尺的缺省态）。
+        startup_license_tick(Some(d));
+        let s = Store::open(&db).unwrap();
+        assert_eq!(
+            ent::auto_sync_attempt(s.conn()).unwrap(),
+            None,
+            "没开窗却留下尝试记录 ⇒ 缺省档在发包"
+        );
+        assert_eq!(ent::watch_read(s.conn()).unwrap(), None);
+        drop(s);
+
+        let s = Store::open(&db).unwrap();
+        ent::watch_open(s.conn(), "https://opet.invalid/m.json").unwrap();
+        assert_eq!(ent::auto_sync_last(s.conn()).unwrap(), None);
+        drop(s);
+
+        // 没给 --db 的那一档：直接返回，一个字节都不碰（默认存档那条红线）。
+        startup_license_tick(None);
+        let s = Store::open(&db).unwrap();
+        assert_eq!(
+            ent::auto_sync_attempt(s.conn()).unwrap(),
+            None,
+            "没给存档就没什么可试的 ⇒ 尝试那一格也不该动"
+        );
+        drop(s);
+        let t0 = petstore::clock::now_secs();
+        startup_license_tick(Some(d));
+
+        let s = Store::open(&db).unwrap();
+        // 这一行是**动态证人**：它证明这一格真的走到过发包那一步（而不是提前悄悄返回）。
+        // 地址按定义解析不到 ⇒ 成功那一格照旧空着，两把尺各说各的话。
+        let tried = ent::auto_sync_attempt(s.conn()).unwrap();
+        assert!(
+            tried.is_some() && tried.unwrap() >= t0,
+            "顺带那一格没留下尝试记录 ⇒ 它到底是没跑还是没成，status 答不出（实读 {tried:?}）"
+        );
+        assert_eq!(
+            ent::auto_sync_last(s.conn()).unwrap(),
+            None,
+            "失败把顺带记成\"跑过了\" ⇒ 一次断网就把下一格推到 24 h 之后"
+        );
+        assert_eq!(
+            ent::watch_read(s.conn()).unwrap().as_deref(),
+            Some("https://opet.invalid/m.json"),
+            "地址解析不到不该顺手把窗关了（用户没要求过这个）"
+        );
+        let n: i64 = s
+            .conn()
+            .query_row("SELECT COUNT(*) FROM entitlements", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0, "没拿到清单就不该有权益落账");
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
     }

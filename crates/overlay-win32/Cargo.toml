@@ -38,7 +38,7 @@ overlay-report = { workspace = true }
 rodio = { workspace = true }
 
 # 只有 `window.rs` / `monitor.rs` / `app.rs`（`#[cfg(windows)]` 那三个）读得到这一栏。
-# 九个特性各自要什么：Foundation = HANDLE/RECT/LRESULT/WINDOWPOS · Graphics_Gdi = BITMAPINFO/
+# 十个特性各自要什么：Foundation = HANDLE/RECT/LRESULT/WINDOWPOS · Graphics_Gdi = BITMAPINFO/
 # CreateDIBSection · WindowsAndMessaging = 窗口类/样式/消息/UpdateLayeredWindow/GetSystemMetrics ·
 # HiDpi = SetProcessDpiAwarenessContext + GetDpiForWindow · Threading = GetProcessTimes ·
 # ProcessStatus = K32GetProcessMemoryInfo（VmHWM/VmRSS 那一格）·
@@ -46,7 +46,10 @@ rodio = { workspace = true }
 # Input_KeyboardAndMouse = SetCapture/ReleaseCapture（拖拽抓鼠，第 8 步加）·
 # Security = **只为 `CreateWaitableTimerExW` 开门**（它的 `lpTimerAttributes` 是
 # `*const SECURITY_ATTRIBUTES` ⇒ 函数整个被 `#[cfg(feature = "Win32_Security")]` 罩着；
-# 我们仍传 null，那个特性买到的是**符号存在**而不是安全语义）。
+# 我们仍传 null，那个特性买到的是**符号存在**而不是安全语义）·
+# Networking_WinHttp = **㊿ 那扇网窗**（`net.rs`：`fetch` 里八枚调用 + `Drop` 一枚
+# `WinHttpCloseHandle` = 成品导入表实测九枚 WinHttp* 符号；唯一导入表增量 =
+# `winhttp.dll` 一名，探针 W1 与该 crate 的 link 行同证，成品读数归打包脚本第 5 步）。
 # ⚠️ 后三个是第 8 步写 `window.rs` 时才加的 ⇒ 根 `Cargo.toml` 那里登记了它们与 DLL 白名单的关系。
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true }

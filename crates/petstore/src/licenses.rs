@@ -616,6 +616,16 @@ pub fn license_state_get(conn: &Connection, key: &str) -> Result<Option<String>,
         .flatten())
 }
 
+/// 删一枚 `license_state` 键（㊿ 起：`--license-unwatch` 关那扇窗用）。
+/// 返回是否真删掉了一行（键本来不在场 = `false`，**不是**错——unwatch 一个没 watch 的档
+/// 是幂等动作，播报形状由调用方决定）。
+pub fn license_state_del(conn: &Connection, key: &str) -> Result<bool, String> {
+    let n = conn
+        .execute("DELETE FROM license_state WHERE key = ?1", params![key])
+        .map_err(|e| e.to_string())?;
+    Ok(n > 0)
+}
+
 /// 把 [`ContentPack`] 写进 `content_packs`（`items` 不落这张表，它属于包的资产清单）。
 pub fn register_pack(conn: &Connection, pack: &ContentPack) -> Result<(), String> {
     pack.validate()?;

@@ -49,6 +49,18 @@ pub const ITCH_EMAIL_INNER_KEY: &str = "itch_email_inner";
 pub const LAST_MANIFEST_TS_KEY: &str = "last_manifest_ts";
 /// 上一次吃过的清单的 sha256（幂等证人 + `license status` 的「上次是哪份」）。
 pub const ENTITLEMENT_CACHE_SIG_KEY: &str = "entitlement_cache_sig";
+/// ㊿ 自动拉取的那扇窗的**宾语**：清单地址。**键在场 = 用户显式开过 watch**（开闸只有一条路：
+/// win32 的 `--license-watch` / CLI 的 `license sync --url` 成功登记）⇒ 缺省态零外网。
+/// 明文存（与「用户名不是 secret」同判词：它是一个公开的静态文件地址，不是凭据）。
+pub const MANIFEST_URL_KEY: &str = "manifest_url";
+/// 上一次**自动**拉取并落账成功的墙钟秒（重启免轰炸的持久事实源；`Instant` 不跨进程）。
+/// ⚠️ 只在成功那一次写：失败不推这格，否则断网一天会把下次重试也押后一天。
+pub const AUTO_SYNC_LAST_TS_KEY: &str = "auto_sync_last_ts";
+/// 上一次**试着**自动拉取的墙钟秒（出网之前写）。它不参与任何判定 —— 排期只吃
+/// [`AUTO_SYNC_LAST_TS_KEY`] —— 它是**给人看的那本账**：用户开了窗之后问"它到底动过没有"，
+/// 光看成功那一格答不了（一台从没通网的机器与一台还没到点的机器长得一样）。
+/// 两家同一把：Linux 的启动顺带与 win32 的开机顺带都在发包前写这一行。
+pub const AUTO_SYNC_ATTEMPT_TS_KEY: &str = "auto_sync_attempt_ts";
 
 /// 权益行的来源前缀：**清单链只碰这个前缀的行**（`starter`/`free`/`gacha` 结构上碰不到）。
 pub const PURCHASE_SOURCE_PREFIX: &str = "purchase:itch";
@@ -167,6 +179,97 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
         .collect()
+}
+
+// ---- 自动节奏（㊿：sync 不再是"用户想起来才跑"） ----
+
+/// 自动拉取的最小间隔（秒）。**两家共用这一把尺**：win32 环内的到期判断与 `opet overlay`
+/// 的启动顺带都从这里取值，不各写一份 86400。
+///
+/// 语义要说准：它是**知悉延迟的上限**，不是"退款后 24 h 才撤"——产线归约仍是人肉（在册），
+/// 所以真实链路是「dev 生成清单 → 发布 → 客户端 ≤24 h 内吃到」。
+pub const AUTO_SYNC_INTERVAL_SECS: i64 = 24 * 60 * 60;
+
+/// 清单地址的形制尺：**https 且只有 https**，且主机名非空、整串无空白/控制字符。
+///
+/// ㊾ 那半只臂里这条判断写在 `fetch_https` 内（前缀一判）；㊿ 起它上提到这里，
+/// 因为开闸（`--license-watch`）与拉取（sync）两头都要吃它——病在开闸时报，
+/// 不拖到用户不在场的那次自动拉取。比原尺严的两点（主机名、空白）都是"这根本不像个 URL"。
+pub fn url_scheme_ok(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest.split('/').next().unwrap_or("");
+    !host.is_empty() && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// 到期尺（纯函数，不读墙钟——墙钟由调用方喂进来，与 ㊾ 「判定不吃本机时钟」同族）。
+///
+/// 三档：没成功过 ⇒ 到期；上次成功的时间戳**在未来** ⇒ 也算到期（回拨护：宁可多查一次，
+/// 也不要因为时钟倒着走就永远不到期）；否则按间隔。
+/// ⚠️ 这一把尺只管"值不值得再跑一趟"，**循环内的重试节流不住在这儿**——它在调用方的
+/// 进程内 `next_due` 上（失败也要推，否则断网时每一 tick 都发一发）。
+pub fn sync_due(last_success: Option<i64>, now: i64) -> bool {
+    match last_success {
+        None => true,
+        Some(prev) if prev > now => true,
+        Some(prev) => now - prev >= AUTO_SYNC_INTERVAL_SECS,
+    }
+}
+
+/// 开那扇窗：先吃 [`url_scheme_ok`]（宁拒不落错键），再写 [`MANIFEST_URL_KEY`]。
+pub fn watch_open(conn: &Connection, url: &str) -> Result<(), String> {
+    if !url_scheme_ok(url) {
+        return Err(format!(
+            "清单地址不合形制：{url:?}（要 https:// 开头、主机名非空、不含空白）"
+        ));
+    }
+    licenses::license_state_set(conn, MANIFEST_URL_KEY, url)
+}
+
+/// 窗现在开着没有（回 `Some(url)` = 开着）。
+pub fn watch_read(conn: &Connection) -> Result<Option<String>, String> {
+    licenses::license_state_get(conn, MANIFEST_URL_KEY)
+}
+
+/// 关窗：删键，回「本来有没有开着」（没开过 = `false`，是幂等档而不是错）。
+/// ⚠️ 只删 `manifest_url`，**不动**水位线与已落的权益账——关窗是取消以后的自动查询，
+/// 不是把机器上的账抹掉（那是另一件事，且没拍板解绑语义）。
+pub fn watch_close(conn: &Connection) -> Result<bool, String> {
+    licenses::license_state_del(conn, MANIFEST_URL_KEY)
+}
+
+/// 上次自动落账成功的墙钟秒。键在而值不是整数 ⇒ `Err`（尺坏了要点名，不许当"没跑过"）。
+pub fn auto_sync_last(conn: &Connection) -> Result<Option<i64>, String> {
+    match licenses::license_state_get(conn, AUTO_SYNC_LAST_TS_KEY)? {
+        Some(v) => v
+            .parse::<i64>()
+            .map(Some)
+            .map_err(|_| format!("auto_sync_last_ts 不是整数: {v:?}")),
+        None => Ok(None),
+    }
+}
+
+/// 记一次成功（只在真落账之后调用；失败不推这格，见 [`AUTO_SYNC_LAST_TS_KEY`]）。
+pub fn note_auto_sync(conn: &Connection, ts: i64) -> Result<(), String> {
+    licenses::license_state_set(conn, AUTO_SYNC_LAST_TS_KEY, &ts.to_string())
+}
+
+/// 上次**试着**自动拉取的墙钟秒（尺坏了同样点名，见 [`auto_sync_last`] 那条极性）。
+pub fn auto_sync_attempt(conn: &Connection) -> Result<Option<i64>, String> {
+    match licenses::license_state_get(conn, AUTO_SYNC_ATTEMPT_TS_KEY)? {
+        Some(v) => v
+            .parse::<i64>()
+            .map(Some)
+            .map_err(|_| format!("auto_sync_attempt_ts 不是整数: {v:?}")),
+        None => Ok(None),
+    }
+}
+
+/// 记一次**尝试**：在发包之前落笔，所以一台彻底没网的机器也有一条"我动过"的账。
+/// 与 [`note_auto_sync`] 各写各的键 ⇒ 失败绝不推排期（那把尺的语义没被这一枚搅动）。
+pub fn note_auto_sync_attempt(conn: &Connection, ts: i64) -> Result<(), String> {
+    licenses::license_state_set(conn, AUTO_SYNC_ATTEMPT_TS_KEY, &ts.to_string())
 }
 
 // ---- link（身份绑定；两键落 license_state，明文邮箱不落盘） ----
@@ -734,5 +837,96 @@ mod tests {
             ),
             pack_sig::Verdict::UnknownKey { .. }
         ));
+    }
+
+    // ---- ㊿ 自动节奏 ----
+
+    #[test]
+    fn the_url_ruler_is_https_and_shape_not_just_a_prefix() {
+        // 正面：真清单会长的样子。
+        assert!(url_scheme_ok("https://opet.example/entitlements.json"));
+        assert!(url_scheme_ok("https://example.com"));
+        // http 明文 = 拒（㊾ 的口径，本批上提成两家共用）。
+        assert!(!url_scheme_ok("http://example.com/e.json"));
+        // 比原尺严的两点：主机名空、串里有空白/控制字符。
+        assert!(!url_scheme_ok("https://"));
+        assert!(!url_scheme_ok("https:///e.json"));
+        assert!(!url_scheme_ok("https://exa mple.com/e.json"));
+        assert!(!url_scheme_ok("https://example.com/e.json\n"));
+        // 前缀不是子串：别的串法一律拒。
+        assert!(!url_scheme_ok("HTTPS://example.com/"));
+        assert!(!url_scheme_ok("xhttps://example.com/"));
+    }
+
+    #[test]
+    fn watch_roundtrip_is_the_key_being_present_and_is_reversible() {
+        let c = db();
+        // 缺省 = 窗没开（默认态零外网的盘上证人）。
+        assert_eq!(watch_read(&c).unwrap(), None);
+        assert_eq!(auto_sync_last(&c).unwrap(), None);
+        // 不合形的地址根本落不了键（病在开闸时报）。
+        assert!(watch_open(&c, "http://example.com/e.json").is_err());
+        assert_eq!(watch_read(&c).unwrap(), None);
+        watch_open(&c, "https://example.com/e.json").unwrap();
+        assert_eq!(
+            watch_read(&c).unwrap().as_deref(),
+            Some("https://example.com/e.json")
+        );
+        // 改地址 = 覆盖（同一条窗、换一个宾语），不是攒第二行。
+        watch_open(&c, "https://other.example/e.json").unwrap();
+        assert_eq!(
+            watch_read(&c).unwrap().as_deref(),
+            Some("https://other.example/e.json")
+        );
+        // 关窗：删的是窗，不是账（水位线照旧在场）。
+        note_auto_sync(&c, 1_700_000_000).unwrap();
+        assert!(watch_close(&c).unwrap());
+        assert_eq!(watch_read(&c).unwrap(), None);
+        assert_eq!(auto_sync_last(&c).unwrap(), Some(1_700_000_000));
+        // 再关一次 = 幂等，回 false（没开过不是错）。
+        assert!(!watch_close(&c).unwrap());
+    }
+
+    #[test]
+    fn the_sync_due_ruler_fires_on_interval_and_survives_clock_skew() {
+        let span = AUTO_SYNC_INTERVAL_SECS;
+        // 没成功过 ⇒ 到期（开机第一发就查）。
+        assert!(sync_due(None, 1_000));
+        // 间隔内 ⇒ 不到期；到点 ⇒ 到期（边界含等号 = 正好 24 h 那一次要跑）。
+        assert!(!sync_due(Some(1_000), 1_000 + span - 1));
+        assert!(sync_due(Some(1_000), 1_000 + span));
+        // 回拨护：上次记在未来 ⇒ 仍判到期，不因为时钟倒着走就永远不到期。
+        assert!(sync_due(Some(9_000), 1_000));
+        // 坏值不在这一把尺里（`auto_sync_last` 负责点名，见下一条）。
+    }
+
+    #[test]
+    fn a_broken_ruler_value_is_named_not_treated_as_never_run() {
+        let c = db();
+        licenses::license_state_set(&c, AUTO_SYNC_LAST_TS_KEY, "昨天").unwrap();
+        let e = auto_sync_last(&c).unwrap_err();
+        assert!(e.contains("不是整数"), "报错要点名那格，实际：{e}");
+        // 尝试那一格同极性：坏值 = 点名（把它当"从没试过"会让 status 说一句假话）。
+        licenses::license_state_set(&c, AUTO_SYNC_ATTEMPT_TS_KEY, "前天").unwrap();
+        let e = auto_sync_attempt(&c).unwrap_err();
+        assert!(e.contains("不是整数"), "报错要点名那格，实际：{e}");
+    }
+
+    /// ㊿ 尝试那一格**只记账、不参与判定**：写了 attempt 而 last 仍空 ⇒ 尺照旧答"该发了"。
+    /// 否则"试过一次但没成"会把下次押后 24 h = 断网一天押后一天，正是那把尺要避免的形状。
+    #[test]
+    fn an_attempt_is_a_log_and_never_a_schedule() {
+        let c = db();
+        assert_eq!(auto_sync_attempt(&c).unwrap(), None);
+        note_auto_sync_attempt(&c, 1_700_000_000).unwrap();
+        assert_eq!(auto_sync_attempt(&c).unwrap(), Some(1_700_000_000));
+        assert_eq!(auto_sync_last(&c).unwrap(), None, "两把尺各管各的键");
+        assert!(
+            sync_due(auto_sync_last(&c).unwrap(), 1_700_000_001),
+            "失败过一次之后下次开机还得再试"
+        );
+        // 再写 = 覆盖而不是累加（一格里塞两个数 ⇒ 读的人得先猜格式）。
+        note_auto_sync_attempt(&c, 1_700_000_900).unwrap();
+        assert_eq!(auto_sync_attempt(&c).unwrap(), Some(1_700_000_900));
     }
 }

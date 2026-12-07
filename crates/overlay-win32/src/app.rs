@@ -775,6 +775,71 @@ mod win {
         exit_requested: bool,
         audio: Option<crate::audio::AudioPlayer>,
         prev_sprite: Option<petcore::assets::SpriteFrame>,
+
+        // ── ㊿ 权益清单的启动顺带（本 crate 唯一的外联面）──
+        /// 顺带那一格要写的**就是这一份账本**：启动时实解出来的路径（`DbPath::resolve` 的产物，
+        /// 不是 `opts.db` 的原文）。与 `license_url` 同生同灭 —— 兜底档那一路两个都是 `None`
+        /// （「不给 --db 绝不碰真存档」的等价物，与 ㉟ 的赠送同极性）。
+        license_db: Option<std::path::PathBuf>,
+        /// 用户登记过的清单地址。`None` = 那扇窗从来没开过 ⇒ 本进程**一次网络调用都不会有**
+        /// （默认零外联那条硬约束在这里的唯一守门员）。
+        license_url: Option<String>,
+        /// 在飞的那一发：`Some` = 线程还跑着（一轮最多一发，绝不叠加）。
+        /// 通道只送回"这发成没成"，字节与落账都在线程里走完 —— 环不等它，也不碰它的数据。
+        license_rx: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
+        /// 下一发该在什么时候发（`None` = 本会话不再尝试：没开窗，或连拒到收手）。
+        license_next: Option<Instant>,
+        /// 连续失败计数（成功即清零）。攒到上限就本会话收手并点名，免得一台断网的机器
+        /// 每五分钟起一枚线程、一直起到重启为止。
+        license_fails: u32,
+    }
+
+    /// ㊿ 一发没成之后隔多久再试（秒）。取 5 分钟的理由：这一格要防的是"断网时把线程起成
+    /// 烟花"，而不是"退款要几分钟内抵达"—— 后者归 24 h 那把尺管（`AUTO_SYNC_INTERVAL_SECS`），
+    /// 一次没成就是没成，玩家该看见的是下一次开机它自己会补上。
+    const LICENSE_RETRY: Duration = Duration::from_secs(300);
+    /// ㊿ 本次运行内连拒几次就收手（线程不是免费的，而一台彻底没网的机器不该为这件事
+    /// 每五分钟醒一次。收手只到下次启动为止 —— 那是"开机顺带"这个词的本意）。
+    const LICENSE_MAX_FAILS: u32 = 5;
+
+    /// ㊿ 第一发要等多久：到点 = 0（本次启动就发），没到点 = 剩下那些秒。
+    ///
+    /// 尺共用 `petstore::entitlements::sync_due`（含"上次那个数比现在大"那半格回拨护），
+    /// 这里只把"还差几秒"搬到 `Instant` 这一边：离线机的墙钟不可信，但**排一次本次运行内
+    /// 的等待**只需要两个读数之差，不需要它与真实世界对齐。
+    fn license_first_wait(conn: &petstore::Connection) -> Result<Duration, String> {
+        use petstore::entitlements as ent;
+        let last = ent::auto_sync_last(conn)?;
+        let now = petstore::clock::now_secs();
+        if ent::sync_due(last, now) {
+            return Ok(Duration::ZERO);
+        }
+        // `sync_due` 说了"没到"，那 last 必在场且 last <= now（回拨那条已经先走 due 分支）。
+        let prev = last.unwrap_or(now);
+        let left = prev + ent::AUTO_SYNC_INTERVAL_SECS - now;
+        Ok(Duration::from_secs(u64::try_from(left).unwrap_or(0)))
+    }
+
+    /// ㊿ 那一发线程干的全部活：开第二条连接 → 取两件字节 → 走那条唯一的链 → 写水位。
+    /// 播报在 `cli::license_ingest` 里（tag = `auto`），所以这一层只回答"成没成 + 为什么没成"。
+    ///
+    /// 出网口在这里**只伸手一次**（`fetch_pair` 一发两件），所以"本 crate 谁在发包"这条
+    /// 形状针数得准：想加第二处发包，就得先把那一格拆开。
+    fn license_auto_run(db: &std::path::Path, url: &str) -> Result<(), String> {
+        let store = petstore::Store::open(db)
+            .map_err(|e| format!("打开账本 {} 失败: {e}", db.display()))?;
+        // 出网**之前**落一笔"我试过了"（与 Linux 那家同一条纪律）：一台从没通网的机器与一台
+        // 还没到点的机器，光看成功那一格长得一样 ⇒ status 得能答"动过没有"。排期不吃这行。
+        let now = petstore::clock::now_secs();
+        if let Err(e) = petstore::entitlements::note_auto_sync_attempt(store.conn(), now) {
+            eprintln!("win license auto: 尝试那一格写不进（{e}）⇒ 照发，只是这本账缺这一页");
+        }
+        let (data, sidecar) =
+            crate::net::fetch_pair(url).map_err(|e| format!("取清单那一对: {e}"))?;
+        let conn = store.conn();
+        crate::cli::license_ingest(conn, &data, &sidecar, None, "auto")?;
+        // 水位只在**链走通之后**写：失败不推后下一格（否则一次断网就把顺带压成 48 h）。
+        petstore::entitlements::note_auto_sync(conn, now)
     }
 
     impl App {
@@ -962,6 +1027,11 @@ mod win {
             // 什么、schema 能否在此**首次建成**，建完即关。活到退出的连接在 UI 那一侧
             // （`ensure_gacha` 惰性连：M5e 的启动恢复与 M5c 的开菜单，谁先到谁连），两边互不替代。
             let dbp = petstore::DbPath::resolve(opts.db.as_deref().map(std::path::Path::new));
+            // ㊿ 顺带那五格（字段注释是形状，这里是取值）。**只在启动这一刻读一次**：
+            // 与上面那条「配置只读一次」同一条纪律（硬约束 5），运行期没人往这两行里写。
+            let mut license_db: Option<std::path::PathBuf> = None;
+            let mut license_url: Option<String> = None;
+            let mut license_next: Option<Instant> = None;
             if dbp.source.is_default() {
                 // 兜底档 = Wayland 那条「不给 --db 绝不碰真存档」的 Windows 等价物：
                 // 打印实解位置，一个字节都不写（`Store::open_at` 对 default 源本来也拒）。
@@ -980,6 +1050,24 @@ mod win {
                 let starter = petcore::gacha::Catalog::default_v1()
                     .map_err(|e| format!("公示目录读不出来: {e}"))
                     .and_then(|c| store.auto_grant_starter(&c).map_err(|e| e.to_string()));
+                // ㊿ 那扇窗开没开 = 登记表里那一行（开过才谈得上排期）。读不出 = 播报 +
+                // 本轮不顺带：**绝不**把"尺坏了"当成"从没跑过"，那会让每次开机都去撞一遍网络
+                // （与 CLI 家 `auto_sync_last` 的点名同一条极性，也是 ㉟ 那句"失败不拦启动"）。
+                license_db = Some(dbp.path.clone());
+                match petstore::entitlements::watch_read(store.conn()) {
+                    Ok(Some(u)) => {
+                        license_url = Some(u);
+                        match license_first_wait(store.conn()) {
+                            Ok(wait) => license_next = Some(started + wait),
+                            Err(e) => {
+                                eprintln!("win: license 节奏尺读不出（{e}）⇒ 本轮不顺带");
+                                license_url = None;
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => eprintln!("win: license 登记表读不出（{e}）⇒ 本轮不顺带"),
+                }
                 drop(store);
                 println!(
                     "win: 存档 = {} ← {}（schema 已建/验；常驻连接在第一轮恢复上次穿着、\
@@ -1133,6 +1221,12 @@ mod win {
                     audio: audio_dir
                         .and_then(|dir| crate::audio::AudioPlayer::new(dir, audio_volume)),
                     prev_sprite: None,
+                    // ㊿ 顺带那五格（三条在启动段里算好，两条是空的运行态）。
+                    license_db,
+                    license_url,
+                    license_rx: None,
+                    license_next,
+                    license_fails: 0,
                 },
                 client,
             ))
@@ -1234,7 +1328,93 @@ mod win {
             // 托盘图标排在**所有出图之后**：它读的就是这一轮真正交出去的那份像素（字段注释里
             // 那条"新清单 + 旧像素"的形状）。没有旗时这一句就是一次 `is_false` 检查。
             self.sync_tray(client);
+            // ㊿ 权益顺带排在**所有出图之后**（与 `sync_tray` 同一个位置理由：它是这一轮的收尾，
+            // 不该插在任何一步与 `present` 之间）。没开窗时这一句就是一次 `is_none` 检查。
+            self.license_tick();
             Ok(true)
+        }
+
+        /// ㊿ 启动顺带那一格 —— 本 crate **唯一**的出网点与**唯一**的生产线程落点。
+        ///
+        /// 三条形状约束，每条都对着一条既有的账：
+        /// ① **不阻塞环**：一次拉取 = 一枚线程 + 一条 mpsc，`round` 每轮只做 `is_none` /
+        ///    `try_recv` / 一次 `Instant` 比较。60 Hz 与 `WAIT_CAP_MS` 那根保险丝一个字都不动
+        ///    （硬约束 5 说的是"不许拿定时器去轮询状态"，而这一格的比较与 `deadline` 那一格
+        ///    同类：环本来就在比较墙钟）。判据在 Wine 7c 段：**不可达端点 + `--seconds 6`
+        ///    ⇒ 退出码 0 且那一轮照常收尾**（线程冻住的话宠物不会自己退）。
+        /// ② **默认零外联**：`license_url` 只在用户亲手跑过 `--license-watch` 之后才 `Some`。
+        /// ③ **失败只退避**：断网 / 验签红 / 库被占 = 一行播报 + [`LICENSE_RETRY`] 后再试，
+        ///    连拒 [`LICENSE_MAX_FAILS`] 次就本会话收手（下次启动从头来）。
+        ///
+        /// ⚠️ 线程里那句 `Store::open` 是这份账本的**第二条连接**（GUI 自己那条在
+        /// `ensure_gacha` 惰性建立）。rollback journal + 无 busy_timeout ⇒ 两个写者相撞时
+        /// 后动手的那个拿到 `SQLITE_BUSY`：这里的形状是"这一发失败、稍后重试"，不是数据损坏。
+        /// 把 apply 挪回主线程能消掉第二条连接，代价是网络在 60 Hz 环里同步跑 —— 那才是病。
+        fn license_tick(&mut self) {
+            // 1) 先收在飞那一发的结果（一发最多一枚线程：`license_rx` 在场就不再发第二发）。
+            if let Some(rx) = &self.license_rx {
+                match rx.try_recv() {
+                    Ok(Ok(())) => {
+                        self.license_rx = None;
+                        self.license_fails = 0;
+                        // 水位时间戳已由线程写过 ⇒ 下一格 = 24 h 之后（这里再排一次只为
+                        // 本次运行内不必回头读库）。
+                        self.license_next = Some(
+                            Instant::now()
+                                + Duration::from_secs(
+                                    petstore::entitlements::AUTO_SYNC_INTERVAL_SECS as u64,
+                                ),
+                        );
+                    }
+                    Ok(Err(e)) => return self.license_backoff(&e),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        // 线程没送东西就没了 = panic（`catch_unwind` 不在这开：崩的原因
+                        // 会打在 stderr 上，这里只需承认这一发没成）。
+                        return self.license_backoff("拉取线程没有交回结果");
+                    }
+                }
+            }
+            // 2) 没在飞、且排到了点 ⇒ 发一发。
+            let (Some(db), Some(url), Some(when)) =
+                (&self.license_db, &self.license_url, self.license_next)
+            else {
+                return;
+            };
+            if Instant::now() < when {
+                return;
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let db = db.clone();
+            let url = url.clone();
+            // 句柄直接丢 = 分离线程：宠物不等网络，也不接网络的等待。
+            std::mem::drop(std::thread::spawn(move || {
+                let _ = tx.send(license_auto_run(&db, &url));
+            }));
+            self.license_rx = Some(rx);
+            // 发出去那一刻就把下一格推后，防"这一发跑到下个比较点还没回"时重叠发射；
+            // 真正的重排由上面那条收结果分支做（成功 = 24 h，失败 = 退避）。
+            self.license_next = Some(Instant::now() + LICENSE_RETRY);
+            println!("win license auto: 出发（登记的清单地址，距上次成功已过 24 h）");
+        }
+
+        /// 一发的收手处：播报 + 退避，攒够次数就本会话不再尝试（并点名"下次启动再从头试"）。
+        fn license_backoff(&mut self, why: &str) {
+            self.license_rx = None;
+            self.license_fails += 1;
+            if self.license_fails >= LICENSE_MAX_FAILS {
+                self.license_next = None;
+                eprintln!(
+                    "win license auto: 连着 {LICENSE_MAX_FAILS} 次没成（{why}）⇒ 本次运行不再试（下次启动从头来）"
+                );
+                return;
+            }
+            eprintln!(
+                "win license auto: 这一发没成（{why}）⇒ {} 秒后重试，本次运行第 {} 次失败",
+                LICENSE_RETRY.as_secs(),
+                self.license_fails
+            );
+            self.license_next = Some(Instant::now() + LICENSE_RETRY);
         }
 
         /// 三级分派主入口（本平台版，语义与 `OverlayBackend::present` 对齐但不经过那条 trait，

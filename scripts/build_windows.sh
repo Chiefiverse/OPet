@@ -85,6 +85,20 @@ DO_CLEAN=0
 # 名字（`gdi32` 因显示器几何照留）。`build.rs` 调的 `windres` 是**构建期**资源编译器，产 .o
 # 喂链接器 ⇒ 不进导入表。名字与 `.rsrc` 在场与否都归第 5 步实测，本注释只是出处。
 #
+# ⚠️ **2026-12-07 ㊿ 权益自动刷新重拿到 23 个**：`net.rs` 第一次静态调 WinHTTP ⇒ 多一个
+# `winhttp.dll`。实测出处 = 成品 release exe 的导入表（`objdump -x` 展开那一节），九枚符号：
+#   `DLL Name: winhttp.dll` 底下只有 WinHttpOpen / SetTimeouts / Connect / OpenRequest /
+#   SendRequest / ReceiveResponse / QueryHeaders / ReadData / CloseHandle 各一行
+# ⇒ 与 ㉗ 那条同性质：一个名字带来的是**这九枚函数**，不是"一整个网络栈的表面积"。
+# `winhttp.dll` 自 Windows 2000 起随系统（IE 5 时代就在），且这里是**系统服务**那一侧的 TLS ⇒
+# 用户机器的代理/企业根/更新都跟着系统走，我们不随包发信任根（代价 = 两家的根自此分野，DESIGN ㊿ 在册）。
+# 性质相反的一侧：Linux 那扇门吃 ureq+rustls(ring)+webpki-roots，**只进 `opet-cli`**，
+# 而 `opet-cli` 在 `x86_64-pc-windows-gnu` 上编不过（㊾ 门禁五只名单里没它）⇒ 装机面不可能复用那扇窗。
+# ⚠️ 探针（`scratch/probe-winhttp/`，一枚只吃 std + WinHTTP 的裸程序）实测 15 名，比成品多出
+# `ws2_32.dll` 与 `userenv.dll` 两枚 ⇒ **那两枚不在成品里**（成品 23 名，逐名 diff 过）。
+# 教训 = 探针量的是"WinHTTP 会带来什么"，不是"我们的 exe 会多出什么"：它是另一个二进制，
+# 自带另一套 std 面。**最终名单永远归第 5 步对成品跑**，探针只用来提前知道"会不会炸链接"。
+#
 # 为什么这张表必须存在：交叉链最容易带进来的私货是 `libwinpthread-1.dll` 与
 # `libgcc_s_seh-1.dll`。用户机器上没有这两个名字，缺 DLL 的 PE 在 `main` 之前就被加载器拒掉，
 # 症状是一句"找不到 xxx.dll"而没有任何一行我们的输出 —— 那一轮会 entirely 丢掉证据。
@@ -111,6 +125,7 @@ ALLOWED_DLLS=(
   "oleaut32.dll"           # rodio→cubeb: OLE Automation（COM VARIANT 转换）
   "shell32.dll"            # ㉗ 托盘：唯一一枚符号 `Shell_NotifyIconW`（实测出处见上面）
   "user32.dll"             # 分层窗口本体：CreateWindowExW / UpdateLayeredWindow / 消息与捕获
+  "winhttp.dll"            # ㊿ 装机面那扇网窗：`net.rs` 九枚 WinHttp*（出处 = 上面那段实测）
 )
 
 # 这三个名字**只许缺席**，单列一遍是为了让失败消息直接说出病名，
@@ -323,6 +338,11 @@ done
 # "托盘没了"—— 宿主一条测例都写不出（`App` 要真窗口），而导入表**当场**就红。
 printf '%s\n' "$DLLS" | grep -qxF shell32.dll ||
   fail "导入表里没有 shell32.dll ⇒ 托盘那条路没被链进这个 exe（`Client::notify` 还有调用方吗？）"
+# ㊿ 同族第三条：`net.rs` 那扇系统网窗。它一旦被摘（调用方没了、feature 被删、`license_tick`
+# 不再发东西），屏上症状只是"这台机器再也不自动刷新权益"—— 手动档照绿、Wine 的 token 判据
+# 只证明"关窗时安静"⇒ 拦得住的还是导入表。反向半边（不许有多余名字）由上面那个 while 循环管。
+printf '%s\n' "$DLLS" | grep -qxF winhttp.dll ||
+  fail "导入表里没有 winhttp.dll ⇒ 装机面那扇网窗没链进来（`net::fetch` 还有调用方？根 Cargo.toml 的 Win32_Networking_WinHttp 还在吗？）"
 # ㉘ 起托盘图标 = exe 内嵌品牌 .ico（`LoadImageW(GetModuleHandleW(NULL), …)`）⇒ `.rsrc` 不在场
 # 的症状与上面同族而更隐蔽："进程活着、托盘是通用方块、快捷方式也是方块"，宿主与 Wine 都判不出
 # （Wine 的托盘无 explorer 通知区 = D5）。build.rs 是硬失败设计（探不到 windres 直接 panic），
@@ -573,6 +593,15 @@ TXT
 exe/快捷方式/开机自启都**不再弹黑色控制台窗**，宠物直接上屏。判卷面不受影响 —— 从 cmd 或
 run.bat/help.bat 里跑，stdout 照旧可见（走继承句柄；Wine 全轮 token 判据实证）。裸双击不带
 参数 = 静默退 2（帮助请看 help.bat 或在命令行里 --help）。
+㊿ 起这台机器**可以**自动刷新权益，但**默认不**：这一枚 exe 里有一扇系统网络窗（Windows 自带的
+WinHTTP，证书与代理跟着系统走），它只在**你登记过清单地址**之后才会动 ——
+    opet-overlay-win32 --license-watch --db %LOCALAPPDATA%\opet\opet.db --url https://…
+    opet-overlay-win32 --license-status --db %LOCALAPPDATA%\opet\opet.db   （看它开没开）
+    opet-overlay-win32 --license-unwatch --db %LOCALAPPDATA%\opet\opet.db  （关它）
+开着 = 每次启动顺带拉一次，且只在距上次成功满 24 小时时才真发（拉失败就 5 分钟后重试，
+本次运行连败 5 次收手到下次开机）。**没登记过 = 一轮下来日志里一行 `win license auto` 都没有**，
+这一条既是承诺也是判据（Wine 轮与真机各判一次）。手动档 `--license-sync --license-file F`
+自始至终不联网，登记与关窗那两条也不发包。
 ⚠️ 一条**在册限制**（真机第一轮反馈 3 定性，不是本轮回归）：**物品名不随 --lang 切换**。
 菜单、卡片、摘要这些 UI 文案有四套语言，但宠物与配件的名字来自资产数据，
 清单 schema 里每个物品只有一个中文 `display_name` ⇒ 切 en/ja/ko 后物品行照旧是
@@ -712,6 +741,12 @@ TXT
                                                 没有可投的音效 = 不是缺陷。全勾档才有这一格，
                                                 读法见 ㉚/㉛ 的仪器口径）
 44. 这一版你最想让我先修的           ：
+45. 权益自动刷新（㊿）                  ：★      （先跑 --license-watch --db %LOCALAPPDATA%\opet\opet.db
+                                                --url <你的清单地址>，再开机或双击启动等十几秒，
+                                                在命令行里跑的那次应看见一行 `win license auto: 出发`
+                                                与一行结果（没成会把 WinHTTP 的错误码 gle= 带回来）；
+                                                之后 --license-unwatch 关窗再启动一次，**这行必须消失**。
+                                                没登记过就直接跑 = 一行都不该有，那也是判据）
 TXT
   else
     cat <<'TXT'
@@ -732,6 +767,12 @@ TXT
                                                 file_fail/submit_fail）整段抄回来 —— 要那行数字
                                                 就得**让进程自己到点退出**（关控制台 = 读不到账））
 44. 这一版你最想让我先修的           ：
+45. 权益自动刷新（㊿）                  ：★      （先跑 --license-watch --db %LOCALAPPDATA%\opet\opet.db
+                                                --url <你的清单地址>，再开机或双击启动等十几秒，
+                                                在命令行里跑的那次应看见一行 `win license auto: 出发`
+                                                与一行结果（没成会把 WinHTTP 的错误码 gle= 带回来）；
+                                                之后 --license-unwatch 关窗再启动一次，**这行必须消失**。
+                                                没登记过就直接跑 = 一行都不该有，那也是判据）
 TXT
   fi
   cat <<'TXT'
