@@ -46,5 +46,14 @@
 # 与 dist/ 同理：证据已经归档在 ~/.local/share/opet/scratch 的日志里，二进制存档不入库
 /scratch/
 
+# itch 上架批：配置在 ~/.config/opet/itch.env（仓库外），以下两行 = 第二道误提交闸
+/.env
+/itch.env
+
+# itch 上架批的私人产线工具与商店文案（发布策略细节，不对贡献者开放）
+/itch/butler_push.sh
+/itch/README.md
+/tools/publish_manifest.sh
+
 # Python 字节码：tools/*.py 是入库脚本，编译检查或 import 会就地生成 __pycache__
 __pycache__/
