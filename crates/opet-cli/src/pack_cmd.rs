@@ -529,11 +529,15 @@ fn gitignore_gate(key: &Path) -> Result<(), String> {
         );
         return Ok(());
     }
+    // check-ignore 必须在 -C 切目录后仍指得到同一个文件 ⇒ 吃绝对路径；
+    // 相对路径会被 git 在 dir 下重新解析 ⇒ 仓库内私钥永远误拒（2026-12-09 实测坐实）。
+    let abs = std::fs::canonicalize(key)
+        .map_err(|e| format!("私钥路径 {} 规范化失败: {e}", key.display()))?;
     let m = Command::new("git")
         .args(["-C"])
         .arg(dir)
         .args(["check-ignore", "-q"])
-        .arg(key)
+        .arg(&abs)
         .status()
         .map_err(|e| format!("git check-ignore 失败: {e}"))?;
     if m.success() {
